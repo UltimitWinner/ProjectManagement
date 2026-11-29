@@ -208,22 +208,14 @@ async function collectDailyDigest(db, user, preferences, localDate) {
       )
     )
     LEFT JOIN folders f ON f.id = t.folder_id
-    WHERE (
-      EXISTS (
-        SELECT 1 FROM project_members pm
-        WHERE pm.project_id = p.id AND pm.user_id = ? AND pm.access_level != 'none'
-      )
-      OR (
-        ? = 'admin' AND NOT EXISTS (
-          SELECT 1 FROM project_members admin_pm
-          WHERE admin_pm.project_id = p.id AND admin_pm.user_id = ? AND admin_pm.access_level = 'none'
-        )
-      )
+    WHERE EXISTS (
+      SELECT 1 FROM project_members pm
+      WHERE pm.project_id = p.id AND pm.user_id = ? AND pm.access_level != 'none'
     )
   `).bind(userId, localDate, defaultLookaheadDays, localDate,
     localDate, defaultLookaheadDays, preferences.include_overdue ? 1 : 0, localDate,
     preferences.include_undated_open ? 1 : 0,
-    userId, user.system_role || 'user', userId).all();
+    userId).all();
 
   const groups = { overdue: [], dueToday: [], upcoming: [], undated: [], lookaheadDays: defaultLookaheadDays, suppressEmpty: false };
   const projectInfo = new Map();
@@ -491,11 +483,9 @@ async function loadCurrentTaskAlerts(db, userId, taskIds) {
     WHERE t.id IN (${placeholders}) AND pref.email_enabled = 1
       AND pref.email IS NOT NULL AND pref.email != ''
       AND t.status != 'done' AND COALESCE(t.repeat_frequency, '') = ''
-      AND (
-        EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = u.id AND pm.access_level != 'none')
-        OR (u.system_role = 'admin' AND NOT EXISTS (
-          SELECT 1 FROM project_members admin_pm WHERE admin_pm.project_id = p.id AND admin_pm.user_id = u.id AND admin_pm.access_level = 'none'
-        ))
+      AND EXISTS (
+        SELECT 1 FROM project_members pm
+        WHERE pm.project_id = p.id AND pm.user_id = u.id AND pm.access_level != 'none'
       )
   `).bind(userId, ...taskIds).all();
   return results || [];
@@ -542,16 +532,9 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
       AND t.status != 'done' AND COALESCE(t.repeat_frequency, '') = ''
       AND t.due_date IS NOT NULL AND t.due_date != ''
       AND t.due_date BETWEEN ? AND ?
-      AND (
-        EXISTS (
-          SELECT 1 FROM project_members pm
-          WHERE pm.project_id = p.id AND pm.user_id = pref.user_id AND pm.access_level != 'none'
-        ) OR (
-          u.system_role = 'admin' AND NOT EXISTS (
-            SELECT 1 FROM project_members admin_pm
-            WHERE admin_pm.project_id = p.id AND admin_pm.user_id = pref.user_id AND admin_pm.access_level = 'none'
-          )
-        )
+      AND EXISTS (
+        SELECT 1 FROM project_members pm
+        WHERE pm.project_id = p.id AND pm.user_id = pref.user_id AND pm.access_level != 'none'
       )
       AND (
         (pref.alert_due_soon = 1 AND NOT EXISTS (
@@ -1543,14 +1526,9 @@ app.get('/api/notifications/preferences', async (c) => {
     WHERE EXISTS (
       SELECT 1 FROM project_members pm
       WHERE pm.project_id = p.id AND pm.user_id = ? AND pm.access_level != 'none'
-    ) OR (
-      ? = 'admin' AND NOT EXISTS (
-        SELECT 1 FROM project_members admin_pm
-        WHERE admin_pm.project_id = p.id AND admin_pm.user_id = ? AND admin_pm.access_level = 'none'
-      )
     )
     ORDER BY p.name COLLATE NOCASE ASC
-  `).bind(user.id, user.id, user.systemRole || 'user', user.id).all();
+  `).bind(user.id, user.id).all();
   return c.json({
     hasSaved: Boolean(row),
     senderConfigured: isEmailSenderConfigured(c.env),
@@ -1631,13 +1609,8 @@ app.put('/api/notifications/preferences', async (c) => {
       WHERE EXISTS (
         SELECT 1 FROM project_members pm
         WHERE pm.project_id = p.id AND pm.user_id = ? AND pm.access_level != 'none'
-      ) OR (
-        ? = 'admin' AND NOT EXISTS (
-          SELECT 1 FROM project_members admin_pm
-          WHERE admin_pm.project_id = p.id AND admin_pm.user_id = ? AND admin_pm.access_level = 'none'
-        )
       )
-    `).bind(user.id, user.systemRole || 'user', user.id).all();
+    `).bind(user.id).all();
     const accessibleIds = new Set((accessibleProjects || []).map(project => project.id));
     const seenProjectIds = new Set();
     projectPreferences = [];
@@ -1927,25 +1900,13 @@ app.get('/api/projects', async (c) => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
 
   const db = c.env.DB;
-  let query;
-  if (user.systemRole === 'admin') {
-    query = db.prepare(`
-      SELECT p.*, 'edit' as user_access_level
-      FROM projects p
-      LEFT JOIN project_members admin_pm
-        ON admin_pm.project_id = p.id AND admin_pm.user_id = ?
-      WHERE admin_pm.access_level IS NULL OR admin_pm.access_level != 'none'
-      ORDER BY p.created_at ASC
-    `).bind(user.id);
-  } else {
-    query = db.prepare(`
-      SELECT p.*, pm.access_level as user_access_level
-      FROM projects p
-      JOIN project_members pm ON p.id = pm.project_id
-      WHERE pm.user_id = ? AND pm.access_level != 'none'
-      ORDER BY p.created_at ASC
-    `).bind(user.id);
-  }
+  const query = db.prepare(`
+    SELECT p.*, pm.access_level as user_access_level
+    FROM projects p
+    JOIN project_members pm ON p.id = pm.project_id
+    WHERE pm.user_id = ? AND pm.access_level != 'none'
+    ORDER BY p.created_at ASC
+  `).bind(user.id);
 
   const { results } = await query.all();
   return c.json(results || []);
