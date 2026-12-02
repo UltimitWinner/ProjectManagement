@@ -1,3 +1,4 @@
+-- Support common project-scoped lookups and relation joins without changing stored data.
 CREATE INDEX IF NOT EXISTS idx_tasks_project_order
   ON tasks(project_id, sort_order, start_date, created_at);
 

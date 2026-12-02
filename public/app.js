@@ -153,6 +153,7 @@ function setupEventListeners() {
   document.getElementById('btnCancelEmailPreferences').addEventListener('click', closeEmailPreferencesModal);
   document.getElementById('emailEnabled').addEventListener('change', updateEmailPreferenceVisibility);
   document.getElementById('dailyDigestEnabled').addEventListener('change', updateEmailPreferenceVisibility);
+  document.getElementById('alertDueSoon').addEventListener('change', updateEmailPreferenceVisibility);
   document.getElementById('digestLookaheadDays').addEventListener('input', updateDigestLookaheadUnit);
   document.getElementById('emailPreferencesForm').addEventListener('submit', handleSaveEmailPreferences);
 
@@ -242,7 +243,8 @@ function setupEventListeners() {
   document.getElementById('taskImportFormat').addEventListener('change', previewTaskImport);
   document.getElementById('taskImportCourseName').addEventListener('input', previewTaskImport);
   document.getElementById('taskImportUpdateMatches').addEventListener('change', previewTaskImport);
-  document.getElementById('exportGanttSvg').addEventListener('click', exportGanttSvg);
+  document.getElementById('exportGanttSvg').addEventListener('click', () => exportGanttSvg());
+  document.getElementById('exportGanttPdf').addEventListener('click', () => exportGanttSvg('pdf'));
   const ganttSidebar = document.getElementById('ganttSidebarCol');
   const ganttChart = document.getElementById('ganttChartArea');
   ganttSidebar.addEventListener('click', event => {
@@ -363,7 +365,9 @@ function updateEmailPreferenceVisibility() {
   const timezone = document.getElementById('dailyDigestTimezone');
   document.getElementById('dailyDigestEnabled').disabled = !enabled;
   document.getElementById('alertDueSoon').disabled = !enabled;
+  document.getElementById('alertDueSoonMinutes').disabled = !enabled || !document.getElementById('alertDueSoon').checked;
   document.getElementById('alertOverdue').disabled = !enabled;
+  document.querySelector('.project-digest-preferences').classList.toggle('hidden', !enabled);
   const digestControls = [
     document.getElementById('digestLookaheadDays'),
     document.getElementById('digestOverdue'),
@@ -383,7 +387,8 @@ function updateEmailPreferenceVisibility() {
   });
   document.querySelectorAll('.project-digest-setting').forEach(row => {
     const includeProject = row.querySelector('.project-digest-include');
-    includeProject.disabled = !digestEnabled;
+    includeProject.disabled = !enabled;
+    row.querySelector('.project-digest-overrides').classList.toggle('hidden', !digestEnabled);
     row.querySelectorAll('.project-digest-override').forEach(input => {
       input.disabled = !digestEnabled || !includeProject.checked;
     });
@@ -408,7 +413,7 @@ function renderProjectDigestSettings(projectPreferences, preferences) {
     ['always', 'Send every day'],
     ['never', 'Never send on this day'],
     ['due_today', 'Only if a digest task is due today'],
-    ['if_content', 'Only if this project has digest tasks']
+    ['if_content', 'Only if a task is due on a project non-working day']
   ];
   const modeLabel = value => options.find(([mode]) => mode === value)?.[1] || 'Send every day';
   container.innerHTML = projectPreferences.map(project => {
@@ -430,7 +435,7 @@ function renderProjectDigestSettings(projectPreferences, preferences) {
         <label class="project-digest-include-label">
           <input class="project-digest-include" type="checkbox" ${project.include_project ? 'checked' : ''}>
           <strong>${label}</strong>
-          <span>Include in digest</span>
+          <span>Include in MyPlan emails</span>
         </label>
         <div class="project-digest-overrides">
           <label>Due-date window
@@ -464,6 +469,7 @@ async function openEmailPreferencesModal() {
     document.getElementById('emailEnabled').checked = Boolean(preferences.email_enabled);
     document.getElementById('dailyDigestEnabled').checked = Boolean(preferences.daily_digest_enabled);
     document.getElementById('alertDueSoon').checked = Boolean(preferences.alert_due_soon);
+    document.getElementById('alertDueSoonMinutes').value = String(preferences.alert_due_soon_minutes ?? 60);
     document.getElementById('alertOverdue').checked = Boolean(preferences.alert_overdue);
     document.getElementById('notificationEmail').value = preferences.email || '';
     document.getElementById('dailyDigestTime').value = preferences.daily_digest_time || '08:00';
@@ -494,6 +500,7 @@ async function handleSaveEmailPreferences(event) {
     email_enabled: document.getElementById('emailEnabled').checked,
     daily_digest_enabled: document.getElementById('dailyDigestEnabled').checked,
     alert_due_soon: document.getElementById('alertDueSoon').checked,
+    alert_due_soon_minutes: Number(document.getElementById('alertDueSoonMinutes').value),
     alert_overdue: document.getElementById('alertOverdue').checked,
     email: document.getElementById('notificationEmail').value.trim(),
     daily_digest_time: document.getElementById('dailyDigestTime').value,
@@ -1429,6 +1436,7 @@ async function loadProjects() {
 }
 
 async function loadProjectWorkspace(projectId = currentProjectId, selectionVersion = projectSelectionVersion, render = true) {
+  // Fetch all project view data together to avoid serial requests during project switches.
   const workspace = await api(`/api/projects/${projectId}/workspace`);
   if (projectId !== currentProjectId || selectionVersion !== projectSelectionVersion) return false;
   currentProject = { ...currentProject, ...workspace.project };
@@ -2297,10 +2305,13 @@ function folderDepth(folder, allFolders) {
   return depth;
 }
 
-function exportGanttSvg() {
+function exportGanttSvg(format = 'svg') {
   const namespace = 'http://www.w3.org/2000/svg';
   const themeStyle = getComputedStyle(document.documentElement);
-  const themeColors = {
+  const themeColors = format === 'pdf' ? {
+    background: '#ffffff', surface: '#ffffff', border: '#d0d5dd', text: '#17212b',
+    softText: '#344054', mutedText: '#667085', accent: '#178c78', info: '#176b87', warning: '#b54708'
+  } : {
     background: themeStyle.getPropertyValue('--bg').trim() || '#070c14',
     surface: themeStyle.getPropertyValue('--card-bg').trim() || '#0d1420',
     border: themeStyle.getPropertyValue('--card-border').trim() || '#23404a',
@@ -2410,6 +2421,33 @@ function exportGanttSvg() {
   const depGroup = add('g', { transform: `translate(${sideWidth},${headerHeight})`, fill: 'none', stroke: themeColors.info, 'stroke-width': 1.5, 'stroke-dasharray': '4 3', opacity: 0.75 });
   [...overlay.children].forEach(child => depGroup.appendChild(child.cloneNode(true)));
   const xml = new XMLSerializer().serializeToString(svg);
+  if (format === 'pdf') {
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      alert('Allow pop-ups to export the Gantt chart as a PDF.');
+      return;
+    }
+    const titleText = `${currentProject?.name || 'Project'} Gantt chart`;
+    printWindow.document.open();
+    printWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(titleText)}</title><style>
+      @page { size: ${Math.max(1, width)}px ${Math.max(1, height)}px; margin: 0; }
+      * { box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; margin: 0; padding: 0; }
+      body { color: #17212b; font: 12px Arial, sans-serif; }
+      svg { display: block; width: 100%; height: 100%; }
+    </style></head><body></body></html>`);
+    printWindow.document.close();
+    // Use the browser's print-to-PDF support instead of bundling a PDF generation library.
+    const parsedSvg = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    const printSvg = printWindow.document.importNode(parsedSvg.documentElement, true);
+    printWindow.document.body.appendChild(printSvg);
+    printWindow.onafterprint = () => printWindow.close();
+    printWindow.setTimeout(() => {
+      printWindow.focus();
+      printWindow.print();
+    }, 100);
+    return;
+  }
   downloadFile(ganttFilename(), `<?xml version="1.0" encoding="UTF-8"?>\n${xml}`, 'image/svg+xml;charset=utf-8');
 }
 
@@ -2418,6 +2456,7 @@ function renderFolderView() {
   const container = document.getElementById('folderTreeContainer');
   container.innerHTML = '';
 
+  // Build once per render so folder traversal and task counts do not repeatedly scan both arrays.
   const folderIndex = buildFolderTaskIndex(folders, tasks);
   const rootFolders = folderIndex.childFoldersByParent.get('') || [];
   const hasGradedFolders = hasGradedCategories();
@@ -3237,6 +3276,7 @@ function renderGanttView() {
   }
   const lastVisibleDate = new Date(maxDate);
   lastVisibleDate.setDate(lastVisibleDate.getDate() - 1);
+  // Only materialize repetitions intersecting the visible chart range; later dates are generated on range changes.
   const ganttTasks = expandRecurringTasks(baseGanttTasks, projectHolidays, projectNonWorkingDaySet, {
     start: localDateString(minDate),
     end: localDateString(lastVisibleDate)

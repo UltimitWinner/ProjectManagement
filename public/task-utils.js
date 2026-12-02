@@ -9,7 +9,8 @@ function sortValue(task, key, folders, folderPathCache) {
     case 'folder': return getFolderPath(task.folder_id, folders, folderPathCache).toLowerCase();
     case 'priority': return PRIORITY_ORDER.indexOf(task.priority);
     case 'start_date': return task.start_date || 'zzzz';
-    case 'due_date': return task.due_date || 'zzzz';
+    // Keep the date primary, then order timed deadlines before date-only tasks on that date.
+    case 'due_date': return task.due_date ? `${task.due_date}T${task.due_time || '99:99'}` : 'zzzz';
     case 'grade':
       if (task.grade !== null && task.grade !== undefined) return Number(task.grade);
       if (task.earned_points !== null && task.max_points > 0) return (task.earned_points / task.max_points) * 100;
@@ -259,6 +260,7 @@ export function getNextTaskOccurrence(task, fromDate = localDateValue(new Date()
 }
 
 export function expandRecurringTasks(tasks, holidays = [], excludedWeekdays = [], visibleRange = null) {
+  // A visible range avoids expanding years of occurrences the Gantt chart cannot display.
   const holidaySet = holidays instanceof Set ? holidays : new Set(holidays);
   const excludedDays = excludedWeekdays instanceof Set ? excludedWeekdays : new Set([...excludedWeekdays].map(Number));
   const rangeStart = utcDateFromString(visibleRange?.start);
@@ -448,6 +450,7 @@ export function formatCustomFieldValue(field, value) {
 }
 
 export function buildFolderTaskIndex(folders, tasks) {
+  // Pre-group relationships so nested folder views and grade calculations can reuse linear-time indexes.
   const foldersById = new Map(folders.map(folder => [folder.id, folder]));
   const childFoldersByParent = new Map();
   for (const folder of folders) {

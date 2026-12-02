@@ -250,6 +250,7 @@ async function collectDailyDigest(db, user, preferences, localDate) {
         weekendDelivery: task.project_weekend_delivery || preferences.weekend_delivery || 'always',
         holidayDelivery: task.project_holiday_delivery || preferences.holiday_delivery || 'always',
         dueTodayCount: 0,
+        nonWorkingDayCount: 0,
         items: []
       });
       groups.lookaheadDays = Math.max(groups.lookaheadDays, projectLookaheadDays);
@@ -305,11 +306,15 @@ async function collectDailyDigest(db, user, preferences, localDate) {
       repeating: isRepeating
     };
 
+    const dueOnProjectNonWorkingDay = isProjectNonWorkingDate(dueDate, nonWorkingDays, holidays);
     if (daysAhead === 0) taskInfo.dueTodayCount += 1;
     if (daysAhead < 0 && includeOverdue) groups.overdue.push(item);
     else if (daysAhead === 0) groups.dueToday.push(item);
     else if (daysAhead > 0 && daysAhead <= taskInfo.lookaheadDays) groups.upcoming.push(item);
-    if (daysAhead < 0 ? includeOverdue : daysAhead <= taskInfo.lookaheadDays) taskInfo.items.push(item);
+    if (daysAhead < 0 ? includeOverdue : daysAhead <= taskInfo.lookaheadDays) {
+      taskInfo.items.push(item);
+      if (dueOnProjectNonWorkingDay) taskInfo.nonWorkingDayCount += 1;
+    }
   }
 
   const projectModes = project => {
@@ -322,9 +327,7 @@ async function collectDailyDigest(db, user, preferences, localDate) {
   for (const [projectId, info] of projectInfo) {
     const modes = projectModes(info);
     if (modes.some(mode => mode !== 'always')) groups.suppressEmpty = true;
-    if (modes.includes('never')
-      || (modes.includes('due_today') && info.dueTodayCount === 0)
-      || (modes.includes('if_content') && info.items.length === 0)) {
+    if (!shouldDeliverProjectDigest(info, modes)) {
       excludedProjects.add(projectId);
     }
   }
@@ -338,6 +341,18 @@ async function collectDailyDigest(db, user, preferences, localDate) {
     groups[key].sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.title.localeCompare(b.title));
   }
   return groups;
+}
+
+export function shouldDeliverProjectDigest(project, modes) {
+  return !modes.includes('never')
+    && !(modes.includes('due_today') && project.dueTodayCount === 0)
+    && !(modes.includes('if_content') && project.nonWorkingDayCount === 0);
+}
+
+export function isProjectNonWorkingDate(dateValue, nonWorkingDays, holidays) {
+  if (typeof dateValue !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateValue)) return false;
+  const weekday = new Date(`${dateValue}T00:00:00.000Z`).getUTCDay();
+  return nonWorkingDays.includes(weekday) || holidays.includes(dateValue);
 }
 
 function buildDailyDigestEmail(user, localDate, groups, appUrl = '') {
@@ -452,17 +467,23 @@ function taskAlertDeadline(task, timeZone) {
   return localDateTimeEpoch(nextDate.toISOString().slice(0, 10), '00:00', timeZone);
 }
 
-function taskAlertIsEligible(task, alertType, occurrenceKey, now) {
+export function taskAlertIsEligible(task, alertType, occurrenceKey, now) {
   if (!task || task.status === 'done' || task.repeat_frequency || task.occurrence_key !== occurrenceKey) return false;
-  if (alertType === 'due_soon' && (Number(task.alert_due_soon) !== 1 || !task.due_time)) return false;
+  if (alertType === 'due_soon' && Number(task.alert_due_soon) !== 1) return false;
   if (alertType === 'overdue' && Number(task.alert_overdue) !== 1) return false;
   let deadline;
   try { deadline = taskAlertDeadline(task, task.timezone || 'UTC'); } catch { return false; }
   if (!Number.isFinite(deadline)) return false;
   const remaining = deadline - now.getTime();
-  return alertType === 'due_soon'
-    ? remaining > 0 && remaining <= 60 * 60 * 1000
-    : remaining <= 0 && remaining >= -10 * 60 * 1000;
+  if (alertType === 'due_soon') {
+    const configuredMinutes = Number(task.alert_due_soon_minutes);
+    const leadMinutes = [0, 5, 10, 15, 30, 60, 120, 1440].includes(configuredMinutes) ? configuredMinutes : 60;
+    // Cron runs once a minute, so at-deadline alerts use a short grace window for scheduler jitter.
+    return leadMinutes === 0
+      ? remaining <= 0 && remaining >= -10 * 60 * 1000
+      : remaining > 0 && remaining <= leadMinutes * 60 * 1000;
+  }
+  return remaining <= 0 && remaining >= -10 * 60 * 1000;
 }
 
 async function loadCurrentTaskAlerts(db, userId, taskIds) {
@@ -473,15 +494,18 @@ async function loadCurrentTaskAlerts(db, userId, taskIds) {
       COALESCE(t.repeat_frequency, '') AS repeat_frequency,
       p.name AS project_name, f.name AS folder_name,
       t.due_date || 'T' || COALESCE(NULLIF(t.due_time, ''), 'date') AS occurrence_key,
-      pref.email, pref.timezone, pref.alert_due_soon, pref.alert_overdue,
+      pref.email, pref.timezone, pref.alert_due_soon, pref.alert_due_soon_minutes, pref.alert_overdue,
       u.name, u.username, u.system_role
     FROM tasks t
     JOIN projects p ON p.id = t.project_id
     JOIN users u ON u.id = ?
     JOIN user_email_preferences pref ON pref.user_id = u.id
     LEFT JOIN folders f ON f.id = t.folder_id
+    LEFT JOIN user_project_email_preferences project_pref
+      ON project_pref.user_id = u.id AND project_pref.project_id = t.project_id
     WHERE t.id IN (${placeholders}) AND pref.email_enabled = 1
       AND pref.email IS NOT NULL AND pref.email != ''
+      AND COALESCE(project_pref.include_project, 1) = 1
       AND t.status != 'done' AND COALESCE(t.repeat_frequency, '') = ''
       AND EXISTS (
         SELECT 1 FROM project_members pm
@@ -491,11 +515,20 @@ async function loadCurrentTaskAlerts(db, userId, taskIds) {
   return results || [];
 }
 
+function taskAlertLabel(alert) {
+  if (alert.alertType === 'overdue') return 'Overdue';
+  const minutes = Number(alert.alert_due_soon_minutes ?? 60);
+  if (minutes === 0) return 'Due now';
+  if (minutes === 1440) return 'Due within 1 day';
+  if (minutes >= 60) return `Due within ${minutes / 60} hour${minutes === 60 ? '' : 's'}`;
+  return `Due within ${minutes} minutes`;
+}
+
 function buildTaskAlertEmail(user, alerts, appUrl = '') {
   const dueSoon = alerts.filter(alert => alert.alertType === 'due_soon');
   const overdue = alerts.filter(alert => alert.alertType === 'overdue');
   const alertRows = alerts.map(alert => {
-    const label = alert.alertType === 'overdue' ? 'Overdue' : 'Due within one hour';
+    const label = taskAlertLabel(alert);
     const accent = alert.alertType === 'overdue' ? '#b42318' : '#b54708';
     return `<tr><td style="padding:8px 24px;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e4e7ec;border-radius:10px;background:#fff;"><tr><td style="padding:14px 16px;border-left:4px solid ${accent};"><div style="font-size:11px;font-weight:700;text-transform:uppercase;color:${accent};">${label}</div><div style="padding-top:5px;font-size:15px;font-weight:650;line-height:21px;color:#182230;">${emailEscape(alert.title)}</div><div style="padding-top:5px;font-size:12px;line-height:18px;color:#667085;">${emailEscape(alert.project)}${alert.folder ? ` · ${emailEscape(alert.folder)}` : ''}</div><div style="padding-top:8px;font-size:12px;color:#344054;">Due ${emailEscape(emailDate(alert.due_date, { month: 'short', day: 'numeric' }))}${alert.due_time ? ` at ${emailEscape(alert.due_time)}` : ''}</div></td></tr></table></td></tr>`;
   }).join('');
@@ -505,7 +538,7 @@ function buildTaskAlertEmail(user, alerts, appUrl = '') {
     ? `<tr><td align="center" style="padding:22px 24px 8px;"><a href="${emailEscape(appUrl)}" style="display:inline-block;padding:11px 20px;border-radius:8px;background:#178c78;color:#fff;text-decoration:none;font-size:14px;font-weight:650;">Open MyPlan</a></td></tr>`
     : '';
   const html = `<!doctype html><html><body style="margin:0;padding:0;background:#f2f4f7;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#182230;"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f2f4f7;padding:24px 12px;"><tr><td align="center"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;border-collapse:separate;border-spacing:0;background:#fff;border:1px solid #e4e7ec;border-radius:16px;overflow:hidden;"><tr><td style="padding:22px 24px;background:#132a3a;color:#fff;"><div style="font-size:12px;letter-spacing:1.5px;text-transform:uppercase;color:#a5f3e3;font-weight:700;">MYPLAN · TASK ALERT</div><h1 style="margin:10px 0 0;font-size:23px;line-height:30px;color:#fff;">${title}</h1><div style="padding-top:5px;font-size:14px;color:#d0d5dd;">Hi ${emailEscape(user.name || user.username)}, here’s your task update.</div></td></tr>${alertRows}${appLink}<tr><td style="padding:20px 24px 22px;text-align:center;color:#98a2b3;font-size:11px;line-height:17px;">You can adjust task email alerts in your MyPlan email preferences.</td></tr></table></td></tr></table></body></html>`;
-  const text = [title, `Hi ${user.name || user.username}, here’s your task update.`, '', ...alerts.map(alert => `${alert.alertType === 'overdue' ? 'OVERDUE' : 'DUE WITHIN ONE HOUR'}: ${alert.title} — ${alert.project}${alert.folder ? ` / ${alert.folder}` : ''} — Due ${alert.due_date}${alert.due_time ? ` at ${alert.due_time}` : ''}`), '', ...(appUrl ? [`Open MyPlan: ${appUrl}`] : [])].join('\n');
+  const text = [title, `Hi ${user.name || user.username}, here is your task update.`, '', ...alerts.map(alert => `${taskAlertLabel(alert).toUpperCase()}: ${alert.title} - ${alert.project}${alert.folder ? ` / ${alert.folder}` : ''} - Due ${alert.due_date}${alert.due_time ? ` at ${alert.due_time}` : ''}`), '', ...(appUrl ? [`Open MyPlan: ${appUrl}`] : [])].join('\n');
   return { subject: `MyPlan task alert · ${alerts.length} task${alerts.length === 1 ? '' : 's'}`, html, text };
 }
 
@@ -514,9 +547,10 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
   const dayBefore = new Date(now);
   dayBefore.setUTCDate(dayBefore.getUTCDate() - 1);
   const dayAfter = new Date(now);
-  dayAfter.setUTCDate(dayAfter.getUTCDate() + 1);
+  // Allow a 24-hour lead window plus timezone offsets when selecting candidate due dates.
+  dayAfter.setUTCDate(dayAfter.getUTCDate() + 3);
   const { results } = await env.DB.prepare(`
-    SELECT pref.user_id, pref.email, pref.timezone, pref.alert_due_soon, pref.alert_overdue,
+    SELECT pref.user_id, pref.email, pref.timezone, pref.alert_due_soon, pref.alert_due_soon_minutes, pref.alert_overdue,
       pref.updated_at AS preference_updated_at, u.name, u.username, u.system_role,
       t.id AS task_id, t.project_id, t.title, t.status, t.due_date, t.due_time,
       COALESCE(t.repeat_frequency, '') AS repeat_frequency,
@@ -528,7 +562,10 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
       AND (pref.alert_due_soon = 1 OR pref.alert_overdue = 1)
     JOIN users u ON u.id = pref.user_id
     LEFT JOIN folders f ON f.id = t.folder_id
+    LEFT JOIN user_project_email_preferences project_pref
+      ON project_pref.user_id = pref.user_id AND project_pref.project_id = t.project_id
     WHERE pref.email IS NOT NULL AND pref.email != ''
+      AND COALESCE(project_pref.include_project, 1) = 1
       AND t.status != 'done' AND COALESCE(t.repeat_frequency, '') = ''
       AND t.due_date IS NOT NULL AND t.due_date != ''
       AND t.due_date BETWEEN ? AND ?
@@ -564,7 +601,12 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
     if (!Number.isFinite(dueAt)) continue;
     const minutesUntilDue = dueAt - now.getTime();
     const alerts = [];
-    if (Number(task.alert_due_soon) === 1 && task.due_time && minutesUntilDue > 0 && minutesUntilDue <= 60 * 60 * 1000) {
+    const configuredLead = Number(task.alert_due_soon_minutes);
+    const leadMinutes = [0, 5, 10, 15, 30, 60, 120, 1440].includes(configuredLead) ? configuredLead : 60;
+    const dueSoonWindow = leadMinutes === 0
+      ? minutesUntilDue <= 0 && minutesUntilDue >= -10 * 60 * 1000
+      : minutesUntilDue > 0 && minutesUntilDue <= leadMinutes * 60 * 1000;
+    if (Number(task.alert_due_soon) === 1 && dueSoonWindow) {
       alerts.push('due_soon');
     }
     if (Number(task.alert_overdue) === 1 && minutesUntilDue <= 0 && minutesUntilDue >= -10 * 60 * 1000) {
@@ -577,7 +619,7 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
       byUser.set(task.user_id, group);
     }
     for (const alertType of alerts) {
-      group.tasks.push({ ...task, alertType });
+      group.tasks.push({ ...task, alertType, alert_due_soon_minutes: leadMinutes });
     }
   }
 
@@ -755,6 +797,7 @@ async function recordLoginAttempt(db, key, limit, windowMs = 60000) {
 // Table schema initialization & migration
 const initializedDatabases = new WeakMap();
 async function initTables(db) {
+  // D1 bindings can serve many requests in one isolate; share initialization work there.
   if (initializedDatabases.has(db)) return initializedDatabases.get(db);
   const initialization = initializeTables(db);
   initializedDatabases.set(db, initialization);
@@ -1001,6 +1044,7 @@ async function initializeTables(db) {
     ['user_email_preferences', 'lookahead_days', 'INTEGER NOT NULL DEFAULT 7'],
     ['user_email_preferences', 'daily_digest_enabled', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_email_preferences', 'alert_due_soon', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_email_preferences', 'alert_due_soon_minutes', 'INTEGER NOT NULL DEFAULT 60'],
     ['user_email_preferences', 'alert_overdue', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_email_preferences', 'include_undated_open', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_email_preferences', 'weekend_delivery', "TEXT NOT NULL DEFAULT 'always'"],
@@ -1537,6 +1581,7 @@ app.get('/api/notifications/preferences', async (c) => {
       email_enabled: Boolean(row.email_enabled),
       daily_digest_enabled: Boolean(row.daily_digest_enabled),
       alert_due_soon: Boolean(row.alert_due_soon),
+      alert_due_soon_minutes: row.alert_due_soon_minutes == null ? 60 : Number(row.alert_due_soon_minutes),
       alert_overdue: Boolean(row.alert_overdue),
       daily_digest_time: row.daily_digest_time || '08:00',
       timezone: row.timezone || 'UTC',
@@ -1547,7 +1592,7 @@ app.get('/api/notifications/preferences', async (c) => {
       holiday_delivery: row.holiday_delivery || 'always'
     } : {
       email: '', email_enabled: false, daily_digest_enabled: false,
-      alert_due_soon: false, alert_overdue: false, daily_digest_time: '08:00', timezone: 'UTC',
+      alert_due_soon: false, alert_due_soon_minutes: 60, alert_overdue: false, daily_digest_time: '08:00', timezone: 'UTC',
       include_overdue: true, lookahead_days: 7, include_undated_open: false,
       weekend_delivery: 'always', holiday_delivery: 'always'
     },
@@ -1573,6 +1618,10 @@ app.put('/api/notifications/preferences', async (c) => {
   const email_enabled = body.email_enabled === true || body.email_enabled === 1 || body.email_enabled === 'true';
   const daily_digest_enabled = body.daily_digest_enabled === true || body.daily_digest_enabled === 1 || body.daily_digest_enabled === 'true';
   const alert_due_soon = body.alert_due_soon === true || body.alert_due_soon === 1 || body.alert_due_soon === 'true';
+  const alert_due_soon_minutes = Number(body.alert_due_soon_minutes ?? 60);
+  if (![0, 5, 10, 15, 30, 60, 120, 1440].includes(alert_due_soon_minutes)) {
+    return c.json({ error: 'Choose a valid task reminder lead time.' }, 400);
+  }
   const alert_overdue = body.alert_overdue === true || body.alert_overdue === 1 || body.alert_overdue === 'true';
   const email = sanitizeString(body.email || '', 254).toLowerCase();
   if (email_enabled && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -1658,14 +1707,15 @@ app.put('/api/notifications/preferences', async (c) => {
 
   const statements = [c.env.DB.prepare(`
     INSERT INTO user_email_preferences (
-      user_id, email, email_enabled, daily_digest_enabled, alert_due_soon, alert_overdue, daily_digest_time, timezone,
+      user_id, email, email_enabled, daily_digest_enabled, alert_due_soon, alert_due_soon_minutes, alert_overdue, daily_digest_time, timezone,
       include_overdue, lookahead_days, include_undated_open, weekend_delivery, holiday_delivery, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(user_id) DO UPDATE SET
       email = excluded.email,
       email_enabled = excluded.email_enabled,
       daily_digest_enabled = excluded.daily_digest_enabled,
       alert_due_soon = excluded.alert_due_soon,
+      alert_due_soon_minutes = excluded.alert_due_soon_minutes,
       alert_overdue = excluded.alert_overdue,
       daily_digest_time = excluded.daily_digest_time,
       timezone = excluded.timezone,
@@ -1676,7 +1726,7 @@ app.put('/api/notifications/preferences', async (c) => {
       holiday_delivery = excluded.holiday_delivery,
       updated_at = CURRENT_TIMESTAMP
   `).bind(user.id, email || null, email_enabled ? 1 : 0, daily_digest_enabled ? 1 : 0,
-    alert_due_soon ? 1 : 0, alert_overdue ? 1 : 0, daily_digest_time, timezone,
+    alert_due_soon ? 1 : 0, alert_due_soon_minutes, alert_overdue ? 1 : 0, daily_digest_time, timezone,
     include_overdue, lookahead_days, include_undated_open, weekend_delivery, holiday_delivery)];
   if (projectPreferences) {
     statements.push(c.env.DB.prepare('DELETE FROM user_project_email_preferences WHERE user_id = ?').bind(user.id));
@@ -1983,6 +2033,7 @@ app.get('/api/projects/:id', async (c) => {
 });
 
 function projectTasksStatement(db, projectId) {
+  // Aggregate relations in SQL so project views need one task query instead of per-task follow-ups.
   return db.prepare(`
     SELECT t.*,
       COALESCE((SELECT json_group_array(td.depends_on_task_id)
@@ -2021,6 +2072,7 @@ app.get('/api/projects/:id/workspace', async (c) => {
 
   const db = c.env.DB;
   const projectId = c.req.param('id');
+  // Check access before loading any project data; the browser's project list is not an authorization boundary.
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Access denied' }, 403);
 
@@ -2665,6 +2717,7 @@ app.post('/api/projects/:id/tasks/bulk-create', async (c) => {
   }
 
   const tasks = [];
+  // Keep batches bounded for D1; task rows go first so related writes can reference them.
   const taskStatements = [];
   const relatedStatements = [];
   for (const taskBody of taskBodies) {
@@ -2704,6 +2757,7 @@ app.patch('/api/projects/:id/tasks/bulk-dependencies', async (c) => {
 
   const taskIds = [...new Set(updates.flatMap(item => [item.task_id, ...item.dependencies]))];
   if (taskIds.length > 500) return c.json({ error: 'A dependency update batch may reference at most 500 tasks.' }, 400);
+  // Validate every referenced task against this project before changing dependency rows.
   const placeholders = taskIds.map(() => '?').join(',');
   const { results } = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND id IN (${placeholders})`)
     .bind(projectId, ...taskIds).all();

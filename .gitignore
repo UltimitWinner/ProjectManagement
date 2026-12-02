@@ -63,3 +63,7 @@ $RECYCLE.BIN/
 *.myplan-import.json
 __pycache__/
 *.py[cod]
+
+# misc
+TODO.md
+.codex/*

@@ -72,6 +72,20 @@ test('sorts tasks by saved manual order', () => {
   assert.deepEqual(sortTasks(tasks, [], [{ key: 'manual_order', dir: 'asc' }]).map(task => task.id), ['first', 'second', 'third', 'unranked']);
 });
 
+test('sorts list due dates by date and then due time', () => {
+  const tasks = [
+    { id: 'date-only', due_date: '2026-12-05', due_time: '' },
+    { id: 'late', due_date: '2026-12-05', due_time: '15:30' },
+    { id: 'early', due_date: '2026-12-05', due_time: '09:00' },
+    { id: 'next-day', due_date: '2026-12-06', due_time: '08:00' },
+    { id: 'undated', due_date: '', due_time: '' },
+  ];
+  assert.deepEqual(sortTasks(tasks, [], [{ key: 'due_date', dir: 'asc' }]).map(task => task.id),
+    ['early', 'late', 'date-only', 'next-day', 'undated']);
+  assert.deepEqual(sortTasks(tasks, [], [{ key: 'due_date', dir: 'desc' }]).map(task => task.id),
+    ['undated', 'next-day', 'date-only', 'late', 'early']);
+});
+
 test('builds nested folder rows and labels every repeated interrupted folder group', () => {
   const folders = [
     { id: 'course', name: 'Course', parent_id: null },

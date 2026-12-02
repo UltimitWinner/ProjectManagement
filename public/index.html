@@ -9,6 +9,9 @@
   <meta http-equiv="X-Content-Type-Options" content="nosniff">
   <title>MyPlan - Project & Coursework Manager</title>
   <link rel="icon" type="image/svg+xml" href="/mylogo.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/myplan-icon-180.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <meta name="theme-color" content="#132a3a">
   <link rel="stylesheet" href="styles.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -97,7 +100,18 @@
           </div>
           <div class="form-group form-checkbox-group">
             <label for="dailyDigestEnabled"><input type="checkbox" id="dailyDigestEnabled"> Send a daily digest</label>
-            <label for="alertDueSoon"><input type="checkbox" id="alertDueSoon"> Alert me one hour before a task is due</label>
+            <label for="alertDueSoon"><input type="checkbox" id="alertDueSoon"> Send a task deadline reminder</label>
+            <label for="alertDueSoonMinutes">Reminder timing</label>
+            <select id="alertDueSoonMinutes">
+              <option value="0">At due time</option>
+              <option value="5">5 minutes before</option>
+              <option value="10">10 minutes before</option>
+              <option value="15">15 minutes before</option>
+              <option value="30">30 minutes before</option>
+              <option value="60" selected>1 hour before</option>
+              <option value="120">2 hours before</option>
+              <option value="1440">1 day before</option>
+            </select>
             <label for="alertOverdue"><input type="checkbox" id="alertOverdue"> Alert me when a task becomes overdue</label>
             <small class="form-hint">Each selected alert is sent at most once per deadline. Repeating tasks are ignored, and tasks completed before sending are suppressed. Date-only tasks become overdue at midnight in your selected time zone.</small>
           </div>
@@ -129,7 +143,7 @@
                 <option value="always">Send every day, including weekends</option>
                 <option value="never">Skip weekends</option>
                 <option value="due_today">On project weekends, send only if a digest task is due today</option>
-                <option value="if_content">On project weekends, send only if the digest has tasks</option>
+                <option value="if_content">On project weekends, send only if a digest task is due on a non-working day</option>
               </select>
             </div>
             <div class="form-group">
@@ -138,17 +152,17 @@
                 <option value="always">Send every day, including project holidays</option>
                 <option value="never">Skip project holidays</option>
                 <option value="due_today">On project holidays, send only if a digest task is due today</option>
-                <option value="if_content">On project holidays, send only if the digest has tasks</option>
+                <option value="if_content">On project holidays, send only if a digest task is due on a non-working day</option>
               </select>
             </div>
           </div>
+          </div>
           <fieldset class="project-digest-preferences">
-            <legend>Per-project digest settings</legend>
-            <p class="form-hint">Choose which projects appear and override task or calendar rules for individual projects. “Use general setting” follows the options above.</p>
+            <legend>Per-project email settings</legend>
+            <p class="form-hint">Choose which projects can send emails. Digest-specific options are available when the daily digest is enabled.</p>
             <div id="projectDigestSettingsList" class="project-digest-settings-list"></div>
           </fieldset>
-          <p class="form-hint">Weekend rules use each project’s non-working weekdays, and holiday rules use that project’s holiday calendar. Rules apply per project. “Only if the digest has tasks” includes future tasks such as one due tomorrow. Completed one-time tasks are omitted; repeating tasks show their next non-overdue occurrence.</p>
-          </div>
+          <p class="form-hint">Weekend and holiday rules use each project's calendar. With “only if a digest task is due on a non-working day,” weekday-only tasks do not trigger a weekend or holiday digest. Completed one-time tasks are omitted; repeating tasks show their next non-overdue occurrence.</p>
         </div>
         <p id="emailSenderStatus" class="form-hint" role="status"></p>
         <p id="emailPreferencesStatus" class="form-hint hidden" role="status"></p>
@@ -470,6 +484,7 @@
               names</button>
             <button type="button" class="btn-secondary gantt-control-button" id="exportGanttSvg">Export Gantt
               SVG</button>
+            <button type="button" class="btn-secondary gantt-control-button" id="exportGanttPdf">Export Gantt PDF</button>
           </div>
         </div>
         <div class="gantt-viewport" id="ganttViewport">
