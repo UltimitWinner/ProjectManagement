@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN last_edited_by TEXT DEFAULT NULL;

@@ -1558,6 +1558,13 @@ body {
   font-size: 0.78rem;
 }
 
+/* iOS zooms the page when a focused form control uses text smaller than 16px. */
+@media (max-width: 760px) {
+  #listView .list-edit-control {
+    font-size: 16px;
+  }
+}
+
 .list-edit-control[multiple] {
   min-width: 13rem;
   min-height: 5.5rem;

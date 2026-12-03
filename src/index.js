@@ -989,6 +989,7 @@ async function initializeTables(db) {
       sort_order INTEGER DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      last_edited_by TEXT DEFAULT NULL,
       FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS task_dependencies (
@@ -1037,6 +1038,7 @@ async function initializeTables(db) {
     ['tasks', 'repeat_frequency', "TEXT NOT NULL DEFAULT ''"],
     ['tasks', 'repeat_interval', 'INTEGER NOT NULL DEFAULT 1'],
     ['tasks', 'repeat_until', 'TEXT DEFAULT NULL'],
+    ['tasks', 'last_edited_by', 'TEXT DEFAULT NULL'],
     ['tasks', 'start_time', 'TEXT'],
     ['tasks', 'due_time', 'TEXT'],
     ['tasks', 'open_at', 'TEXT'],
@@ -2099,12 +2101,13 @@ app.get('/api/projects/:id', async (c) => {
 function projectTasksStatement(db, projectId) {
   // Aggregate relations in SQL so project views need one task query instead of per-task follow-ups.
   return db.prepare(`
-    SELECT t.*,
+    SELECT t.*, editor.name AS last_edited_by_name, editor.username AS last_edited_by_username,
       COALESCE((SELECT json_group_array(td.depends_on_task_id)
         FROM task_dependencies td WHERE td.task_id = t.id), '[]') AS dependencies_json,
       COALESCE((SELECT json_group_object(tcv.custom_field_id, tcv.value)
         FROM task_custom_values tcv WHERE tcv.task_id = t.id), '{}') AS custom_values_json
     FROM tasks t
+    LEFT JOIN users editor ON editor.id = t.last_edited_by
     WHERE t.project_id = ?
     ORDER BY CASE WHEN t.sort_order IS NULL THEN 1 ELSE 0 END,
       t.sort_order ASC, t.start_date ASC, t.created_at ASC
@@ -2643,8 +2646,9 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
     return c.json({ error: 'task_ids must be an array of unique task IDs.' }, 400);
   }
 
-  const { results: projectTasks } = await db.prepare('SELECT id FROM tasks WHERE project_id = ?').bind(projectId).all();
-  const existingIds = new Set((projectTasks || []).map(task => task.id));
+  const { results: projectTasks } = await db.prepare('SELECT id, sort_order, status, status_label FROM tasks WHERE project_id = ?').bind(projectId).all();
+  const existingTasks = new Map((projectTasks || []).map(task => [task.id, task]));
+  const existingIds = new Set(existingTasks.keys());
   if (taskIds.length !== existingIds.size || taskIds.some(id => !existingIds.has(id))) {
     return c.json({ error: 'task_ids must include every task in this project exactly once.' }, 400);
   }
@@ -2657,18 +2661,29 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
     return c.json({ error: 'status_labels must map project task IDs to labels of 60 characters or fewer.' }, 400);
   }
 
+  const editedTaskIds = new Set(taskIds.filter((id, index) => {
+    const existing = existingTasks.get(id);
+    const nextStatus = Object.hasOwn(statuses, id) ? statuses[id] : existing.status;
+    const nextStatusLabel = Object.hasOwn(statusLabels, id)
+      ? sanitizeString(statusLabels[id], 60)
+      : (Object.hasOwn(statuses, id) && nextStatus !== existing.status ? '' : existing.status_label);
+    return existing.sort_order === null || Number(existing.sort_order) !== index
+      || nextStatus !== existing.status || nextStatusLabel !== existing.status_label;
+  }));
   await db.batch(taskIds.map((id, index) => db.prepare(`
     UPDATE tasks
-    SET sort_order = ?, status = COALESCE(?, status),
+    SET sort_order = ?, status = COALESCE(?, status), last_edited_by = COALESCE(?, last_edited_by),
         status_label = CASE WHEN ? = 1 THEN ? WHEN ? IS NOT NULL THEN '' ELSE status_label END,
-        updated_at = CURRENT_TIMESTAMP
+        updated_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE updated_at END
     WHERE id = ? AND project_id = ?
   `).bind(
     index,
     Object.hasOwn(statuses, id) ? statuses[id] : null,
+    editedTaskIds.has(id) ? user.id : null,
     Object.hasOwn(statusLabels, id) ? 1 : 0,
     Object.hasOwn(statusLabels, id) ? sanitizeString(statusLabels[id], 60) : null,
     Object.hasOwn(statuses, id) ? statuses[id] : null,
+    editedTaskIds.has(id) ? user.id : null,
     id,
     projectId
   )));
@@ -2697,8 +2712,8 @@ app.patch('/api/tasks/:id/folder', async (c) => {
   // Append in the destination folder so the move is visible immediately in its existing task order.
   await db.prepare(`UPDATE tasks SET folder_id = ?, sort_order = (
     SELECT COALESCE(MAX(sort_order), -1) + 1 FROM tasks WHERE project_id = ? AND folder_id = ?
-  ), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?`)
-    .bind(folderId, task.project_id, folderId, taskId, task.project_id).run();
+  ), last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?`)
+    .bind(folderId, task.project_id, folderId, user.id, taskId, task.project_id).run();
   return c.json({ success: true, folder_id: folderId });
 });
 
@@ -2739,7 +2754,7 @@ app.post('/api/projects/:id/tasks/bulk-delete', async (c) => {
   return c.json({ success: true, deleted: taskIds.length });
 });
 
-function prepareTaskInsert(db, projectId, body, id) {
+function prepareTaskInsert(db, projectId, body, id, editorId) {
   const repeat = normalizeRepeatRule(body);
   if (!repeat.valid) return { error: repeat.error };
   const title = sanitizeString(body.title || 'Untitled Task', 200);
@@ -2754,8 +2769,8 @@ function prepareTaskInsert(db, projectId, body, id) {
     title,
     description,
     statement: db.prepare(`
-      INSERT INTO tasks (id, project_id, folder_id, title, description, status, status_label, priority, start_date, due_date, start_time, due_time, open_at, progress, color, earned_points, max_points, grade, weight_override, extra_credit, never_drop, repeat_frequency, repeat_interval, repeat_until)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO tasks (id, project_id, folder_id, title, description, status, status_label, priority, start_date, due_date, start_time, due_time, open_at, progress, color, earned_points, max_points, grade, weight_override, extra_credit, never_drop, repeat_frequency, repeat_interval, repeat_until, last_edited_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       id, projectId, folderId, title, description, status, sanitizeString(body.status_label || '', 60), priority,
       body.start_date || null, body.due_date || null, normalizeTime(body.start_time), normalizeTime(body.due_time),
@@ -2764,7 +2779,7 @@ function prepareTaskInsert(db, projectId, body, id) {
       body.max_points !== undefined && body.max_points !== '' && body.max_points !== null ? Number(body.max_points) : null,
       body.grade !== undefined && body.grade !== '' && body.grade !== null ? Number(body.grade) : null,
       body.weight_override !== undefined && body.weight_override !== '' && body.weight_override !== null ? Number(body.weight_override) : null,
-      extraCredit, neverDrop, repeat.frequency, repeat.interval, repeat.until
+      extraCredit, neverDrop, repeat.frequency, repeat.interval, repeat.until, editorId
     )
   };
 }
@@ -2812,7 +2827,7 @@ app.post('/api/projects/:id/tasks/bulk-create', async (c) => {
   const relatedStatements = [];
   for (const taskBody of taskBodies) {
     const id = 'task-' + generateSalt().substring(0, 8);
-    const prepared = prepareTaskInsert(db, projectId, taskBody, id);
+    const prepared = prepareTaskInsert(db, projectId, taskBody, id, user.id);
     if (prepared.error) return c.json({ error: prepared.error }, 400);
     tasks.push({ id, title: prepared.title, description: prepared.description });
     taskStatements.push(prepared.statement);
@@ -2856,6 +2871,8 @@ app.patch('/api/projects/:id/tasks/bulk-dependencies', async (c) => {
 
   const statements = [];
   for (const item of updates) {
+    statements.push(db.prepare('UPDATE tasks SET last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?')
+      .bind(user.id, item.task_id, projectId));
     statements.push(db.prepare('DELETE FROM task_dependencies WHERE task_id = ?').bind(item.task_id));
     for (const dependencyId of new Set(item.dependencies)) {
       if (dependencyId === item.task_id) continue;
@@ -2881,7 +2898,7 @@ app.post('/api/projects/:id/tasks', async (c) => {
 
   const body = await c.req.json();
   const id = 'task-' + generateSalt().substring(0, 8);
-  const prepared = prepareTaskInsert(db, projectId, body, id);
+  const prepared = prepareTaskInsert(db, projectId, body, id, user.id);
   if (prepared.error) return c.json({ error: prepared.error }, 400);
   await prepared.statement.run();
   const relatedWrites = [];
@@ -2925,7 +2942,7 @@ app.put('/api/tasks/:id', async (c) => {
     UPDATE tasks
     SET title = ?, description = ?, folder_id = ?, status = ?, status_label = ?, priority = ?, start_date = ?, due_date = ?, start_time = ?, due_time = ?, open_at = ?, progress = ?, color = ?,
         earned_points = ?, max_points = ?, grade = ?, weight_override = ?, extra_credit = ?, never_drop = ?,
-        repeat_frequency = ?, repeat_interval = ?, repeat_until = ?, updated_at = CURRENT_TIMESTAMP
+        repeat_frequency = ?, repeat_interval = ?, repeat_until = ?, last_edited_by = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).bind(
     title,
@@ -2950,6 +2967,7 @@ app.put('/api/tasks/:id', async (c) => {
     repeat.frequency,
     repeat.interval,
     repeat.until,
+    user.id,
     id
   ).run();
 
@@ -2978,6 +2996,109 @@ app.put('/api/tasks/:id', async (c) => {
   return c.json({ success: true });
 });
 
+app.patch('/api/tasks/:id/field', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+
+  const db = c.env.DB;
+  const id = c.req.param('id');
+  const task = await db.prepare('SELECT project_id FROM tasks WHERE id = ?').bind(id).first();
+  if (!task) return c.json({ error: 'Task not found' }, 404);
+  const access = await getProjectAccessLevel(db, task.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+
+  let body;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
+  const field = body?.field;
+  const value = body?.value;
+
+  // Inline edits are restricted to one validated field so a stale list row cannot overwrite other task changes.
+  if (field === 'custom_value') {
+    const customFieldId = sanitizeString(body.custom_field_id || '', 50);
+    const customField = await db.prepare('SELECT id FROM custom_fields WHERE id = ? AND project_id = ?')
+      .bind(customFieldId, task.project_id).first();
+    if (!customField) return c.json({ error: 'Custom field not found in this project.' }, 400);
+    const statements = [db.prepare('UPDATE tasks SET last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .bind(user.id, id)];
+    if (value === null || value === '') {
+      statements.push(db.prepare('DELETE FROM task_custom_values WHERE task_id = ? AND custom_field_id = ?').bind(id, customFieldId));
+    } else {
+      statements.push(db.prepare('INSERT OR REPLACE INTO task_custom_values (task_id, custom_field_id, value) VALUES (?, ?, ?)')
+        .bind(id, customFieldId, sanitizeString(String(value), 500)));
+    }
+    await db.batch(statements);
+    return c.json({ success: true });
+  }
+
+  if (field === 'dependencies') {
+    if (!Array.isArray(value) || value.length > 100 || value.some(depId => typeof depId !== 'string' || !depId)) {
+      return c.json({ error: 'Dependencies must be a list of tasks in this project.' }, 400);
+    }
+    const dependencyIds = [...new Set(value)].filter(depId => depId !== id);
+    if (dependencyIds.length) {
+      const placeholders = dependencyIds.map(() => '?').join(',');
+      const { results } = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND id IN (${placeholders})`)
+        .bind(task.project_id, ...dependencyIds).all();
+      if ((results || []).length !== dependencyIds.length) return c.json({ error: 'Every dependency must belong to this project.' }, 400);
+    }
+    const statements = [
+      db.prepare('DELETE FROM task_dependencies WHERE task_id = ?').bind(id),
+      db.prepare('UPDATE tasks SET last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(user.id, id)
+    ];
+    for (const dependencyId of dependencyIds) {
+      statements.push(db.prepare('INSERT INTO task_dependencies (id, task_id, depends_on_task_id) VALUES (?, ?, ?)')
+        .bind(`dep-${generateSalt().substring(0, 8)}`, id, dependencyId));
+    }
+    await db.batch(statements);
+    return c.json({ success: true });
+  }
+
+  const columnByField = {
+    title: 'title', status: 'status', folder_id: 'folder_id', priority: 'priority',
+    start_date: 'start_date', due_date: 'due_date', earned_points: 'earned_points',
+    max_points: 'max_points', grade: 'grade', progress: 'progress'
+  };
+  const column = columnByField[field];
+  if (!column) return c.json({ error: 'This task field cannot be edited here.' }, 400);
+
+  let cleanValue = value;
+  if (field === 'title') {
+    cleanValue = sanitizeString(value, 200);
+    if (!cleanValue) return c.json({ error: 'Task name is required.' }, 400);
+  } else if (field === 'status') {
+    if (!['todo', 'in_progress', 'done'].includes(value)) return c.json({ error: 'Invalid task status.' }, 400);
+  } else if (field === 'priority') {
+    if (!['none', 'low', 'medium', 'high', 'urgent'].includes(value)) return c.json({ error: 'Invalid task priority.' }, 400);
+  } else if (field === 'folder_id') {
+    cleanValue = sanitizeString(value || '', 50);
+    if (cleanValue) {
+      const folder = await db.prepare('SELECT id FROM folders WHERE id = ? AND project_id = ?').bind(cleanValue, task.project_id).first();
+      if (!folder) return c.json({ error: 'The folder must belong to this project.' }, 400);
+    }
+  } else if (field === 'start_date' || field === 'due_date') {
+    cleanValue = value === '' || value === null ? null : value;
+    if (cleanValue !== null) {
+      const date = new Date(`${cleanValue}T00:00:00.000Z`);
+      if (typeof cleanValue !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(cleanValue)
+        || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== cleanValue) {
+        return c.json({ error: 'Enter a valid calendar date.' }, 400);
+      }
+    }
+  } else if (field === 'progress') {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return c.json({ error: 'Completion must be a number from 0 to 100.' }, 400);
+    cleanValue = Math.max(0, Math.min(100, number));
+  } else {
+    cleanValue = value === '' || value === null ? null : Number(value);
+    if (cleanValue !== null && !Number.isFinite(cleanValue)) return c.json({ error: 'Enter a valid number.' }, 400);
+  }
+
+  await db.prepare(`UPDATE tasks SET ${column} = ?, ${field === 'status' ? "status_label = ''," : ''}
+    last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+    .bind(cleanValue, user.id, id).run();
+  return c.json({ success: true, field, value: cleanValue });
+});
+
 app.patch('/api/tasks/:id/status', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
@@ -2995,7 +3116,7 @@ app.patch('/api/tasks/:id/status', async (c) => {
     return c.json({ error: 'Invalid task status' }, 400);
   }
 
-  await db.prepare('UPDATE tasks SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(status, id).run();
+  await db.prepare('UPDATE tasks SET status = ?, last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(status, user.id, id).run();
   return c.json({ success: true, status });
 });
 
