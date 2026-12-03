@@ -3542,7 +3542,15 @@ function renderGanttView() {
     start: localDateString(minDate),
     end: localDateString(lastVisibleDate)
   });
-  const storedGanttRows = buildGanttRows(ganttTasks, folders);
+  const hasCustomRange = Boolean(preferences.rangeStart && preferences.rangeEnd && preferences.rangeEnd >= preferences.rangeStart);
+  // A chosen date window controls which task rows exist in the chart, not only where their bars are clipped.
+  const visibleGanttTasks = hasCustomRange
+    ? ganttTasks.filter(task => {
+      const { startDate, dueDate } = taskGanttDateRange(task, today);
+      return startDate < maxDate && dueDate >= minDate;
+    })
+    : ganttTasks;
+  const storedGanttRows = buildGanttRows(visibleGanttTasks, folders);
   const collapsedFolders = new Set(preferences.collapsedFolders);
   const ganttRows = [];
   let collapsedDepth = null;
@@ -3572,7 +3580,7 @@ function renderGanttView() {
   svgLines.innerHTML = '';
 
   const taskDates = new Map();
-  ganttTasks.forEach(task => {
+  visibleGanttTasks.forEach(task => {
     const { startDate, dueDate } = taskGanttDateRange(task, today);
     taskDates.set(task.id, { startDate, dueDate });
   });
