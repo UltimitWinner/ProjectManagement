@@ -2574,8 +2574,10 @@ function exportGanttSvg(format = 'svg') {
         label.textContent = sidebarNodes[index].textContent;
       }
       add('line', { x1: sideWidth, x2: width, y1: rowY + rowHeight, y2: rowY + rowHeight, stroke: themeColors.border, 'stroke-width': 1 });
-      const bar = bars.querySelector(`.gantt-bar-item[data-task-id="${CSS.escape(row.dataset.taskId || '')}"]`);
-      if (bar && !bar.hidden) {
+      // A recurring task has one chart row but a separate bar for each occurrence, so export them all.
+      const taskBars = bars.querySelectorAll(`.gantt-bar-item[data-task-id="${CSS.escape(row.dataset.taskId || '')}"]`);
+      taskBars.forEach(bar => {
+        if (bar.hidden) return;
         const x = sideWidth + parseFloat(bar.style.left || '0');
         const y = headerHeight + parseFloat(bar.style.top || '0');
         const w = parseFloat(bar.style.width || '0');
@@ -2586,7 +2588,7 @@ function exportGanttSvg(format = 'svg') {
         if (progress) add('rect', { x, y, width: Math.min(w, w * parseFloat(progress.style.width || '0') / 100), height: h, rx: 4, fill: getComputedStyle(progress).backgroundColor });
         const label = add('text', { x: x + 7, y: y + h / 2 + 4, fill: getComputedStyle(bar).color, 'font-size': 11, 'font-family': 'Arial, sans-serif' });
         label.textContent = bar.querySelector('span')?.textContent || '';
-      }
+      });
     }
   });
 
