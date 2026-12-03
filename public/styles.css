@@ -1570,6 +1570,11 @@ body {
   min-height: 5.5rem;
 }
 
+.task-last-edited {
+  margin: 0;
+  text-align: right;
+}
+
 .list-edit-details {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));

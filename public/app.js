@@ -3275,7 +3275,7 @@ function renderListView() {
   const sortSummary = document.getElementById('listSortSummary');
   const clearSortButton = document.getElementById('clearListSort');
   const cols = [
-    ['Select', null], ['Status', 'status'], ['Task Title', 'title'], ['Last edited by', null],
+    ['Select', null], ['Status', 'status'], ['Task Title', 'title'],
     ['Folder Path', 'folder'], ['Priority', 'priority'], ['Start Date', 'start_date'], ['Due Date', 'due_date'],
     ['Grade / Score', 'grade'], ['Dependencies', null], ['Progress', 'progress'],
     ...customFields.map(field => [field.name, `custom:${field.id}`]), ['Actions', null]
@@ -3358,12 +3358,10 @@ function renderListView() {
     const calculatedGrade = Number(possible) > 0 && earned !== '' ? `${Math.round((Number(earned) / Number(possible)) * 100)}%` : '';
     const score = `<span data-list-edit-field="grade" title="Grade override">${item.grade !== null && item.grade !== undefined ? `${escapeHtml(item.grade)}% override` : 'Set override'}</span>
       <span class="list-score-points">(<span data-list-edit-field="earned_points" title="Earned points">${earnedDisplay}</span> / <span data-list-edit-field="max_points" title="Possible points">${possibleDisplay}</span>${calculatedGrade ? `, ${calculatedGrade}` : ''})</span>`;
-    const editedBy = item.last_edited_by_name || item.last_edited_by_username || 'Not recorded';
     row.innerHTML = `
       <td><input type="checkbox" class="task-select-checkbox" aria-label="Select task" ${selectedTaskIds.has(item.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}></td>
       <td data-list-edit-field="status">${editOrText('status', listEditSelect('status', statusOptions, item.status, 'Status')) || `<span class="badge badge-${item.status}">${escapeHtml(getTaskStatusLabel(item))}</span>`}</td>
       <td data-list-edit-field="title" style="font-weight:600;">${editOrText('title', listEditInput('title', item.title, 'Task name', 'text', 'maxlength="200" required')) || `${escapeHtml(item.title)}${taskIsGraded && item.extra_credit ? ' <span class="badge badge-custom">Extra Credit</span>' : ''}${taskIsGraded && item.never_drop ? ' <span class="badge badge-custom">Never drop</span>' : ''}`}</td>
-      <td>${escapeHtml(editedBy)}</td>
       <td data-list-edit-field="folder_id">${editOrText('folder_id', listEditSelect('folder_id', listFolderOptions(), item.folder_id || '', 'Folder path')) || `<span class="badge badge-course folder-path-badge">${escapeHtml(folderPath || '-')}</span>`}</td>
       <td data-list-edit-field="priority">${editOrText('priority', listEditSelect('priority', priorityOptions, item.priority, 'Priority')) || `<span class="badge badge-${item.priority}">${escapeHtml(item.priority)}</span>`}</td>
       <td data-list-edit-field="start_date">${editOrText('start_date', listEditInput('start_date', item.start_date, 'Start date', 'date')) || escapeHtml(formatTaskDateAndTime(task.start_date, task.start_time))}</td>
@@ -3385,7 +3383,10 @@ function renderListView() {
       <td>${hasProjectEditAccess() ? `<button class="btn-secondary edit-required" type="button" title="Edit task details" data-action="open-task-details">Details</button>` : '-'}</td>
     `;
     row.addEventListener('dblclick', event => {
-      if (!activeListEditor && !event.target.closest('.task-select-checkbox, .list-edit-control') && Date.now() - lastListDropAt >= 350) openTaskModal(item);
+      if (event.target.closest('button, .task-select-checkbox') || Date.now() - lastListDropAt < 350) return;
+      // A first click may open one inline field; double-click still enters the full editor for the entire task.
+      activeListEditor = null;
+      openTaskModal(item);
     });
     row.addEventListener('keydown', event => handleListEditKeydown(event, item.id));
     row.querySelector('.task-select-checkbox').addEventListener('change', event => {
@@ -3846,6 +3847,11 @@ function updateTaskGradeFieldVisibility() {
 function openTaskModal(task = null, presetFolderId = '') {
   task = task?._recurrenceParent || task;
   document.getElementById('taskModalTitle').textContent = task ? 'Edit Task' : 'Create Task';
+  const attribution = document.getElementById('taskLastEditedBy');
+  attribution.textContent = task
+    ? `Last edited by ${task.last_edited_by_name || task.last_edited_by_username || 'Not recorded'}`
+    : '';
+  attribution.classList.toggle('hidden', !task);
   document.getElementById('taskId').value = task ? task.id : '';
   document.getElementById('taskTitle').value = task ? task.title : '';
   document.getElementById('taskDesc').value = task ? task.description : '';
