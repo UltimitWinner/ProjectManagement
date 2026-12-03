@@ -1060,7 +1060,9 @@ async function initializeTables(db) {
     db.prepare('CREATE INDEX IF NOT EXISTS idx_project_members_user_project ON project_members(user_id, project_id, access_level)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_task_dependencies_depends_on ON task_dependencies(depends_on_task_id, task_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_task_custom_values_field_task ON task_custom_values(custom_field_id, task_id)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)')
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)'),
+    // Keep username lookup and uniqueness consistent even when account names differ only by case.
+    db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)')
   ]);
 }
 
@@ -1079,22 +1081,16 @@ async function ensureBootstrapUser(db, env) {
   const name = typeof env.BOOTSTRAP_NAME === 'string' && env.BOOTSTRAP_NAME.trim()
     ? env.BOOTSTRAP_NAME.trim().slice(0, 100)
     : username;
-  if (!username || password.length < 12 || password.length > 1024 || typeof env.APP_PEPPER !== 'string' || env.APP_PEPPER.length < 32) return false;
-  const existing = await db.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
+  if (!username || !password || password.length > 1024 || typeof env.APP_PEPPER !== 'string' || env.APP_PEPPER.length < 32) return false;
+  const existing = await db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').bind(username).first();
 
   const salt = generateSalt();
   const passwordHash = await hashPassword(password, salt, env.APP_PEPPER);
   const id = existing?.id || `usr-${generateSalt().slice(0, 12)}`;
-  await db.batch([
-    db.prepare(`INSERT INTO users (id, username, password_hash, salt, name, system_role)
-      VALUES (?, ?, ?, ?, ?, 'admin')
-      ON CONFLICT(username) DO UPDATE SET
-        password_hash = excluded.password_hash,
-        salt = excluded.salt,
-        name = excluded.name,
-        system_role = 'admin'`).bind(id, username, passwordHash, salt, name),
-    db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('bootstrap_completed', '1')")
-  ]);
+  const userWrite = existing
+    ? db.prepare("UPDATE users SET password_hash = ?, salt = ?, name = ?, system_role = 'admin' WHERE id = ?").bind(passwordHash, salt, name, id)
+    : db.prepare("INSERT INTO users (id, username, password_hash, salt, name, system_role) VALUES (?, ?, ?, ?, ?, 'admin')").bind(id, username, passwordHash, salt, name);
+  await db.batch([userWrite, db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('bootstrap_completed', '1')")]);
   bootstrapReadyDatabases.add(db);
   return true;
 }
@@ -1745,6 +1741,50 @@ app.put('/api/notifications/preferences', async (c) => {
   return c.json({ success: true, senderConfigured: isEmailSenderConfigured(c.env) });
 });
 
+app.post('/api/auth/register', async (c) => {
+  const db = c.env.DB;
+  await initTables(db);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) {
+    return c.json({ error: 'Password service is not configured.' }, 503);
+  }
+  let body;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Invalid registration payload' }, 400);
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!username || username.length > 80 || !name || name.length > 100 || !password || password.length > 1024) {
+    return c.json({ error: 'Username, name, and password are required. Usernames may be up to 80 characters and names up to 100.' }, 400);
+  }
+
+  // Apply the same IP and normalized-username throttles as login so public registration cannot be used to flood D1.
+  const clientIp = c.req.header('cf-connecting-ip') || 'local-client';
+  const ipKey = await rateLimitKey(`ip:${clientIp}`, c.env.APP_PEPPER);
+  const usernameKey = await rateLimitKey(`username:${username.toLowerCase()}`, c.env.APP_PEPPER);
+  const ipLimited = await recordLoginAttempt(db, `ip:${ipKey}`, 20);
+  const userLimited = await recordLoginAttempt(db, `user:${usernameKey}`, 10);
+  if (ipLimited || userLimited) return c.json({ error: 'Too many attempts. Please wait a minute and try again.' }, 429);
+
+  const salt = generateSalt();
+  const passwordHash = await hashPassword(password, salt, c.env.APP_PEPPER);
+  const id = `usr-${generateSalt().slice(0, 12)}`;
+  try {
+    await db.prepare("INSERT INTO users (id, username, password_hash, salt, name, system_role) VALUES (?, ?, ?, ?, ?, 'user')")
+      .bind(id, username, passwordHash, salt, name).run();
+  } catch {
+    return c.json({ error: 'That username is already in use.' }, 409);
+  }
+
+  // Sign in immediately after registration so the new account can proceed to create a project.
+  const tokenBytes = new Uint8Array(32);
+  crypto.getRandomValues(tokenBytes);
+  const token = 'sess_' + Array.from(tokenBytes).map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
+  await db.prepare('INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)').bind(token, id, expiresAt).run();
+  writeSessionCookie(c, token, 7 * 86400);
+  return c.json({ user: { id, username, name, systemRole: 'user' } }, 201);
+});
+
 app.post('/api/auth/login', async (c) => {
   const db = c.env.DB;
   await initTables(db);
@@ -1780,7 +1820,7 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Too many login attempts. Please wait a minute and try again.' }, 429);
   }
 
-  const user = await db.prepare('SELECT id, username, name, system_role, password_hash, salt FROM users WHERE username = ?').bind(username).first();
+  const user = await db.prepare('SELECT id, username, name, system_role, password_hash, salt FROM users WHERE username = ? COLLATE NOCASE').bind(username).first();
 
   if (!user) {
     await hashPassword(password, 'dummysalt12345678', c.env.APP_PEPPER);
@@ -1830,8 +1870,8 @@ app.post('/api/auth/change-password', async (c) => {
   try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
   const currentPassword = typeof body?.current_password === 'string' ? body.current_password : '';
   const newPassword = typeof body?.new_password === 'string' ? body.new_password : '';
-  if (newPassword.length < 12 || newPassword.length > 1024) {
-    return c.json({ error: 'New password must be between 12 and 1024 characters.' }, 400);
+  if (!newPassword || newPassword.length > 1024) {
+    return c.json({ error: 'New password is required and must be 1024 characters or fewer.' }, 400);
   }
   const db = c.env.DB;
   const account = await db.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
@@ -1871,8 +1911,8 @@ app.post('/api/admin/users', async (c) => {
   if (!username || username.length > 80 || !name || name.length > 100) {
     return c.json({ error: 'Username (1–80 characters) and full name (1–100 characters) are required.' }, 400);
   }
-  if (password.length < 12 || password.length > 1024) {
-    return c.json({ error: 'Password must be between 12 and 1024 characters.' }, 400);
+  if (!password || password.length > 1024) {
+    return c.json({ error: 'Password is required and must be 1024 characters or fewer.' }, 400);
   }
 
   const salt = generateSalt();
@@ -1941,6 +1981,30 @@ app.delete('/api/admin/users/:id', async (c) => {
     if (Number(count) <= 1) return c.json({ error: 'The last system administrator cannot be removed.' }, 409);
   }
   await c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(targetId).run();
+  return c.json({ success: true });
+});
+
+app.delete('/api/auth/account', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  if (user.systemRole === 'admin') return c.json({ error: 'System administrator accounts must be removed by another administrator.' }, 403);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Password service is not configured.' }, 503);
+  let body;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
+  const password = typeof body?.password === 'string' ? body.password : '';
+  const account = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
+  if (!account || !password || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+    return c.json({ error: 'Password is incorrect.' }, 403);
+  }
+
+  // Membership rows cascade with the account; only projects with no membership rows at all are orphaned.
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
+    c.env.DB.prepare(`DELETE FROM projects WHERE NOT EXISTS (
+      SELECT 1 FROM project_members pm WHERE pm.project_id = projects.id
+    )`)
+  ]);
+  writeSessionCookie(c, '', 0);
   return c.json({ success: true });
 });
 
@@ -2610,6 +2674,32 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
   )));
 
   return c.json({ success: true });
+});
+
+app.patch('/api/tasks/:id/folder', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB;
+  const taskId = c.req.param('id');
+  const task = await db.prepare('SELECT id, project_id FROM tasks WHERE id = ?').bind(taskId).first();
+  if (!task) return c.json({ error: 'Task not found' }, 404);
+  const access = await getProjectAccessLevel(db, task.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+
+  let body;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
+  const folderId = sanitizeString(body?.folder_id || '', 50);
+  if (folderId) {
+    const folder = await db.prepare('SELECT id FROM folders WHERE id = ? AND project_id = ?').bind(folderId, task.project_id).first();
+    if (!folder) return c.json({ error: 'The destination folder must belong to this project.' }, 400);
+  }
+
+  // Append in the destination folder so the move is visible immediately in its existing task order.
+  await db.prepare(`UPDATE tasks SET folder_id = ?, sort_order = (
+    SELECT COALESCE(MAX(sort_order), -1) + 1 FROM tasks WHERE project_id = ? AND folder_id = ?
+  ), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?`)
+    .bind(folderId, task.project_id, folderId, taskId, task.project_id).run();
+  return c.json({ success: true, folder_id: folderId });
 });
 
 app.post('/api/projects/:id/tasks/bulk-delete', async (c) => {

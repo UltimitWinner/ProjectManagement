@@ -29,7 +29,7 @@
         <p class="auth-subtitle">Authentication Required to Access Projects & Data</p>
       </div>
 
-      <p class="auth-subtitle">Sign in with your account.</p>
+      <p class="auth-subtitle" id="authModeDescription">Sign in with your account.</p>
 
       <form id="gateLoginForm" class="gate-login-form">
         <div class="form-group">
@@ -43,6 +43,27 @@
         <div id="gateLoginError" class="auth-error-msg hidden"></div>
         <button type="submit" class="btn-primary full-width" style="padding: 0.65rem;">Sign In</button>
       </form>
+      <form id="gateRegisterForm" class="gate-login-form hidden">
+        <div class="form-group">
+          <label for="registerName">Name</label>
+          <input type="text" id="registerName" maxlength="100" required autocomplete="name">
+        </div>
+        <div class="form-group">
+          <label for="registerUsername">Username</label>
+          <input type="text" id="registerUsername" maxlength="80" required autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label for="registerPassword">Password</label>
+          <input type="password" id="registerPassword" maxlength="1024" required autocomplete="new-password">
+        </div>
+        <div class="form-group">
+          <label for="registerPasswordConfirm">Confirm password</label>
+          <input type="password" id="registerPasswordConfirm" maxlength="1024" required autocomplete="new-password">
+        </div>
+        <div id="registerError" class="auth-error-msg hidden" role="alert"></div>
+        <button type="submit" class="btn-primary full-width" style="padding: 0.65rem;">Create account</button>
+      </form>
+      <button type="button" id="toggleAuthMode" class="btn-secondary full-width" style="margin-top: 0.75rem;">Create an account</button>
     </div>
   </div>
 
@@ -58,18 +79,40 @@
           <input id="currentPassword" type="password" autocomplete="current-password" required>
         </div>
         <div class="form-group">
-          <label for="newPassword">New password (at least 12 characters)</label>
-          <input id="newPassword" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required>
+          <label for="newPassword">New password</label>
+          <input id="newPassword" type="password" maxlength="1024" autocomplete="new-password" required>
         </div>
         <div class="form-group">
           <label for="confirmNewPassword">Confirm new password</label>
-          <input id="confirmNewPassword" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required>
+          <input id="confirmNewPassword" type="password" maxlength="1024" autocomplete="new-password" required>
         </div>
         <div id="changePasswordError" class="auth-error-msg hidden" role="alert"></div>
         <div class="modal-footer">
           <div class="footer-spacer"></div>
           <button type="button" class="btn-secondary" id="btnCancelChangePassword">Cancel</button>
           <button type="submit" class="btn-primary">Update password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="deleteAccountModal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Delete account</h2>
+        <button class="modal-close" id="btnCloseDeleteAccount" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="deleteAccountForm">
+        <p>Deleting your account removes your access. Projects with no remaining accounts will also be deleted.</p>
+        <div class="form-group">
+          <label for="deleteAccountPassword">Confirm with your password</label>
+          <input id="deleteAccountPassword" type="password" maxlength="1024" autocomplete="current-password" required>
+        </div>
+        <div id="deleteAccountError" class="auth-error-msg hidden" role="alert"></div>
+        <div class="modal-footer">
+          <div class="footer-spacer"></div>
+          <button type="button" class="btn-secondary" id="btnCancelDeleteAccount">Cancel</button>
+          <button type="submit" class="btn-danger">Delete account</button>
         </div>
       </form>
     </div>
@@ -206,6 +249,11 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-4 h-4" aria-hidden="true">
             <rect x="3" y="5" width="18" height="14" rx="2" />
             <path d="m3 7 9 6 9-6" />
+          </svg>
+        </button>
+        <button id="btnDeleteAccount" class="btn-user-switch" title="Delete Account" aria-label="Delete account">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-4 h-4" aria-hidden="true">
+            <path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14M10 10v6m4-6v6" />
           </svg>
         </button>
         <button id="btnLogout" class="btn-user-switch" title="Log Out / Switch Account">
@@ -945,8 +993,8 @@
           </div>
           <div class="form-row">
             <div class="form-group">
-              <label for="newUserPassword">Initial password (at least 12 characters)</label>
-              <input id="newUserPassword" type="password" minlength="12" maxlength="1024" autocomplete="new-password"
+              <label for="newUserPassword">Initial password</label>
+              <input id="newUserPassword" type="password" maxlength="1024" autocomplete="new-password"
                 required>
             </div>
             <div class="form-group">

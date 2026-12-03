@@ -285,7 +285,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.15s;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
 
 .btn-user-switch:hover {
@@ -323,7 +323,7 @@ body {
   padding: 0.6rem 0.75rem;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
   color: var(--text-secondary);
   font-size: 0.9rem;
 }
@@ -498,7 +498,7 @@ body {
   font-size: 0.85rem;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .view-btn.active {
@@ -518,7 +518,7 @@ body {
   display: contents;
 }
 
-.topbar-more-actions > summary {
+.topbar-more-actions>summary {
   display: none;
 }
 
@@ -604,6 +604,7 @@ body {
 
 /* Small-screen application layout */
 @media (max-width: 760px) {
+
   html,
   body {
     min-width: 320px;
@@ -701,6 +702,7 @@ body {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
   }
 
@@ -735,7 +737,7 @@ body {
 
   .kanban-grid {
     overflow-x: auto;
-    grid-auto-columns: minmax( min(84vw, 300px), 1fr);
+    grid-auto-columns: minmax(min(84vw, 300px), 1fr);
     grid-auto-flow: column;
     grid-template-columns: none;
     overscroll-behavior-x: contain;
@@ -1039,12 +1041,12 @@ body {
   cursor: grabbing;
 }
 
-.folder-node.folder-drop-before > .folder-header-row {
+.folder-node.folder-drop-before>.folder-header-row {
   background: var(--tag-bg);
   box-shadow: inset 0 4px 0 var(--accent), 0 0 0 2px var(--accent);
 }
 
-.folder-node.folder-drop-after > .folder-header-row {
+.folder-node.folder-drop-after>.folder-header-row {
   background: var(--tag-bg);
   box-shadow: inset 0 -4px 0 var(--accent), 0 0 0 2px var(--accent);
 }
@@ -1071,7 +1073,7 @@ body {
   transition: transform 0.15s ease;
 }
 
-.folder-node.collapsed > .folder-header-row .folder-collapse-toggle svg {
+.folder-node.collapsed>.folder-header-row .folder-collapse-toggle svg {
   transform: rotate(0deg);
 }
 
@@ -1100,7 +1102,7 @@ body {
   gap: 0.4rem;
 }
 
-.folder-node.collapsed > .folder-content-area {
+.folder-node.collapsed>.folder-content-area {
   display: none;
 }
 
@@ -1113,13 +1115,12 @@ body {
   padding: 0.55rem 0.85rem;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tree-task-row:hover {
   background: var(--bg-card);
   border-color: var(--line-hover);
-  transform: translateX(2px);
 }
 
 .tree-task-row[draggable="true"] {
@@ -1144,6 +1145,13 @@ body {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
   box-shadow: inset 0 -4px 0 var(--accent);
+}
+
+.folder-content-area.folder-task-drop-target {
+  background: var(--tag-bg);
+  outline: 2px dashed var(--accent-1);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
 }
 
 .tree-task-main {
@@ -1312,7 +1320,6 @@ body {
 }
 
 .task-card:hover {
-  transform: translateY(-2px);
   border-color: var(--line-hover);
   border-left-color: var(--folder-color, var(--border-color));
 }
@@ -1534,6 +1541,109 @@ body {
 .task-table tbody tr:hover {
   background-color: var(--bg-card);
   cursor: pointer;
+}
+
+.task-table tbody tr.list-edit-details-row,
+.task-table tbody tr.list-edit-details-row:hover {
+  background: var(--surface-highlight);
+  cursor: default;
+}
+
+.list-edit-control {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 7rem;
+  padding: 0.35rem 0.45rem;
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.list-edit-control[multiple] {
+  min-width: 13rem;
+  min-height: 5.5rem;
+}
+
+.list-edit-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  align-items: start;
+  gap: 0.75rem;
+}
+
+.list-edit-details > label,
+.list-edit-field,
+.list-repeat-editor > label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.list-edit-details .list-edit-wide {
+  grid-column: 1 / -1;
+}
+
+.list-edit-details textarea.list-edit-control {
+  min-height: 4rem;
+  resize: vertical;
+}
+
+.list-edit-check {
+  align-self: end;
+  flex-direction: row !important;
+  align-items: center;
+  min-height: 2.3rem;
+}
+
+.list-edit-check input,
+.list-color-editor input[type="checkbox"] {
+  width: 1rem;
+  min-width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+
+.list-repeat-editor {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(125px, 1fr));
+  align-items: end;
+  gap: 0.5rem;
+  grid-column: span 2;
+}
+
+.list-color-editor {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.list-color-editor input[type="color"] {
+  width: 3rem;
+  min-width: 3rem;
+  height: 2rem;
+  padding: 0.1rem;
+}
+
+.list-color-editor label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+}
+
+.list-score-editor,
+.list-edit-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 8rem;
+}
+
+.list-edit-actions button {
+  padding: 0.3rem 0.55rem;
+  font-size: 0.75rem;
+  white-space: nowrap;
 }
 
 .task-table tbody tr[draggable="true"] {
@@ -2435,7 +2545,7 @@ textarea:focus {
     position: relative;
   }
 
-  .topbar-more-actions > summary {
+  .topbar-more-actions>summary {
     display: flex;
     align-items: center;
     min-height: 34px;
@@ -2445,15 +2555,15 @@ textarea:focus {
     white-space: nowrap;
   }
 
-  .topbar-more-actions > summary::-webkit-details-marker {
+  .topbar-more-actions>summary::-webkit-details-marker {
     display: none;
   }
 
-  .topbar-more-actions > button {
+  .topbar-more-actions>button {
     display: none;
   }
 
-  .topbar-more-actions[open] > button {
+  .topbar-more-actions[open]>button {
     position: absolute;
     z-index: 20;
     right: 0;
@@ -2464,15 +2574,15 @@ textarea:focus {
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
   }
 
-  .topbar-more-actions[open] > button:first-of-type {
+  .topbar-more-actions[open]>button:first-of-type {
     top: calc(100% + 0.25rem);
   }
 
-  .topbar-more-actions[open] > button:nth-of-type(2) {
+  .topbar-more-actions[open]>button:nth-of-type(2) {
     top: calc(100% + 2.8rem);
   }
 
-  .topbar-more-actions[open] > button:nth-of-type(3) {
+  .topbar-more-actions[open]>button:nth-of-type(3) {
     top: calc(100% + 5.35rem);
   }
 
@@ -2522,11 +2632,11 @@ textarea:focus {
 }
 
 @media (max-width: 760px) {
-  .app-container.mobile-chrome-collapsed > .sidebar {
+  .app-container.mobile-chrome-collapsed>.sidebar {
     display: none;
   }
 
-  .app-container.mobile-chrome-collapsed + .mobile-chrome-reveal {
+  .app-container.mobile-chrome-collapsed+.mobile-chrome-reveal {
     position: fixed;
     z-index: 90;
     top: 0;
@@ -2559,12 +2669,12 @@ textarea:focus {
     overflow: hidden;
   }
 
-  #folderView > .grade-cards-grid {
+  #folderView>.grade-cards-grid {
     flex: 0 0 auto;
     margin-bottom: 0.55rem;
   }
 
-  #folderView > .folders-workspace-card {
+  #folderView>.folders-workspace-card {
     flex: 1 1 0;
     min-height: 0;
   }
@@ -2574,11 +2684,11 @@ textarea:focus {
     min-height: 0;
   }
 
-  #listView > .list-toolbar {
+  #listView>.list-toolbar {
     flex: 0 0 auto;
   }
 
-  #listView > .list-container {
+  #listView>.list-container {
     flex: 1 1 0;
     min-height: 0;
     width: 100%;
@@ -2597,8 +2707,8 @@ textarea:focus {
     gap: 0.25rem 0.45rem;
   }
 
-  .tree-task-main > .badge,
-  .tree-task-main > .badge-custom {
+  .tree-task-main>.badge,
+  .tree-task-main>.badge-custom {
     display: none;
   }
 
@@ -2624,7 +2734,7 @@ textarea:focus {
     white-space: nowrap;
   }
 
-  .tree-task-meta > [data-action="edit-task"] {
+  .tree-task-meta>[data-action="edit-task"] {
     position: absolute;
     top: 0.4rem;
     right: 0.45rem;

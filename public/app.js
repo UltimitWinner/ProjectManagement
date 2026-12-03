@@ -22,6 +22,7 @@ let currentView = 'folder';
 // Sortable keys: 'status','title','folder','priority','start_date','due_date','grade','progress'
 let listSortState = [{ key: 'status', dir: 'asc' }];
 let excludeDoneFromList = false;
+let editingListTaskIds = new Set();
 let selectedTaskIds = new Set();
 let currentDroppedGradeTaskIds = new Set();
 let lastBoardDropAt = 0;
@@ -133,6 +134,8 @@ function setupEventListeners() {
 
   // Auth Gate Form
   gateLoginForm.addEventListener('submit', handleGateLogin);
+  document.getElementById('gateRegisterForm').addEventListener('submit', handleRegister);
+  document.getElementById('toggleAuthMode').addEventListener('click', toggleAuthMode);
   gateLoginForm.querySelectorAll('input').forEach(input => input.addEventListener('keydown', event => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -148,6 +151,14 @@ function setupEventListeners() {
   document.getElementById('btnCloseChangePassword').addEventListener('click', closeChangePasswordModal);
   document.getElementById('btnCancelChangePassword').addEventListener('click', closeChangePasswordModal);
   document.getElementById('changePasswordForm').addEventListener('submit', handleChangePassword);
+  document.getElementById('btnDeleteAccount').addEventListener('click', () => {
+    document.getElementById('deleteAccountForm').reset();
+    document.getElementById('deleteAccountError').classList.add('hidden');
+    document.getElementById('deleteAccountModal').classList.remove('hidden');
+  });
+  document.getElementById('btnCloseDeleteAccount').addEventListener('click', closeDeleteAccountModal);
+  document.getElementById('btnCancelDeleteAccount').addEventListener('click', closeDeleteAccountModal);
+  document.getElementById('deleteAccountForm').addEventListener('submit', handleDeleteOwnAccount);
   document.getElementById('btnEmailPreferences').addEventListener('click', openEmailPreferencesModal);
   document.getElementById('btnCloseEmailPreferences').addEventListener('click', closeEmailPreferencesModal);
   document.getElementById('btnCancelEmailPreferences').addEventListener('click', closeEmailPreferencesModal);
@@ -272,6 +283,7 @@ function setupEventListeners() {
   });
   document.getElementById('listTableBody').addEventListener('click', handleListAction);
   const listTableBody = document.getElementById('listTableBody');
+  listTableBody.addEventListener('click', handleListFieldClick);
   listTableBody.addEventListener('dragstart', handleListDragStart);
   listTableBody.addEventListener('dragend', handleListDragEnd);
   listTableBody.addEventListener('dragover', handleListDragOver);
@@ -280,6 +292,7 @@ function setupEventListeners() {
   document.getElementById('excludeDoneTasks').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
   document.getElementById('excludeDoneTasksGantt').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
   document.getElementById('clearListSort').addEventListener('click', () => {
+    if (editingListTaskIds.size) return;
     listSortState = [];
     saveListPreferences();
     renderListView();
@@ -788,6 +801,7 @@ function listPreferencesKey() {
 }
 
 function loadListPreferences() {
+  editingListTaskIds.clear();
   listSortState = [{ key: 'status', dir: 'asc' }];
   excludeDoneFromList = false;
   try {
@@ -1176,7 +1190,7 @@ function handleGanttSidebarResizeKey(event) {
 
 function handleListDragStart(event) {
   const row = event.target.closest('tr[data-task-id]');
-  if (!row || currentProjectAccess !== 'edit' || event.target.closest('button, input, select, a')) {
+  if (!row || !hasProjectEditAccess() || editingListTaskIds.size > 0 || event.target.closest('button, input, select, textarea, a')) {
     event.preventDefault();
     return;
   }
@@ -1186,13 +1200,14 @@ function handleListDragStart(event) {
 }
 
 function handleListDragEnd() {
+  lastListDropAt = Date.now();
   const tbody = document.getElementById('listTableBody');
   tbody.querySelectorAll('tr.dragging, tr.drop-before, tr.drop-after').forEach(row => row.classList.remove('dragging', 'drop-before', 'drop-after'));
 }
 
 function handleListDragOver(event) {
   const targetRow = event.target.closest('tr[data-task-id]');
-  if (!targetRow || currentProjectAccess !== 'edit') return;
+  if (!targetRow || !hasProjectEditAccess() || editingListTaskIds.size > 0) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = 'move';
   document.querySelectorAll('#listTableBody tr.drop-before, #listTableBody tr.drop-after').forEach(row => row.classList.remove('drop-before', 'drop-after'));
@@ -1210,7 +1225,7 @@ function handleListDragLeave(event) {
 
 async function handleListDrop(event) {
   const targetRow = event.target.closest('tr[data-task-id]');
-  if (!targetRow || currentProjectAccess !== 'edit') return;
+  if (!targetRow || !hasProjectEditAccess() || editingListTaskIds.size > 0) return;
   event.preventDefault();
   const draggedId = event.dataTransfer.getData('text/plain');
   const targetId = targetRow.dataset.taskId;
@@ -1257,11 +1272,135 @@ function handleFolderTreeAction(event) {
 }
 
 function handleListAction(event) {
-  const button = event.target.closest('[data-action="edit-task"]');
+  const button = event.target.closest('[data-action]');
   if (!button) return;
   event.stopPropagation();
-  const task = tasks.find(item => item.id === button.closest('tr')?.dataset.taskId);
-  if (task) openTaskModal(task);
+  const row = button.closest('tr[data-task-id]');
+  const taskId = row?.dataset.taskId;
+  if (!taskId) return;
+  if (button.dataset.action === 'toggle-list-edit') {
+    editingListTaskIds.add(taskId);
+    renderListView();
+    document.querySelector(`#listTableBody tr[data-task-id="${CSS.escape(taskId)}"] [data-list-field="title"]`)?.focus();
+  } else if (button.dataset.action === 'cancel-list-task') {
+    editingListTaskIds.delete(taskId);
+    renderListView();
+  } else if (button.dataset.action === 'save-list-task') {
+    saveListTaskInline(row);
+  }
+}
+
+function handleListEditKeydown(event, taskId, taskRow) {
+  if (!event.target.closest('.list-edit-control, [data-list-field]') && event.key !== 'Escape') return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    editingListTaskIds.delete(taskId);
+    renderListView();
+  } else if (event.key === 'Enter' && !(event.target.tagName === 'TEXTAREA' && event.shiftKey)) {
+    event.preventDefault();
+    saveListTaskInline(taskRow);
+  }
+}
+
+function handleListFieldClick(event) {
+  if (!hasProjectEditAccess() || Date.now() - lastListDropAt < 350
+    || event.target.closest('button, input, select, textarea, a, .list-edit-control')) return;
+  const cell = event.target.closest('td[data-list-edit-field]');
+  const row = cell?.closest('tr[data-task-id]');
+  const taskId = row?.dataset.taskId;
+  if (!taskId || editingListTaskIds.has(taskId)) return;
+
+  const field = cell.dataset.listEditField;
+  editingListTaskIds.add(taskId);
+  renderListView();
+  const editRow = document.querySelector(`#listTableBody tr[data-task-id="${CSS.escape(taskId)}"]`);
+  const customFieldId = field.startsWith('custom:') ? field.slice('custom:'.length) : '';
+  const control = customFieldId
+    ? [...(editRow?.querySelectorAll('[data-list-custom-field]') || [])].find(input => input.dataset.listCustomField === customFieldId)
+    : editRow?.querySelector(`[data-list-field="${field === 'earned_points' ? 'earned_points' : field}"]`);
+  control?.focus();
+}
+
+async function saveListTaskInline(row) {
+  // The task PUT route replaces its editable fields, so send untouched values alongside list edits.
+  if (!hasProjectEditAccess()) return;
+  const taskId = row.dataset.taskId;
+  const task = tasks.find(item => item.id === taskId);
+  const detailsRow = document.querySelector(`[data-task-details-id="${CSS.escape(taskId)}"]`);
+  if (!task || !detailsRow) return;
+  const field = (name, fallback = '') => row.querySelector(`[data-list-field="${name}"]`)?.value ?? detailsRow.querySelector(`[data-list-field="${name}"]`)?.value ?? fallback;
+  const check = name => detailsRow.querySelector(`[data-list-field="${name}"]`)?.checked ?? false;
+  const nullableNumber = value => value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
+  const title = String(field('title', task.title)).trim();
+  if (!title) {
+    alert('Task name is required.');
+    return;
+  }
+
+  const startDate = field('start_date', task.start_date || '');
+  const dueDate = field('due_date', task.due_date || '');
+  const repeatEnabled = check('repeat_enabled');
+  const repeatFrequency = repeatEnabled ? field('repeat_frequency', task.repeat_frequency || 'weekly') : '';
+  const repeatInterval = repeatEnabled ? Number(field('repeat_interval', task.repeat_interval || 1)) : 1;
+  const repeatUntil = repeatEnabled ? field('repeat_until', task.repeat_until || '') : '';
+  if (repeatEnabled && (!startDate && !dueDate)) {
+    alert('Add a start date or due date to anchor the repeating task.');
+    return;
+  }
+  if (repeatEnabled && (!repeatUntil || repeatUntil < (startDate || dueDate))) {
+    alert('Choose a repeat end date on or after the task start date.');
+    return;
+  }
+  if (repeatEnabled && (!Number.isInteger(repeatInterval) || repeatInterval < 1 || repeatInterval > 999)) {
+    alert('Repeat interval must be a whole number from 1 to 999.');
+    return;
+  }
+
+  const customValues = Object.fromEntries([...row.querySelectorAll('[data-list-custom-field]')]
+    .map(input => [input.dataset.listCustomField, input.value]));
+  const gradeWeightField = customFields.find(item => /\bgrade\s*weight\b/i.test(item.name));
+  const weightOverride = gradeWeightField
+    ? nullableNumber(customValues[gradeWeightField.id] || '')
+    : nullableNumber(field('weight_override', task.weight_override ?? ''));
+  const dependencies = [...(row.querySelector('[data-list-field="dependencies"]')?.selectedOptions || [])]
+    .map(option => option.value);
+  const payload = {
+    title,
+    description: field('description', task.description || ''),
+    folder_id: field('folder_id', task.folder_id || ''),
+    status: field('status', task.status),
+    status_label: field('status_label', task.status_label || ''),
+    priority: field('priority', task.priority),
+    start_date: startDate,
+    due_date: dueDate,
+    start_time: field('start_time', task.start_time || ''),
+    due_time: field('due_time', task.due_time || ''),
+    open_at: field('open_at', task.open_at || ''),
+    progress: Math.max(0, Math.min(100, Number(field('progress', task.progress ?? 0)) || 0)),
+    color: check('color_inherit') ? '' : field('color', task.color || currentProject?.color || '#38d8aa'),
+    earned_points: nullableNumber(field('earned_points', task.earned_points ?? '')),
+    max_points: nullableNumber(field('max_points', task.max_points ?? '')),
+    grade: nullableNumber(field('grade', task.grade ?? '')),
+    weight_override: weightOverride,
+    extra_credit: detailsRow.querySelector('[data-list-field="extra_credit"]')?.checked ?? Boolean(task.extra_credit),
+    never_drop: detailsRow.querySelector('[data-list-field="never_drop"]')?.checked ?? Boolean(task.never_drop),
+    repeat_frequency: repeatFrequency,
+    repeat_interval: repeatInterval,
+    repeat_until: repeatUntil || null,
+    dependencies,
+    custom_values: customValues
+  };
+
+  const saveButton = row.querySelector('[data-action="save-list-task"]');
+  if (saveButton) { saveButton.disabled = true; saveButton.textContent = 'Saving…'; }
+  try {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'PUT', body: JSON.stringify(payload) });
+    editingListTaskIds.delete(taskId);
+    await loadTasks();
+  } catch (error) {
+    alert(`Could not save task: ${error.message}`);
+    if (saveButton) { saveButton.disabled = false; saveButton.textContent = 'Save'; }
+  }
 }
 
 function getTaskFolderColor(task) {
@@ -1328,6 +1467,7 @@ async function checkAuthAndBootstrap() {
     hideAuthGate();
     userDisplayName.textContent = currentUser.name;
     userRoleSubtext.textContent = currentUser.systemRole === 'admin' ? '(System Admin)' : '';
+    syncAccountControls();
     await loadProjects();
   } catch (err) {
     showAuthGate();
@@ -1338,6 +1478,8 @@ function showAuthGate() {
   authGateOverlay.classList.remove('hidden');
   gateLoginError.classList.add('hidden');
   gateLoginError.textContent = '';
+  document.getElementById('registerError').classList.add('hidden');
+  setAuthMode('login');
 }
 
 function hideAuthGate() {
@@ -1349,6 +1491,62 @@ async function handleGateLogin(e) {
   const username = document.getElementById('gateUsername').value.trim();
   const password = document.getElementById('gatePassword').value;
   await performLogin(username, password);
+}
+
+function setAuthMode(mode) {
+  const registering = mode === 'register';
+  gateLoginForm.classList.toggle('hidden', registering);
+  document.getElementById('gateRegisterForm').classList.toggle('hidden', !registering);
+  document.getElementById('authModeDescription').textContent = registering
+    ? 'Create an account to start your own projects.'
+    : 'Sign in with your account.';
+  const toggle = document.getElementById('toggleAuthMode');
+  toggle.textContent = registering ? 'Back to sign in' : 'Create an account';
+  gateLoginError.classList.add('hidden');
+  document.getElementById('registerError').classList.add('hidden');
+}
+
+function toggleAuthMode() {
+  setAuthMode(gateLoginForm.classList.contains('hidden') ? 'login' : 'register');
+}
+
+async function handleRegister(event) {
+  event.preventDefault();
+  const error = document.getElementById('registerError');
+  error.classList.add('hidden');
+  const password = document.getElementById('registerPassword').value;
+  if (password !== document.getElementById('registerPasswordConfirm').value) {
+    error.textContent = 'The passwords do not match.';
+    error.classList.remove('hidden');
+    return;
+  }
+  try {
+    const response = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: document.getElementById('registerName').value.trim(),
+        username: document.getElementById('registerUsername').value.trim(),
+        password
+      })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not create account.');
+    currentUser = result.user;
+    userDisplayName.textContent = currentUser.name;
+    userRoleSubtext.textContent = '';
+    syncAccountControls();
+    document.getElementById('gateRegisterForm').reset();
+    hideAuthGate();
+    await loadProjects();
+  } catch (err) {
+    error.textContent = err.message;
+    error.classList.remove('hidden');
+  }
+}
+
+function syncAccountControls() {
+  document.getElementById('btnDeleteAccount').classList.toggle('hidden', !currentUser || currentUser.systemRole === 'admin');
 }
 
 async function performLogin(username, password) {
@@ -1369,6 +1567,7 @@ async function performLogin(username, password) {
     currentUser = data.user;
     userDisplayName.textContent = currentUser.name;
     userRoleSubtext.textContent = currentUser.systemRole === 'admin' ? '(System Admin)' : '';
+    syncAccountControls();
 
     hideAuthGate();
     gateLoginForm.reset();
@@ -1384,12 +1583,42 @@ async function handleLogout() {
     await api('/api/auth/logout', { method: 'POST' });
   } catch (e) { }
   currentUser = null;
+  syncAccountControls();
   currentProjectId = null;
   currentProject = null;
   projects = [];
   tasks = [];
   folders = [];
   showAuthGate();
+}
+
+function closeDeleteAccountModal() {
+  document.getElementById('deleteAccountModal').classList.add('hidden');
+}
+
+async function handleDeleteOwnAccount(event) {
+  event.preventDefault();
+  const error = document.getElementById('deleteAccountError');
+  error.classList.add('hidden');
+  if (!confirm('Delete your account permanently? This cannot be undone.')) return;
+  try {
+    await api('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ password: document.getElementById('deleteAccountPassword').value })
+    });
+    closeDeleteAccountModal();
+    currentUser = null;
+    currentProjectId = null;
+    currentProject = null;
+    projects = [];
+    tasks = [];
+    folders = [];
+    syncAccountControls();
+    showAuthGate();
+  } catch (err) {
+    error.textContent = err.message;
+    error.classList.remove('hidden');
+  }
 }
 
 // ----------------- Projects & Project-Dependent Permissions -----------------
@@ -2528,8 +2757,11 @@ function renderFolderView() {
       <div class="folder-content-area" id="tasks-unfiled"></div>
     `;
     const tasksContainer = generalBlock.querySelector('#tasks-unfiled');
+    installTaskFolderDropTarget(tasksContainer, '');
     unassignedTasks.forEach(task => {
-      tasksContainer.appendChild(createTaskTreeRow(task));
+      const taskRow = createTaskTreeRow(task);
+      installFolderTaskReorderHandlers(taskRow, task);
+      tasksContainer.appendChild(taskRow);
     });
     container.appendChild(generalBlock);
   }
@@ -2610,6 +2842,7 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   // Wire buttons via addEventListener (required — CSP blocks inline onclick)
   installFolderReorderHandlers(node.querySelector('.folder-header-row'), folder);
   const contentArea = node.querySelector('.folder-content-area');
+  installTaskFolderDropTarget(contentArea, folder.id);
   const collapseButton = node.querySelector('.folder-collapse-toggle');
   const initiallyCollapsed = collapsedFolderIds.has(folder.id);
   node.classList.toggle('collapsed', initiallyCollapsed);
@@ -2657,7 +2890,7 @@ function getFolderDepth(folderId) {
 let activeFolderDragId = null;
 
 function installFolderReorderHandlers(header, folder) {
-  if (currentProjectAccess !== 'edit') return;
+  if (!hasProjectEditAccess()) return;
   header.draggable = true;
   header.addEventListener('dragstart', event => {
     if (event.target.closest('button')) { event.preventDefault(); return; }
@@ -2725,8 +2958,44 @@ async function persistFolderOrder(parentId, folderIds) {
 
 let activeFolderTaskDragId = null;
 
+function installTaskFolderDropTarget(area, targetFolderId) {
+  if (!hasProjectEditAccess()) return;
+  // Each folder body is its own target; nested handlers stop propagation after a successful cross-folder move.
+  area.addEventListener('dragover', event => {
+    const draggedId = activeFolderTaskDragId || event.dataTransfer?.getData('text/plain');
+    const draggedTask = tasks.find(item => item.id === draggedId);
+    if (!draggedTask || draggedTask.folder_id === targetFolderId) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    area.classList.add('folder-task-drop-target');
+  });
+  area.addEventListener('dragleave', event => {
+    if (!area.contains(event.relatedTarget)) area.classList.remove('folder-task-drop-target');
+  });
+  area.addEventListener('drop', async event => {
+    const draggedId = activeFolderTaskDragId || event.dataTransfer?.getData('text/plain');
+    const draggedTask = tasks.find(item => item.id === draggedId);
+    if (!draggedTask || draggedTask.folder_id === targetFolderId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    activeFolderTaskDragId = null;
+    document.querySelectorAll('.tree-task-row.dragging, .folder-task-drop-target')
+      .forEach(item => item.classList.remove('dragging', 'folder-task-drop-target'));
+    try {
+      await api(`/api/tasks/${encodeURIComponent(draggedId)}/folder`, {
+        method: 'PATCH',
+        body: JSON.stringify({ folder_id: targetFolderId })
+      });
+      await loadProjectWorkspace();
+    } catch (error) {
+      alert(`Could not move task: ${error.message}`);
+      renderCurrentView();
+    }
+  });
+}
+
 function installFolderTaskReorderHandlers(row, task) {
-  if (currentProjectAccess !== 'edit' || !task.folder_id) return;
+  if (!hasProjectEditAccess()) return;
   row.draggable = true;
   row.addEventListener('dragstart', event => {
     if (event.target.closest('button, input')) { event.preventDefault(); return; }
@@ -2774,6 +3043,7 @@ function installFolderTaskReorderHandlers(row, task) {
   row.addEventListener('dragend', () => {
     activeFolderTaskDragId = null;
     row.classList.remove('dragging', 'drop-before', 'drop-after');
+    document.querySelectorAll('.folder-task-drop-target').forEach(area => area.classList.remove('folder-task-drop-target'));
   });
 }
 
@@ -3036,6 +3306,78 @@ function setExcludeDoneFilter(enabled) {
   else if (currentView === 'gantt') renderGanttView();
 }
 
+function listEditSelect(field, options, value, label, multiple = false) {
+  const selectedValues = multiple ? new Set(value || []) : null;
+  return `<select class="list-edit-control" data-list-field="${escapeHtml(field)}" aria-label="${escapeHtml(label)}"${multiple ? ' multiple size="3"' : ''}>${options.map(([optionValue, optionLabel]) => {
+    const selected = multiple ? selectedValues.has(optionValue) : optionValue === (value ?? '');
+    return `<option value="${escapeHtml(optionValue)}" ${selected ? 'selected' : ''}>${escapeHtml(optionLabel)}</option>`;
+  }).join('')}</select>`;
+}
+
+function listEditInput(field, value, label, type = 'text', extraAttributes = '') {
+  return `<input class="list-edit-control" data-list-field="${escapeHtml(field)}" type="${type}" value="${escapeHtml(value ?? '')}" aria-label="${escapeHtml(label)}" ${extraAttributes}>`;
+}
+
+function listFolderOptions() {
+  return [
+    ['', 'Unfiled'],
+    ...folders.map(folder => [folder.id, getFolderPath(folder.id, folders) || folder.name])
+      .sort((a, b) => a[1].localeCompare(b[1]))
+  ];
+}
+
+function listStatusLabelOptions(status, selectedLabel = '') {
+  const groupLabel = ({ todo: 'Not Active', in_progress: 'Active', done: 'Completed' })[status] || 'Not Active';
+  const options = [['', `Use ${groupLabel}`], ...(projectStatusOptions()[status] || []).map(label => [label, label])];
+  if (selectedLabel && !options.some(([value]) => value === selectedLabel)) options.push([selectedLabel, `${selectedLabel} (existing)`]);
+  return options;
+}
+
+function listCustomFieldEditor(task, field) {
+  const value = task.custom_values?.[field.id] ?? '';
+  const common = `class="list-edit-control" data-list-custom-field="${escapeHtml(field.id)}" aria-label="${escapeHtml(field.name)}"`;
+  if (field.field_type === 'select' || field.field_type === 'checkbox') {
+    let options = [];
+    if (field.field_type === 'select') {
+      try { options = JSON.parse(field.options_json || '[]').map(option => [option, option]); } catch { options = []; }
+    } else {
+      options = [['Yes', 'Yes'], ['No', 'No']];
+    }
+    return `<select ${common}><option value="">—</option>${options.map(([optionValue, label]) => `<option value="${escapeHtml(optionValue)}" ${String(value) === String(optionValue) ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}</select>`;
+  }
+  const type = ['number', 'date'].includes(field.field_type) ? field.field_type : 'text';
+  return `<input ${common} type="${type}" value="${escapeHtml(value)}" ${type === 'number' ? 'step="any"' : ''}>`;
+}
+
+// Keep the less-used task fields beside the main table cells so one row save can update the whole task.
+function renderListExtraEditor(task, taskIsGraded, columnCount) {
+  const statusLabel = listEditSelect('status_label', listStatusLabelOptions(task.status, task.status_label || ''), task.status_label || '', 'Status option');
+  const hasTaskColor = /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(task.color || '');
+  const colorValue = hasTaskColor
+    ? (task.color.length === 4 ? `#${[...task.color.slice(1)].map(channel => channel + channel).join('')}` : task.color)
+    : (currentProject?.color || '#38d8aa');
+  const repeatEnabled = Boolean(task.repeat_frequency);
+  return `<tr class="list-edit-details-row" data-task-details-id="${escapeHtml(task.id)}"><td colspan="${columnCount}">
+    <div class="list-edit-details">
+      <label class="list-edit-wide">Description / Notes<textarea class="list-edit-control" data-list-field="description" aria-label="Description">${escapeHtml(task.description || '')}</textarea></label>
+      <label>Status option${statusLabel}</label>
+      <label>Start time${listEditInput('start_time', task.start_time, 'Start time', 'time')}</label>
+      <label>Due time${listEditInput('due_time', task.due_time, 'Due time', 'time')}</label>
+      <label>Opens at${listEditInput('open_at', task.open_at, 'Opens at', 'datetime-local')}</label>
+      <div class="list-edit-field"><span>Task color</span><div class="list-color-editor">${listEditInput('color', colorValue, 'Task color', 'color', hasTaskColor ? '' : 'disabled')}<label><input type="checkbox" data-list-field="color_inherit" ${hasTaskColor ? '' : 'checked'}> Use folder color</label></div></div>
+      ${taskIsGraded ? `<label class="list-edit-check"><input type="checkbox" data-list-field="extra_credit" ${task.extra_credit ? 'checked' : ''}> Extra credit</label>
+      <label class="list-edit-check"><input type="checkbox" data-list-field="never_drop" ${task.never_drop ? 'checked' : ''}> Never drop</label>
+      <label>Weight override${listEditInput('weight_override', task.weight_override, 'Weight override', 'number', 'step="any"')}</label>` : ''}
+      <label class="list-edit-check"><input type="checkbox" data-list-field="repeat_enabled" ${repeatEnabled ? 'checked' : ''}> Repeat task</label>
+      <div class="list-repeat-editor ${repeatEnabled ? '' : 'hidden'}">
+        <label>Repeat every${listEditInput('repeat_interval', task.repeat_interval || 1, 'Repeat interval', 'number', 'min="1" max="999" step="1"')}</label>
+        <label>Repeat frequency${listEditSelect('repeat_frequency', [['daily', 'Day(s)'], ['weekly', 'Week(s)'], ['monthly', 'Month(s)'], ['yearly', 'Year(s)']], task.repeat_frequency || 'weekly', 'Repeat frequency')}</label>
+        <label>Repeat until${listEditInput('repeat_until', task.repeat_until, 'Repeat until', 'date')}</label>
+      </div>
+    </div>
+  </td></tr>`;
+}
+
 function renderListView() {
   const theadRow = document.getElementById('listTableHeaders');
   const tbody = document.getElementById('listTableBody');
@@ -3057,8 +3399,10 @@ function renderListView() {
   sortSummary.textContent = listSortState.length
     ? `Sort: ${listSortState.map(({ key, dir }) => `${columnLabels.get(key) || key} ${dir === 'asc' ? '↑' : '↓'}`).join(' → ')}`
     : 'Default order';
-  clearSortButton.disabled = listSortState.length === 0;
+  document.getElementById('excludeDoneTasks').disabled = editingListTaskIds.size > 0;
+  clearSortButton.disabled = listSortState.length === 0 || editingListTaskIds.size > 0;
   const existingTaskIds = new Set(tasks.map(task => task.id));
+  editingListTaskIds = new Set([...editingListTaskIds].filter(id => existingTaskIds.has(id)));
   selectedTaskIds = new Set([...selectedTaskIds].filter(id => existingTaskIds.has(id)));
   const visibleTasks = sortedTasks();
 
@@ -3073,7 +3417,7 @@ function renderListView() {
       const selectedVisibleCount = visibleTasks.filter(task => selectedTaskIds.has(task.id)).length;
       selectAll.checked = visibleTasks.length > 0 && selectedVisibleCount === visibleTasks.length;
       selectAll.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < visibleTasks.length;
-      selectAll.disabled = currentProjectAccess === 'none' || visibleTasks.length === 0;
+      selectAll.disabled = currentProjectAccess === 'none' || visibleTasks.length === 0 || editingListTaskIds.size > 0;
       selectAll.addEventListener('change', () => {
         visibleTasks.forEach(task => selectAll.checked ? selectedTaskIds.add(task.id) : selectedTaskIds.delete(task.id));
         renderListView();
@@ -3088,6 +3432,7 @@ function renderListView() {
       th.style.cursor = 'pointer';
       th.title = `Sort by ${label}`;
       th.addEventListener('click', e => {
+        if (editingListTaskIds.size) return;
         if (e.shiftKey) {
           // Add/toggle as secondary sort key
           const idx = listSortState.findIndex(s => s.key === key);
@@ -3115,42 +3460,77 @@ function renderListView() {
 
   tbody.innerHTML = '';
   visibleTasks.forEach(task => {
-    const displayTask = getProjectNextTaskOccurrence(task);
+    const sourceTask = task._recurrenceParent || task;
+    const isEditing = editingListTaskIds.has(sourceTask.id);
     const tr = document.createElement('tr');
-    tr.dataset.taskId = task.id;
-    tr.draggable = hasProjectEditAccess();
-    applyTaskFolderColor(tr, task);
-    const folderPath = getFolderPath(task.folder_id, folders);
-    const taskIsGraded = isFolderGraded(task.folder_id);
-    const gradeText = taskIsGraded ? taskGradeScoreMarkup(task) : '-';
+    tr.dataset.taskId = sourceTask.id;
+    tr.draggable = hasProjectEditAccess() && !isEditing;
+    applyTaskFolderColor(tr, sourceTask);
+    const folderPath = getFolderPath(sourceTask.folder_id, folders);
+    const taskIsGraded = isFolderGraded(sourceTask.folder_id);
+    const gradeText = taskIsGraded ? taskGradeScoreMarkup(sourceTask) : '-';
+    const statusOptions = [['todo', 'Not Active'], ['in_progress', 'Active'], ['done', 'Completed']];
+    const priorityOptions = [['none', 'None'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['urgent', 'Urgent']];
+    const dependencies = tasks.filter(item => item.id !== sourceTask.id)
+      .map(item => [item.id, `${item.folder_id ? `${getFolderPath(item.folder_id, folders)} / ` : ''}${item.title}`]);
 
     tr.innerHTML = `
-      <td><input type="checkbox" class="task-select-checkbox" aria-label="Select task" ${selectedTaskIds.has(task.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}></td>
-      <td><span class="badge badge-${task.status}">${escapeHtml(getTaskStatusLabel(task))}</span></td>
-      <td style="font-weight: 600;">${escapeHtml(task.title)}${taskIsGraded && task.extra_credit ? ' <span class="badge badge-custom">Extra Credit</span>' : ''}${taskIsGraded && task.never_drop ? ' <span class="badge badge-custom">Never drop</span>' : ''}</td>
-      <td><span class="badge badge-course folder-path-badge">${escapeHtml(folderPath || '-')}</span></td>
-      <td><span class="badge badge-${task.priority}">${task.priority}</span></td>
-      <td>${escapeHtml(formatTaskDateAndTime(displayTask.start_date, displayTask.start_time))}</td>
-      <td>${escapeHtml(formatTaskDateAndTime(displayTask.due_date, displayTask.due_time))}</td>
-      ${hasGradedCategories() ? `<td><strong class="list-grade-value">${gradeText}</strong></td>` : ''}
-      <td>${task.dependencies?.length ? `${task.dependencies.length} dependencies` : '-'}</td>
-      <td>${task.progress}%</td>
+      <td><input type="checkbox" class="task-select-checkbox" aria-label="Select task" ${selectedTaskIds.has(sourceTask.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}></td>
+      <td data-list-edit-field="status">${isEditing ? listEditSelect('status', statusOptions, sourceTask.status, 'Status') : `<span class="badge badge-${sourceTask.status}">${escapeHtml(getTaskStatusLabel(sourceTask))}</span>`}</td>
+      <td data-list-edit-field="title" style="font-weight: 600;">${isEditing ? listEditInput('title', sourceTask.title, 'Task name', 'text', 'maxlength="200" required') : `${escapeHtml(sourceTask.title)}${taskIsGraded && sourceTask.extra_credit ? ' <span class="badge badge-custom">Extra Credit</span>' : ''}${taskIsGraded && sourceTask.never_drop ? ' <span class="badge badge-custom">Never drop</span>' : ''}`}</td>
+      <td data-list-edit-field="folder_id">${isEditing ? listEditSelect('folder_id', listFolderOptions(), sourceTask.folder_id || '', 'Folder path') : `<span class="badge badge-course folder-path-badge">${escapeHtml(folderPath || '-')}</span>`}</td>
+      <td data-list-edit-field="priority">${isEditing ? listEditSelect('priority', priorityOptions, sourceTask.priority, 'Priority') : `<span class="badge badge-${sourceTask.priority}">${escapeHtml(sourceTask.priority)}</span>`}</td>
+      <td data-list-edit-field="start_date">${isEditing ? listEditInput('start_date', sourceTask.start_date, 'Start date', 'date') : escapeHtml(formatTaskDateAndTime(task.start_date, task.start_time))}</td>
+      <td data-list-edit-field="due_date">${isEditing ? listEditInput('due_date', sourceTask.due_date, 'Due date', 'date') : escapeHtml(formatTaskDateAndTime(task.due_date, task.due_time))}</td>
+      ${hasGradedCategories() ? `<td ${taskIsGraded ? 'data-list-edit-field="earned_points"' : ''}><strong class="list-grade-value">${isEditing && taskIsGraded
+        ? `<div class="list-score-editor">${listEditInput('earned_points', sourceTask.earned_points, 'Earned points', 'number', 'step="any" placeholder="Earned"')}${listEditInput('max_points', sourceTask.max_points, 'Maximum points', 'number', 'step="any" placeholder="Possible"')}${listEditInput('grade', sourceTask.grade, 'Grade override percent', 'number', 'step="any" placeholder="Override %"')}</div>`
+        : gradeText}</strong></td>` : ''}
+      <td data-list-edit-field="dependencies">${isEditing ? listEditSelect('dependencies', dependencies, sourceTask.dependencies || [], 'Dependencies', true) : (sourceTask.dependencies?.length ? `${sourceTask.dependencies.length} dependencies` : '-')}</td>
+      <td data-list-edit-field="progress">${isEditing ? listEditInput('progress', sourceTask.progress ?? 0, 'Completion percent', 'number', 'min="0" max="100" step="1"') : `${sourceTask.progress}%`}</td>
       ${customFields.map(f => {
-        const value = task.custom_values?.[f.id];
-        return `<td>${escapeHtml(value !== null && value !== undefined && value !== '' ? formatCustomFieldValue(f, value) : '-')}</td>`;
+        const value = sourceTask.custom_values?.[f.id];
+        return `<td data-list-edit-field="custom:${escapeHtml(f.id)}">${isEditing ? listCustomFieldEditor(sourceTask, f) : escapeHtml(value !== null && value !== undefined && value !== '' ? formatCustomFieldValue(f, value) : '-')}</td>`;
       }).join('')}
-      <td><button class="btn-secondary edit-required" style="padding:2px 8px;font-size:0.75rem;" data-action="edit-task">Edit</button></td>
+      <td>${hasProjectEditAccess() ? (isEditing
+        ? `<div class="list-edit-actions"><button class="btn-primary" type="button" data-action="save-list-task">Save</button><button class="btn-secondary" type="button" data-action="cancel-list-task">Cancel</button></div>`
+        : '<button class="btn-secondary edit-required" type="button" title="Edit all task fields" data-action="toggle-list-edit">More</button>') : '-'}</td>
     `;
 
     tr.addEventListener('dblclick', event => {
-      if (!event.target.closest('.task-select-checkbox') && Date.now() - lastListDropAt >= 350) openTaskModal(task);
+      if (!isEditing && !event.target.closest('.task-select-checkbox, .list-edit-control') && Date.now() - lastListDropAt >= 350) openTaskModal(sourceTask);
     });
+    tr.addEventListener('keydown', event => handleListEditKeydown(event, sourceTask.id, tr));
     tr.querySelector('.task-select-checkbox').addEventListener('change', event => {
-      if (event.target.checked) selectedTaskIds.add(task.id);
-      else selectedTaskIds.delete(task.id);
+      if (event.target.checked) selectedTaskIds.add(sourceTask.id);
+      else selectedTaskIds.delete(sourceTask.id);
       updateBulkDeleteControls();
     });
     tbody.appendChild(tr);
+    if (isEditing) {
+      tbody.insertAdjacentHTML('beforeend', renderListExtraEditor(sourceTask, taskIsGraded, cols.length));
+      const detailsRow = tbody.querySelector(`[data-task-details-id="${CSS.escape(sourceTask.id)}"]`);
+      detailsRow.addEventListener('keydown', event => handleListEditKeydown(event, sourceTask.id, tr));
+      tr.querySelector('[data-list-field="status"]')?.addEventListener('change', event => {
+        const labelSelect = detailsRow.querySelector('[data-list-field="status_label"]');
+        if (!labelSelect) return;
+        const priorLabel = labelSelect.value;
+        const options = listStatusLabelOptions(event.target.value);
+        const nextLabel = options.some(([value]) => value === priorLabel && value) ? priorLabel : '';
+        labelSelect.innerHTML = options.map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`).join('');
+        labelSelect.value = nextLabel;
+      });
+      detailsRow.querySelector('[data-list-field="repeat_enabled"]')?.addEventListener('change', event => {
+        detailsRow.querySelector('.list-repeat-editor')?.classList.toggle('hidden', !event.target.checked);
+      });
+      detailsRow.querySelector('[data-list-field="color_inherit"]')?.addEventListener('change', event => {
+        const color = detailsRow.querySelector('[data-list-field="color"]');
+        if (color) color.disabled = event.target.checked;
+      });
+      detailsRow.querySelector('[data-list-field="color"]')?.addEventListener('input', () => {
+        const inherit = detailsRow.querySelector('[data-list-field="color_inherit"]');
+        if (inherit) inherit.checked = false;
+      });
+    }
   });
   updateBulkDeleteControls();
 }
@@ -4085,6 +4465,7 @@ async function openMembersModal(projectIdOverride = currentProjectId) {
             currentUser = response.user;
             userDisplayName.textContent = currentUser.name;
             userRoleSubtext.textContent = currentUser.systemRole === 'admin' ? '(System Admin)' : '';
+            syncAccountControls();
             await loadProjects();
             if (currentUser.systemRole === 'admin') await openMembersModal(selectedProjectId);
             else membersModal.classList.add('hidden');
