@@ -284,6 +284,7 @@ function setupEventListeners() {
   document.getElementById('listTableBody').addEventListener('click', handleListAction);
   const listTableBody = document.getElementById('listTableBody');
   listTableBody.addEventListener('click', handleListFieldClick);
+  document.addEventListener('pointerdown', handleListEditorOutsidePointerDown, true);
   listTableBody.addEventListener('dragstart', handleListDragStart);
   listTableBody.addEventListener('dragend', handleListDragEnd);
   listTableBody.addEventListener('dragover', handleListDragOver);
@@ -1278,7 +1279,22 @@ function handleListAction(event) {
   const taskId = button.closest('tr[data-task-id]')?.dataset.taskId;
   if (!taskId || button.dataset.action !== 'open-task-details') return;
   const task = tasks.find(item => item.id === taskId);
-  if (task) openTaskModal(task);
+  if (task) {
+    activeListEditor = null;
+    openTaskModal(task);
+  }
+}
+
+function handleListEditorOutsidePointerDown(event) {
+  const editor = activeListEditor;
+  if (!editor || (event.target instanceof Element && event.target.closest('.list-edit-control'))) return;
+
+  // Wait until the click handler can switch to a newly clicked field before closing the previous draft.
+  setTimeout(() => {
+    if (activeListEditor !== editor) return;
+    activeListEditor = null;
+    if (currentView === 'list') renderListView();
+  }, 0);
 }
 
 function handleListEditKeydown(event, taskId) {
@@ -1294,7 +1310,7 @@ function handleListEditKeydown(event, taskId) {
 }
 
 function handleListFieldClick(event) {
-  if (!hasProjectEditAccess() || activeListEditor || Date.now() - lastListDropAt < 350
+  if (!hasProjectEditAccess() || Date.now() - lastListDropAt < 350
     || event.target.closest('button, input, select, textarea, a, .list-edit-control')) return;
   const cell = event.target.closest('[data-list-edit-field]');
   const row = cell?.closest('tr[data-task-id]');
@@ -2702,7 +2718,7 @@ function calculateFolderTaskCounts(folderIndex) {
     folderStats.set(folder.id, {
       avg: '--', average: null, maxAverage: null, minAverage: null,
       weight: Number(folder.weight_percent) || 0, gradedCount: 0,
-      totalCount: tasksInFolderTree(folder.id, folders, tasks, folderIndex).length
+      totalCount: tasksInFolderSubtree(folder.id, folders, tasks, folderIndex).length
     });
   });
   return { currentGrade: '--', maxGrade: '--', minGrade: '--', folderStats };
@@ -3042,7 +3058,8 @@ function calculateFolderTreeGrades(scopeFolderId = null, folderIndex = buildFold
 
   // Calculate individual folder averages
   folders.forEach(f => {
-    const fTasks = tasksInFolderTree(f.id, folders, tasks, folderIndex);
+    // Display counts follow the full folder hierarchy; grade traversal separately applies weight rules.
+    const fTasks = tasksInFolderSubtree(f.id, folders, tasks, folderIndex);
     const potential = folderTreeGradePotential(f.id, folders, tasks, assignmentWeightFieldId, folderIndex);
     (potential.droppedTaskIdsCurrent || []).forEach(taskId => currentDroppedGradeTaskIds.add(taskId));
     const { average: avg, minAverage, maxAverage, gradedCount } = potential;
