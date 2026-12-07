@@ -2648,6 +2648,124 @@ app.delete('/api/fields/:id', async (c) => {
 });
 
 // ----------------- Tasks API Routes -----------------
+app.get('/api/projects/:id/time-entries', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const projectId = c.req.param('id');
+  const access = await getProjectAccessLevel(c.env.DB, projectId, user);
+  if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const { results } = await c.env.DB.prepare(`SELECT e.*, u.name AS user_name, creator.name AS created_by_name,
+    editor.name AS edited_by_name, t.title AS task_title, f.name AS folder_name
+    FROM time_entries e JOIN users u ON u.id = e.user_id
+    LEFT JOIN users creator ON creator.id = e.created_by LEFT JOIN users editor ON editor.id = e.edited_by
+    LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN folders f ON f.id = e.folder_id
+    WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 2000`).bind(projectId).all();
+  return c.json(results || []);
+});
+
+app.post('/api/projects/:id/time-entries', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, projectId = c.req.param('id');
+  const access = await getProjectAccessLevel(db, projectId, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  const body = await c.req.json().catch(() => null);
+  const startedAt = typeof body?.started_at === 'string' ? Date.parse(body.started_at) : NaN;
+  const endedAt = body?.ended_at == null ? null : Date.parse(body.ended_at);
+  if (!Number.isFinite(startedAt) || (endedAt !== null && (!Number.isFinite(endedAt) || endedAt < startedAt))) return c.json({ error: 'Valid start and end times are required' }, 400);
+  const assignedUser = typeof body.user_id === 'string' ? body.user_id : user.id;
+  const member = await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(projectId, assignedUser).first();
+  if (!member) return c.json({ error: 'Time entries can only be assigned to project members' }, 400);
+  if (body.ended_at == null && await db.prepare('SELECT 1 FROM time_entries WHERE project_id = ? AND user_id = ? AND ended_at IS NULL LIMIT 1').bind(projectId, assignedUser).first()) {
+    return c.json({ error: 'This person already has a running timer in this project' }, 409);
+  }
+  const taskId = body.task_id || null;
+  let folderId = body.folder_id || null;
+  if (taskId) {
+    const task = await db.prepare('SELECT id, folder_id FROM tasks WHERE id = ? AND project_id = ?').bind(taskId, projectId).first();
+    if (!task || (folderId && task.folder_id !== folderId)) return c.json({ error: 'Task or folder does not belong to this project' }, 400);
+    folderId ||= task.folder_id;
+  }
+  if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, projectId).first()) return c.json({ error: 'Folder does not belong to this project' }, 400);
+  const id = crypto.randomUUID();
+  await db.prepare(`INSERT INTO time_entries (id, project_id, user_id, task_id, folder_id, title, notes, tags, started_at, ended_at, created_by, edited_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .bind(id, projectId, assignedUser, taskId, folderId, sanitizeString(body.title || '', 200), sanitizeString(body.notes || '', 4000), sanitizeString(body.tags || '', 500),
+      new Date(startedAt).toISOString(), endedAt === null ? null : new Date(endedAt).toISOString(), user.id, user.id).run();
+  return c.json({ id }, 201);
+});
+
+app.post('/api/projects/:id/time-entries/import', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, projectId = c.req.param('id');
+  const access = await getProjectAccessLevel(db, projectId, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  const body = await c.req.json().catch(() => null);
+  if (!Array.isArray(body?.entries) || body.entries.length > 200) return c.json({ error: 'Import up to 200 entries at a time' }, 400);
+  const folderRows = await db.prepare('SELECT id FROM folders WHERE project_id = ?').bind(projectId).all();
+  const taskRows = await db.prepare('SELECT id, folder_id FROM tasks WHERE project_id = ?').bind(projectId).all();
+  const folderIds = new Set((folderRows.results || []).map(row => row.id));
+  const taskMap = new Map((taskRows.results || []).map(row => [row.id, row.folder_id]));
+  const statements = [];
+  for (const item of body.entries) {
+    const start = Date.parse(item.started_at), end = item.ended_at ? Date.parse(item.ended_at) : NaN;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return c.json({ error: 'Every imported row needs valid start and end times' }, 400);
+    const taskId = item.task_id || null;
+    let folderId = item.folder_id || null;
+    if (taskId && (!taskMap.has(taskId) || (folderId && taskMap.get(taskId) !== folderId))) return c.json({ error: 'Imported task or folder does not match this project' }, 400);
+    if (taskId) folderId ||= taskMap.get(taskId);
+    if (folderId && !folderIds.has(folderId)) return c.json({ error: 'Imported folder does not belong to this project' }, 400);
+    statements.push(db.prepare(`INSERT INTO time_entries (id, project_id, user_id, task_id, folder_id, title, notes, tags, started_at, ended_at, created_by, edited_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(crypto.randomUUID(), projectId, user.id, taskId, folderId, sanitizeString(item.title || '', 200), sanitizeString(item.notes || '', 4000), sanitizeString(item.tags || '', 500), new Date(start).toISOString(), new Date(end).toISOString(), user.id, user.id));
+  }
+  if (statements.length) await db.batch(statements);
+  return c.json({ imported: statements.length }, 201);
+});
+
+app.put('/api/time-entries/:id', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, id = c.req.param('id');
+  const entry = await db.prepare('SELECT * FROM time_entries WHERE id = ?').bind(id).first();
+  if (!entry) return c.json({ error: 'Time entry not found' }, 404);
+  const access = await getProjectAccessLevel(db, entry.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  const body = await c.req.json().catch(() => null);
+  const startedAt = Date.parse(body?.started_at || entry.started_at);
+  const endedAt = body?.ended_at == null ? null : Date.parse(body.ended_at);
+  if (!Number.isFinite(startedAt) || (endedAt !== null && (!Number.isFinite(endedAt) || endedAt < startedAt))) return c.json({ error: 'Valid start and end times are required' }, 400);
+  const userId = body.user_id || entry.user_id;
+  if (!await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(entry.project_id, userId).first()) return c.json({ error: 'User is not a project member' }, 400);
+  if (endedAt === null && await db.prepare('SELECT 1 FROM time_entries WHERE project_id = ? AND user_id = ? AND ended_at IS NULL AND id != ? LIMIT 1').bind(entry.project_id, userId, id).first()) {
+    return c.json({ error: 'This person already has a running timer in this project' }, 409);
+  }
+  const taskId = body.task_id === undefined ? entry.task_id : (body.task_id || null);
+  let folderId = body.folder_id === undefined ? entry.folder_id : (body.folder_id || null);
+  if (taskId) {
+    const task = await db.prepare('SELECT folder_id FROM tasks WHERE id = ? AND project_id = ?').bind(taskId, entry.project_id).first();
+    if (!task || (folderId && task.folder_id !== folderId)) return c.json({ error: 'Task or folder does not belong to this project' }, 400);
+    folderId ||= task.folder_id;
+  }
+  if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, entry.project_id).first()) return c.json({ error: 'Folder does not belong to this project' }, 400);
+  await db.prepare(`UPDATE time_entries SET user_id = ?, task_id = ?, folder_id = ?, title = ?, notes = ?, tags = ?, started_at = ?, ended_at = ?, edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+    .bind(userId, taskId, folderId, sanitizeString(body.title ?? entry.title, 200), sanitizeString(body.notes ?? entry.notes, 4000), sanitizeString(body.tags ?? entry.tags ?? '', 500),
+      new Date(startedAt).toISOString(), endedAt === null ? null : new Date(endedAt).toISOString(), user.id, id).run();
+  return c.json({ success: true });
+});
+
+app.delete('/api/time-entries/:id', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const entry = await c.env.DB.prepare('SELECT project_id FROM time_entries WHERE id = ?').bind(c.req.param('id')).first();
+  if (!entry) return c.json({ error: 'Time entry not found' }, 404);
+  const access = await getProjectAccessLevel(c.env.DB, entry.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  await c.env.DB.prepare('DELETE FROM time_entries WHERE id = ?').bind(c.req.param('id')).run();
+  return c.json({ success: true });
+});
+
 app.get('/api/projects/:id/tasks', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);

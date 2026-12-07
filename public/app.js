@@ -17,6 +17,8 @@ let collapsedFolderIds = new Set();
 let customFields = [];
 let tasks = [];
 let currentView = 'folder';
+let timeEntries = [];
+let timeEntryLoadVersion = 0;
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
 // Sortable keys: 'status','title','folder','priority','start_date','due_date','grade','progress'
@@ -81,6 +83,7 @@ const folderView = document.getElementById('folderView');
 const boardView = document.getElementById('boardView');
 const listView = document.getElementById('listView');
 const ganttView = document.getElementById('ganttView');
+const timeView = document.getElementById('timeView');
 
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
@@ -131,6 +134,18 @@ function setupEventListeners() {
       renderCurrentView();
     });
   });
+  document.getElementById('timeAddEntry').addEventListener('click', () => openTimeEntryForm());
+  document.getElementById('timeCancelEntry').addEventListener('click', () => document.getElementById('timeEntryForm').classList.add('hidden'));
+  document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
+  document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
+  document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
+  document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
+  document.getElementById('timeImportFile').addEventListener('change', importTimeEntries);
+  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeEntries));
+  ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeCalendar));
+  document.getElementById('timeCalendarPrev').addEventListener('click', () => shiftTimeCalendar(-1));
+  document.getElementById('timeCalendarNext').addEventListener('click', () => shiftTimeCalendar(1));
+  document.getElementById('timeEntriesBody').addEventListener('click', handleTimeEntryAction);
 
   // Auth Gate Form
   gateLoginForm.addEventListener('submit', handleGateLogin);
@@ -1272,7 +1287,7 @@ function handleFolderTreeAction(event) {
   else if (button.dataset.action === 'edit-folder') openFolderModal(folder);
 }
 
-function handleListAction(event) {
+async function handleListAction(event) {
   const button = event.target.closest('[data-action]');
   if (!button) return;
   event.stopPropagation();
@@ -1617,6 +1632,7 @@ async function loadProjects() {
       boardView.classList.remove('active');
       listView.classList.remove('active');
       ganttView.classList.remove('active');
+      timeView.classList.remove('active');
       restrictedView.classList.remove('hidden');
     }
   } catch (err) {
@@ -1770,6 +1786,11 @@ function renderSidebarProjects() {
   try { savedOrder = JSON.parse(localStorage.getItem(orderKey) || '[]'); } catch { savedOrder = []; }
   const positions = new Map(savedOrder.map((id, index) => [id, index]));
   const orderedProjects = [...projects].sort((a, b) => (positions.get(a.id) ?? Infinity) - (positions.get(b.id) ?? Infinity));
+  const persistProjectOrder = ids => {
+    localStorage.setItem(orderKey, JSON.stringify(ids));
+    api('/api/user/preferences/project_order', { method: 'PUT', body: JSON.stringify({ value: JSON.stringify(ids) }) }).catch(() => {});
+    renderSidebarProjects();
+  };
   orderedProjects.forEach(p => {
     const li = document.createElement('li');
     li.className = `project-item ${p.id === currentProjectId ? 'active' : ''}`;
@@ -1789,17 +1810,24 @@ function renderSidebarProjects() {
       const from = ids.indexOf(draggedId), to = ids.indexOf(p.id);
       if (from < 0 || to < 0 || from === to) return;
       ids.splice(to, 0, ids.splice(from, 1)[0]);
-      localStorage.setItem(orderKey, JSON.stringify(ids));
-      api('/api/user/preferences/project_order', { method: 'PUT', body: JSON.stringify({ value: JSON.stringify(ids) }) }).catch(() => {});
-      renderSidebarProjects();
+      persistProjectOrder(ids);
     });
     li.innerHTML = `
       <div class="project-name-wrapper">
         <span class="project-indicator" style="background-color: ${p.color || '#38d8aa'}"></span>
         <span>${escapeHtml(p.name)}</span>
       </div>
-      <span class="default-view-tag">${escapeHtml(p.default_view || 'folder')}</span>
+      <span class="default-view-tag">${p.id === localStorage.getItem(projectPreferenceKey('default')) ? 'Default · ' : ''}${escapeHtml(p.default_view || 'folder')}</span>
+      <span class="project-reorder-controls"><button type="button" aria-label="Move ${escapeHtml(p.name)} up" ${orderedProjects.indexOf(p) === 0 ? 'disabled' : ''}>↑</button><button type="button" aria-label="Move ${escapeHtml(p.name)} down" ${orderedProjects.indexOf(p) === orderedProjects.length - 1 ? 'disabled' : ''}>↓</button></span>
     `;
+    li.querySelectorAll('.project-reorder-controls button').forEach((button, direction) => button.addEventListener('click', event => {
+      event.stopPropagation();
+      const ids = orderedProjects.map(project => project.id);
+      const index = ids.indexOf(p.id), destination = index + (direction === 0 ? -1 : 1);
+      if (destination < 0 || destination >= ids.length) return;
+      ids.splice(destination, 0, ids.splice(index, 1)[0]);
+      persistProjectOrder(ids);
+    }));
     li.addEventListener('click', () => selectProject(p.id));
     projectList.appendChild(li);
   });
@@ -1824,6 +1852,7 @@ function renderCurrentView() {
   boardView.classList.remove('active');
   listView.classList.remove('active');
   ganttView.classList.remove('active');
+  timeView.classList.remove('active');
 
   if (currentView === 'folder') {
     folderView.classList.add('active');
@@ -1837,7 +1866,278 @@ function renderCurrentView() {
   } else if (currentView === 'gantt') {
     ganttView.classList.add('active');
     renderGanttView();
+  } else if (currentView === 'time') {
+    timeView.classList.add('active');
+    loadTimeEntries();
   }
+}
+
+function toLocalDateTimeInput(value = new Date()) {
+  const date = value instanceof Date ? value : new Date(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+async function loadTimeEntries() {
+  const version = ++timeEntryLoadVersion;
+  try {
+    const entries = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`);
+    if (version !== timeEntryLoadVersion || currentView !== 'time') return;
+    timeEntries = entries;
+    renderTimeEntries();
+  } catch (error) { document.getElementById('timeSummary').textContent = `Could not load time entries: ${error.message}`; }
+}
+
+function renderTimeEntries() {
+  const from = document.getElementById('timeFrom').value;
+  const to = document.getElementById('timeTo').value;
+  const userFilter = document.getElementById('timeUserFilter');
+  const taskFilter = document.getElementById('timeTaskFilter');
+  const people = [...new Map(timeEntries.map(entry => [entry.user_id, entry.user_name])).entries()];
+  const selectedUser = userFilter.value;
+  userFilter.innerHTML = '<option value="">All people</option>' + people.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
+  userFilter.value = selectedUser;
+  const selectedTask = taskFilter.value;
+  taskFilter.innerHTML = '<option value="">All tasks</option>' + tasks.map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+  taskFilter.value = selectedTask;
+  const tagFilter = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
+  const filtered = timeEntries.filter(entry => {
+    const day = entry.started_at.slice(0, 10);
+    return (!from || day >= from) && (!to || day <= to) && (!selectedUser || entry.user_id === selectedUser)
+      && (!selectedTask || entry.task_id === selectedTask) && (!tagFilter || entry.tags?.toLocaleLowerCase().includes(tagFilter));
+  });
+  const total = filtered.reduce((sum, entry) => sum + Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at)), 0);
+  const hours = (total / 3600000).toFixed(2);
+  document.getElementById('timeSummary').textContent = `${hours} hours across ${filtered.length} entries`;
+  document.getElementById('timeStartStop').textContent = timeEntries.some(entry => !entry.ended_at && entry.user_id === currentUser?.id) ? 'Stop timer' : 'Start timer';
+  const canEditTimes = hasProjectEditAccess();
+  ['timeStartStop', 'timeAddEntry', 'timeExport', 'pomodoroStart', 'timeImportFile'].forEach(id => { document.getElementById(id).disabled = !canEditTimes; });
+  document.getElementById('timeEntriesBody').innerHTML = filtered.map(entry => {
+    const elapsed = Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at));
+    const duration = `${Math.floor(elapsed / 3600000)}h ${Math.floor(elapsed % 3600000 / 60000)}m`;
+    const started = new Date(entry.started_at);
+    const subject = entry.task_title || entry.folder_name || 'Unassigned';
+    const actions = hasProjectEditAccess() ? `<button class="btn-secondary" data-time-action="edit" data-id="${escapeHtml(entry.id)}">Edit</button> <button class="btn-secondary" data-time-action="delete" data-id="${escapeHtml(entry.id)}">Delete</button>` : '';
+    return `<tr><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td>${duration}${entry.ended_at ? '' : ' · running'}</td><td>${actions}</td></tr>`;
+  }).join('');
+  renderTimeDashboard(filtered);
+  renderTimeCalendar();
+}
+
+function entryDurationMs(entry) {
+  return Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at));
+}
+
+function renderTimeDashboard(entries) {
+  const total = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0);
+  const people = new Map();
+  entries.forEach(entry => people.set(entry.user_id, (people.get(entry.user_id) || 0) + entryDurationMs(entry)));
+  const days = new Set(entries.map(entry => entry.started_at.slice(0, 10))).size;
+  const cards = [
+    ['Tracked hours', (total / 3600000).toFixed(1)],
+    ['People with entries', String(people.size)],
+    ['Average hours per person', people.size ? (total / people.size / 3600000).toFixed(1) : '0.0'],
+    ['Days with entries', String(days)]
+  ];
+  document.getElementById('timeDashboardCards').innerHTML = cards.map(([label, value]) => `<article class="time-dashboard-card"><span>${label}</span><strong>${value}</strong></article>`).join('');
+  document.getElementById('timePeopleSummary').innerHTML = [...people.entries()].map(([id, ms]) => {
+    const name = entries.find(entry => entry.user_id === id)?.user_name || 'Unknown';
+    return `<span class="badge">${escapeHtml(name)} · ${(ms / 3600000).toFixed(1)} h</span>`;
+  }).join(' ');
+  const weekly = new Map(), byFolder = new Map();
+  entries.forEach(entry => {
+    const date = new Date(`${entry.started_at.slice(0, 10)}T12:00:00`);
+    date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+    const week = date.toISOString().slice(0, 10);
+    weekly.set(week, (weekly.get(week) || 0) + entryDurationMs(entry));
+    const folder = entry.folder_name || 'Unfiled';
+    byFolder.set(folder, (byFolder.get(folder) || 0) + entryDurationMs(entry));
+  });
+  document.getElementById('timeWeeklySummary').innerHTML = [...weekly.entries()].sort(([a], [b]) => b.localeCompare(a))
+    .map(([week, ms]) => `<div>${escapeHtml(week)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
+  document.getElementById('timeFolderSummary').innerHTML = [...byFolder.entries()].sort(([, a], [, b]) => b - a)
+    .map(([folder, ms]) => `<div>${escapeHtml(folder)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
+}
+
+function shiftTimeCalendar(delta) {
+  const input = document.getElementById('timeCalendarDate');
+  const date = new Date(`${input.value || new Date().toISOString().slice(0, 10)}T12:00:00`);
+  const mode = document.getElementById('timeCalendarMode').value;
+  if (mode === 'month') date.setMonth(date.getMonth() + delta);
+  else date.setDate(date.getDate() + delta * (mode === 'week' ? 7 : 1));
+  input.value = date.toISOString().slice(0, 10);
+  renderTimeCalendar();
+}
+
+function renderTimeCalendar() {
+  const grid = document.getElementById('timeCalendarGrid');
+  if (!grid) return;
+  const input = document.getElementById('timeCalendarDate');
+  if (!input.value) input.value = new Date().toISOString().slice(0, 10);
+  const selected = new Date(`${input.value}T12:00:00`);
+  const mode = document.getElementById('timeCalendarMode').value;
+  const hideNonWorking = document.getElementById('timeHideNonWorking').checked;
+  let nonWorkingDays = currentProject?.non_working_days || currentProject?.non_working_days_json || [0, 6];
+  if (typeof nonWorkingDays === 'string') { try { nonWorkingDays = JSON.parse(nonWorkingDays); } catch { nonWorkingDays = [0, 6]; } }
+  const nonWorking = new Set(Array.isArray(nonWorkingDays) ? nonWorkingDays.map(Number) : [0, 6]);
+  const dayStart = new Date(selected);
+  if (mode === 'week') dayStart.setDate(dayStart.getDate() - dayStart.getDay());
+  if (mode === 'month') { dayStart.setDate(1); dayStart.setDate(dayStart.getDate() - dayStart.getDay()); }
+  const count = mode === 'month' ? 42 : mode === 'week' ? 7 : 1;
+  const days = Array.from({ length: count }, (_, index) => { const date = new Date(dayStart); date.setDate(date.getDate() + index); return date; })
+    .filter(date => !hideNonWorking || !nonWorking.has(date.getDay()));
+  const dayEntries = (date) => timeEntries.filter(entry => entry.started_at.slice(0, 10) === date.toISOString().slice(0, 10));
+  if (mode === 'month') {
+    grid.className = 'time-calendar-grid month';
+    grid.innerHTML = days.map(date => {
+      const entries = dayEntries(date), hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
+      return `<article class="time-calendar-day"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small></article>`;
+    }).join('');
+  } else if (mode === 'day') {
+    grid.className = 'time-calendar-grid day';
+    const entries = dayEntries(selected);
+    const people = [...new Set(entries.map(entry => entry.user_id))];
+    grid.innerHTML = (people.length ? people : ['']).map(userId => {
+      const userEntries = entries.filter(entry => entry.user_id === userId);
+      const name = userEntries[0]?.user_name || 'No entries';
+      return `<section class="time-person-column"><h4>${escapeHtml(name)}</h4>${Array.from({ length: 24 }, (_, hour) => {
+        const found = userEntries.filter(entry => new Date(entry.started_at).getHours() === hour);
+        return `<div class="time-hour-row"><time>${String(hour).padStart(2, '0')}:00</time><span>${found.map(entry => `${escapeHtml(entry.title || 'Untitled')} (${(entryDurationMs(entry) / 3600000).toFixed(1)} h)`).join('<br>')}</span></div>`;
+      }).join('')}</section>`;
+    }).join('');
+  } else {
+    grid.className = 'time-calendar-grid week';
+    const activePeople = [...new Set(days.flatMap(date => dayEntries(date).map(entry => entry.user_id)))];
+    grid.innerHTML = `<div class="time-week-head"><span>Hour</span>${days.map(date => `<span>${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('')}</div>` +
+      (activePeople.length ? activePeople : ['']).map(userId => {
+        const sample = timeEntries.find(entry => entry.user_id === userId);
+        return `<section class="time-week-person"><h4>${escapeHtml(sample?.user_name || 'No entries')}</h4>${Array.from({ length: 24 }, (_, hour) => `<div class="time-week-row"><time>${String(hour).padStart(2, '0')}:00</time>${days.map(date => {
+          const found = dayEntries(date).filter(entry => entry.user_id === userId && new Date(entry.started_at).getHours() === hour);
+          return `<span>${found.map(entry => `${escapeHtml(entry.title || 'Entry')} · ${(entryDurationMs(entry) / 3600000).toFixed(1)}h`).join('<br>')}</span>`;
+        }).join('')}</div>`).join('')}</section>`;
+      }).join('');
+  }
+}
+
+async function openTimeEntryForm(entry = null) {
+  const form = document.getElementById('timeEntryForm');
+  const title = form.elements.title;
+  form.dataset.entryId = entry?.id || '';
+  form.elements.started_at.value = toLocalDateTimeInput(entry?.started_at || new Date());
+  form.elements.ended_at.value = entry?.ended_at ? toLocalDateTimeInput(entry.ended_at) : '';
+  title.value = entry?.title || '';
+  form.elements.notes.value = entry?.notes || '';
+  form.elements.tags.value = entry?.tags || '';
+  let memberOptions = [...new Map([[currentUser.id, currentUser.name], ...timeEntries.map(item => [item.user_id, item.user_name])]).entries()];
+  try {
+    const members = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/members`);
+    memberOptions = members.filter(member => member.accessLevel !== 'none').map(member => [member.userId, member.name]);
+  } catch { /* Existing entry assignees remain available if member management is restricted. */ }
+  form.elements.user_id.innerHTML = memberOptions.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
+  form.elements.user_id.value = entry?.user_id || currentUser.id;
+  form.elements.task_id.innerHTML = '<option value="">No task</option>' + tasks.map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+  form.elements.folder_id.innerHTML = '<option value="">No folder</option>' + folders.map(folder => `<option value="${escapeHtml(folder.id)}">${escapeHtml(getFolderPath(folder.id, folders))}</option>`).join('');
+  form.elements.task_id.value = entry?.task_id || '';
+  form.elements.folder_id.value = entry?.folder_id || '';
+  form.classList.remove('hidden');
+}
+
+async function saveTimeEntryForm(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = new FormData(form);
+  const body = Object.fromEntries(data.entries());
+  body.started_at = new Date(body.started_at).toISOString();
+  body.ended_at = body.ended_at ? new Date(body.ended_at).toISOString() : null;
+  try {
+    if (form.dataset.entryId) await api(`/api/time-entries/${encodeURIComponent(form.dataset.entryId)}`, { method: 'PUT', body: JSON.stringify(body) });
+    else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify(body) });
+    form.classList.add('hidden');
+    form.reset();
+    await loadTimeEntries();
+  } catch (error) { alert(`Could not save entry: ${error.message}`); }
+}
+
+async function toggleTimeTimer() {
+  const running = timeEntries.find(entry => !entry.ended_at && entry.user_id === currentUser?.id);
+  try {
+    if (running) await api(`/api/time-entries/${encodeURIComponent(running.id)}`, { method: 'PUT', body: JSON.stringify({ ended_at: new Date().toISOString() }) });
+    else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({ title: 'Tracked time', started_at: new Date().toISOString(), user_id: currentUser.id }) });
+    await loadTimeEntries();
+  } catch (error) { alert(`Timer action failed: ${error.message}`); }
+}
+
+async function handleTimeEntryAction(event) {
+  const button = event.target.closest('[data-time-action]');
+  if (!button) return;
+  const entry = timeEntries.find(item => item.id === button.dataset.id);
+  if (!entry) return;
+  if (button.dataset.timeAction === 'edit') openTimeEntryForm(entry);
+  else if (confirm('Delete this time entry?')) {
+    try { await api(`/api/time-entries/${encodeURIComponent(entry.id)}`, { method: 'DELETE' }); await loadTimeEntries(); }
+    catch (error) { alert(`Could not delete entry: ${error.message}`); }
+  }
+}
+
+async function startPomodoro() {
+  const minutes = Math.max(1, Math.min(180, Number(document.getElementById('pomodoroMinutes').value) || 25));
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({
+      title: 'Pomodoro focus', started_at: new Date().toISOString(), user_id: currentUser.id, tags: 'pomodoro'
+    }) });
+    const endsAt = Date.now() + minutes * 60000;
+    const status = document.getElementById('pomodoroStatus');
+    const update = () => {
+      const remaining = Math.max(0, endsAt - Date.now());
+      status.textContent = `Focus session: ${Math.ceil(remaining / 60000)} min remaining`;
+      if (remaining > 0) return;
+      clearInterval(window.myPlanPomodoroInterval);
+      status.textContent = 'Pomodoro complete';
+      api(`/api/time-entries/${encodeURIComponent(result.id)}`, { method: 'PUT', body: JSON.stringify({ ended_at: new Date().toISOString() }) }).then(loadTimeEntries).catch(() => {});
+      try {
+        const context = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = context.createOscillator();
+        oscillator.connect(context.destination); oscillator.frequency.value = 880; oscillator.start(); oscillator.stop(context.currentTime + 0.6);
+      } catch { /* Audio can be unavailable when the browser blocks sound. */ }
+      if ('Notification' in window && Notification.permission === 'granted') new Notification('Pomodoro complete', { body: 'Your focus session has ended.' });
+    };
+    clearInterval(window.myPlanPomodoroInterval);
+    window.myPlanPomodoroInterval = setInterval(update, 1000);
+    update();
+    await loadTimeEntries();
+  } catch (error) { alert(`Could not start Pomodoro: ${error.message}`); }
+}
+
+async function importTimeEntries(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const { records } = parseCsv(await file.text());
+    const entries = records.map(row => ({
+      started_at: row.started_at || row.start, ended_at: row.ended_at || row.end,
+      title: row.title || row.entry || '', notes: row.notes || '', tags: row.tags || '',
+      task_id: row.task_id || '', folder_id: row.folder_id || ''
+    }));
+    if (!entries.length) throw new Error('The CSV has no data rows.');
+    const result = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries/import`, { method: 'POST', body: JSON.stringify({ entries }) });
+    alert(`Imported ${result.imported} time entries.`);
+    await loadTimeEntries();
+  } catch (error) { alert(`Could not import time entries: ${error.message}`); }
+  finally { event.target.value = ''; }
+}
+
+function exportTimeEntries() {
+  const headers = ['id', 'person', 'title', 'task_id', 'folder_id', 'started_at', 'ended_at', 'notes', 'tags', 'created_by', 'edited_by'];
+  const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
+  const userId = document.getElementById('timeUserFilter').value, taskId = document.getElementById('timeTaskFilter').value;
+  const tag = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
+  const rows = timeEntries.filter(entry => {
+    const day = entry.started_at.slice(0, 10);
+    return (!from || day >= from) && (!to || day <= to) && (!userId || entry.user_id === userId)
+      && (!taskId || entry.task_id === taskId) && (!tag || entry.tags?.toLocaleLowerCase().includes(tag));
+  }).map(entry => [entry.id, entry.user_name, entry.title, entry.task_id || '', entry.folder_id || '',
+    entry.started_at, entry.ended_at || '', entry.notes, entry.tags || '', entry.created_by_name || '', entry.edited_by_name || '']);
+  const filename = `time-entries-${new Date().toISOString().slice(0, 10)}.csv`;
+  downloadFile(filename, '\uFEFF' + serializeCsv(headers, rows), 'text/csv;charset=utf-8');
 }
 
 // ----------------- Task Transfer & Gantt Export -----------------

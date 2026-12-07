@@ -355,6 +355,7 @@
             </svg>
             Gantt Chart
           </button>
+          <button class="view-btn" data-view="time">Time</button>
         </div>
 
         <div class="topbar-actions">
@@ -547,6 +548,34 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section id="timeView" class="view-section">
+        <div class="time-toolbar">
+          <div><h2>Time tracking</h2><p class="form-hint">Track, review, and edit time for this project.</p></div>
+          <div><button class="btn-secondary" id="timeExport" type="button">Export CSV</button>
+            <button class="btn-primary" id="timeStartStop" type="button">Start timer</button>
+            <button class="btn-secondary" id="timeAddEntry" type="button">Add entry</button></div>
+        </div>
+        <div class="time-pomodoro"><label>Focus minutes <input id="pomodoroMinutes" type="number" min="1" max="180" value="25"></label><button class="btn-secondary" id="pomodoroStart" type="button">Start Pomodoro</button><span id="pomodoroStatus" aria-live="polite"></span></div>
+        <form id="timeEntryForm" class="time-entry-form hidden">
+          <label>Title <input name="title" maxlength="200" required></label>
+          <label>Person <select name="user_id" required></select></label>
+          <label>Task <select name="task_id"><option value="">No task</option></select></label>
+          <label>Folder <select name="folder_id"><option value="">No folder</option></select></label>
+          <label>Start <input name="started_at" type="datetime-local" required></label>
+          <label>End <input name="ended_at" type="datetime-local"></label>
+          <label class="time-notes">Notes <input name="notes" maxlength="4000"></label>
+          <label>Tags <input name="tags" maxlength="500" placeholder="planning, review"></label>
+          <button class="btn-primary" type="submit">Save entry</button>
+          <button class="btn-secondary" id="timeCancelEntry" type="button">Cancel</button>
+        </form>
+        <div class="time-report-filters"><label>From <input id="timeFrom" type="date"></label><label>To <input id="timeTo" type="date"></label><label>Person <select id="timeUserFilter"><option value="">All people</option></select></label><label>Task <select id="timeTaskFilter"><option value="">All tasks</option></select></label><label>Tag <input id="timeTagFilter" type="search" placeholder="Filter tag"></label></div>
+        <label class="time-import">Import CSV <input id="timeImportFile" type="file" accept=".csv,text/csv"></label>
+        <p id="timeSummary" aria-live="polite"></p>
+        <section class="time-dashboard" aria-labelledby="timeDashboardTitle"><h3 id="timeDashboardTitle">Dashboard</h3><div id="timeDashboardCards" class="time-dashboard-cards"></div><div id="timePeopleSummary"></div><div class="time-breakdowns"><div><h4>Hours per week</h4><div id="timeWeeklySummary"></div></div><div><h4>Time per folder</h4><div id="timeFolderSummary"></div></div></div></section>
+        <section class="time-calendar" aria-labelledby="timeCalendarTitle"><div class="time-calendar-toolbar"><h3 id="timeCalendarTitle">Calendar</h3><button id="timeCalendarPrev" class="btn-secondary" type="button" aria-label="Previous period">‹</button><input id="timeCalendarDate" type="date"><button id="timeCalendarNext" class="btn-secondary" type="button" aria-label="Next period">›</button><select id="timeCalendarMode" aria-label="Calendar view"><option value="month">Month</option><option value="week">Week</option><option value="day">Day</option></select><label><input id="timeHideNonWorking" type="checkbox"> Hide non-working days</label></div><div id="timeCalendarGrid" class="time-calendar-grid"></div></section>
+        <div class="time-table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Person</th><th>Entry</th><th>Task / folder</th><th>Duration</th><th>Actions</th></tr></thead><tbody id="timeEntriesBody"></tbody></table></div>
       </section>
     </main>
   </div>

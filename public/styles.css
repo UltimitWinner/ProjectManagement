@@ -336,6 +336,10 @@ body {
   opacity: 0.45;
 }
 
+.project-reorder-controls { display: flex; gap: 0.15rem; margin-left: auto; }
+.project-reorder-controls button { min-width: 1.6rem; min-height: 1.6rem; padding: 0; border: 1px solid var(--border-color); border-radius: 0.3rem; background: var(--bg-primary); color: var(--text-secondary); cursor: pointer; }
+.project-reorder-controls button:disabled { opacity: 0.4; cursor: default; }
+
 .project-item:hover {
   background-color: var(--bg-card);
   color: var(--text-primary);
@@ -1018,6 +1022,60 @@ body {
   min-height: 0;
   overflow: hidden;
 }
+
+.time-toolbar, .time-report-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}
+
+.time-toolbar h2 { margin: 0; }
+.time-pomodoro { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 0.5rem 0 1rem; }
+.time-pomodoro label { display: flex; align-items: center; gap: 0.4rem; color: var(--text-secondary); font-size: 0.85rem; }
+.time-pomodoro input { width: 5rem; }
+.time-import { display: inline-flex; gap: 0.5rem; align-items: center; margin: 0.25rem 0 0.8rem; color: var(--text-secondary); font-size: 0.85rem; }
+.time-entry-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.8rem;
+  padding: 1rem;
+  margin-bottom: 1rem;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+}
+.time-entry-form label, .time-report-filters label { display: grid; gap: 0.3rem; color: var(--text-secondary); font-size: 0.85rem; }
+.time-entry-form input, .time-entry-form select, .time-report-filters input, .time-report-filters select { min-width: 0; }
+.time-entry-form .time-notes { grid-column: span 2; }
+.time-table-wrap { overflow-x: auto; }
+#timeEntriesBody small { display: block; color: var(--text-muted); max-width: 24rem; }
+.time-dashboard, .time-calendar { margin: 1.25rem 0; padding: 1rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-secondary); }
+.time-dashboard h3, .time-calendar h3 { margin: 0; }
+.time-dashboard-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; margin: 0.8rem 0; }
+.time-dashboard-card { display: grid; gap: 0.25rem; padding: 0.75rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); }
+.time-dashboard-card span { color: var(--text-muted); font-size: 0.8rem; }
+.time-dashboard-card strong { font-size: 1.35rem; }
+.time-breakdowns { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-top: 1rem; }
+.time-breakdowns h4 { margin: 0 0 0.4rem; }
+.time-breakdowns > div > div { display: grid; gap: 0.25rem; color: var(--text-secondary); font-size: 0.85rem; }
+.time-calendar-toolbar { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; margin-bottom: 0.8rem; }
+.time-calendar-toolbar h3 { margin-right: auto; }
+.time-calendar-grid.month { display: grid; grid-template-columns: repeat(7, minmax(70px, 1fr)); overflow-x: auto; }
+.time-calendar-day { min-height: 78px; padding: 0.45rem; display: flex; flex-direction: column; gap: 0.2rem; border: 1px solid var(--border-color); }
+.time-calendar-day strong { font-size: 0.9rem; }
+.time-calendar-day small { color: var(--text-muted); }
+.time-calendar-grid.week, .time-calendar-grid.day { overflow: auto; max-height: 65vh; }
+.time-week-head, .time-week-row { display: grid; grid-template-columns: 56px repeat(7, minmax(100px, 1fr)); min-width: 800px; }
+.time-week-head { position: sticky; top: 0; z-index: 1; background: var(--bg-secondary); font-weight: 600; }
+.time-week-row { min-height: 32px; }
+.time-week-row > *, .time-hour-row { padding: 0.25rem; border-bottom: 1px solid var(--border-color); font-size: 0.78rem; }
+.time-week-person h4, .time-person-column h4 { margin: 0.65rem 0 0.3rem; }
+.time-hour-row { display: grid; grid-template-columns: 58px 1fr; min-height: 34px; }
+.time-hour-row time, .time-week-row time { color: var(--text-muted); }
+@media (max-width: 700px) { .time-entry-form .time-notes { grid-column: auto; } .time-calendar-day { min-height: 64px; padding: 0.25rem; font-size: 0.78rem; } }
 
 .workspace-header {
   padding: 1rem 1.25rem;
