@@ -19,11 +19,15 @@ let tasks = [];
 let currentView = 'folder';
 let timeEntries = [];
 let timeEntryLoadVersion = 0;
+let pomodoroAudioContext = null;
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
 // Sortable keys: 'status','title','folder','priority','start_date','due_date','grade','progress'
 let listSortState = [{ key: 'status', dir: 'asc' }];
 let excludeDoneFromList = false;
+let onlyActiveTasks = false;
+let ganttShowTrackedTime = false;
+let ganttTimeDataLoaded = false;
 let activeListEditor = null; // { taskId, field } keeps list edits isolated to one cell.
 let selectedTaskIds = new Set();
 let currentDroppedGradeTaskIds = new Set();
@@ -122,6 +126,12 @@ function setupEventListeners() {
     setMobileChromeCollapsed(false);
   }, true);
   document.addEventListener('keydown', handleModalKeyboardShortcuts);
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-start-task-time]');
+    if (!button) return;
+    event.preventDefault(); event.stopPropagation();
+    startTaskTimer(button.dataset.startTaskTime);
+  }, true);
   installMobileScrollChrome();
   document.getElementById('mobileChromeReveal').addEventListener('click', () => setMobileChromeCollapsed(false));
   // View Switcher
@@ -140,12 +150,29 @@ function setupEventListeners() {
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
   document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
+  document.getElementById('enableMobileReminders').addEventListener('click', enableDeviceReminders);
+  if (localStorage.getItem('myplan_device_reminders_enabled') === 'true' && 'Notification' in window && Notification.permission === 'granted') {
+    document.getElementById('enableMobileReminders').textContent = 'Device reminders enabled';
+    window.myPlanReminderInterval = setInterval(checkDeviceReminders, 60000);
+  }
   document.getElementById('timeImportFile').addEventListener('change', importTimeEntries);
-  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeEntries));
+  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeEntries));
   ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeCalendar));
   document.getElementById('timeCalendarPrev').addEventListener('click', () => shiftTimeCalendar(-1));
   document.getElementById('timeCalendarNext').addEventListener('click', () => shiftTimeCalendar(1));
+  document.getElementById('timeCalendarToday').addEventListener('click', () => { document.getElementById('timeCalendarDate').value = new Date().toISOString().slice(0, 10); renderTimeCalendar(); });
   document.getElementById('timeEntriesBody').addEventListener('click', handleTimeEntryAction);
+  document.getElementById('timeEntriesBody').addEventListener('dblclick', event => {
+    const row = event.target.closest('tr[data-time-entry-id]');
+    const entry = timeEntries.find(item => item.id === row?.dataset.timeEntryId);
+    if (entry && hasProjectEditAccess()) openTimeEntryForm(entry);
+  });
+  document.getElementById('timeCalendarGrid').addEventListener('click', event => {
+    const button = event.target.closest('[data-time-calendar-entry]');
+    if (button) { const entry = timeEntries.find(item => item.id === button.dataset.timeCalendarEntry); if (entry) openTimeEntryForm(entry); }
+    const taskButton = event.target.closest('[data-calendar-task]');
+    if (taskButton) { const task = tasks.find(item => item.id === taskButton.dataset.calendarTask); if (task) openTaskModal(task); }
+  });
 
   // Auth Gate Form
   gateLoginForm.addEventListener('submit', handleGateLogin);
@@ -212,8 +239,13 @@ function setupEventListeners() {
   document.getElementById('btnCloseTaskModal').addEventListener('click', () => taskModal.classList.add('hidden'));
   document.getElementById('btnCancelTaskModal').addEventListener('click', () => taskModal.classList.add('hidden'));
   taskForm.addEventListener('submit', handleSaveTask);
+  document.getElementById('taskWordCount').addEventListener('input', updateTaskTimeEstimate);
   document.getElementById('btnDeleteTask').addEventListener('click', handleDeleteTask);
   document.getElementById('taskStatus').addEventListener('change', event => populateTaskStatusOptions(event.target.value));
+  document.getElementById('taskStatusLabel').addEventListener('change', event => {
+    const group = event.target.selectedOptions[0]?.dataset.group;
+    if (group) document.getElementById('taskStatus').value = group;
+  });
   document.getElementById('taskFolder').addEventListener('change', updateTaskGradeFieldVisibility);
   document.getElementById('taskRepeatEnabled').addEventListener('change', updateTaskRepeatVisibility);
 
@@ -297,6 +329,12 @@ function setupEventListeners() {
     renderFolderView();
   });
   document.getElementById('listTableBody').addEventListener('click', handleListAction);
+  document.getElementById('listTableBody').addEventListener('dblclick', event => {
+    if (event.target.closest('button, input, select, textarea, a')) return;
+    const taskId = event.target.closest('tr[data-task-id]')?.dataset.taskId;
+    const task = tasks.find(item => item.id === taskId);
+    if (task) { activeListEditor = null; openTaskModal(task); }
+  });
   const listTableBody = document.getElementById('listTableBody');
   listTableBody.addEventListener('click', handleListFieldClick);
   document.addEventListener('pointerdown', handleListEditorOutsidePointerDown, true);
@@ -306,7 +344,17 @@ function setupEventListeners() {
   listTableBody.addEventListener('dragleave', handleListDragLeave);
   listTableBody.addEventListener('drop', handleListDrop);
   document.getElementById('excludeDoneTasks').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
+  document.getElementById('onlyActiveTasks').addEventListener('change', event => { onlyActiveTasks = event.target.checked; renderListView(); });
   document.getElementById('excludeDoneTasksGantt').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
+  document.getElementById('ganttShowTrackedTime').addEventListener('change', async event => {
+    ganttShowTrackedTime = event.target.checked;
+    if (ganttShowTrackedTime && !ganttTimeDataLoaded) {
+      try { timeEntries = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`); ganttTimeDataLoaded = true; }
+      catch (error) { event.target.checked = false; ganttShowTrackedTime = false; alert(`Could not load tracked time: ${error.message}`); }
+    }
+    if (currentView === 'gantt') renderGanttView();
+  });
+  document.getElementById('ganttTimePerson').addEventListener('change', () => { if (currentView === 'gantt') renderGanttView(); });
   document.getElementById('clearListSort').addEventListener('click', () => {
     if (activeListEditor) return;
     listSortState = [];
@@ -778,8 +826,8 @@ async function handleBoardDrop(event) {
   const taskIds = [...orderedByStatus.values()].flat();
   const statuses = task.status === targetStatus ? {} : { [taskId]: targetStatus };
   const targetLabel = targetBucket
-    ? targetBucket.dataset.statusLabel || ''
-    : task.status === targetStatus ? (task.status_label || '') : '';
+    ? targetBucket.dataset.statusLabel || projectStatusOptions()[targetStatus][0]
+    : task.status === targetStatus ? (task.status_label || projectStatusOptions()[targetStatus][0]) : projectStatusOptions()[targetStatus][0];
   const statusLabels = (task.status_label || '') === targetLabel ? {} : { [taskId]: targetLabel };
 
   lastBoardDropAt = Date.now();
@@ -1046,7 +1094,7 @@ function renderCanvasCoursePreview() {
   const categories = backup.folders.filter(folder => folder.parent_id);
   const existingCategories = categories.filter(folder => mergePreview.matchedFolders.has(folder.id)).length;
   document.getElementById('taskImportPreview').textContent =
-    `Canvas: ${backup.tasks.length} assignments in ${categories.length} assignment groups. Ready to add ${adds} and update ${updates} matching task(s); ${categories.length - existingCategories} group folder(s) will be added and ${existingCategories} refreshed.`;
+    `Canvas: ${pluralize(backup.tasks.length, 'assignment')} in ${pluralize(categories.length, 'assignment group')}. Ready to add ${pluralize(adds, 'task')} and update ${pluralize(updates, 'matching task')}; ${pluralize(categories.length - existingCategories, 'group folder')} will be added and ${pluralize(existingCategories, 'folder')} refreshed.`;
   document.getElementById('btnImportTasks').disabled = !backup.tasks.length || currentProjectAccess !== 'edit';
 }
 
@@ -1665,11 +1713,10 @@ async function selectProject(id) {
     tasks = [];
     folders = [];
     customFields = [];
+    timeEntries = [];
+    ganttTimeDataLoaded = false;
   }
   currentProjectId = id;
-  localStorage.setItem(projectPreferenceKey('default'), id);
-  api('/api/user/preferences/default_project', { method: 'PUT', body: JSON.stringify({ value: id }) }).catch(() => {});
-  localStorage.setItem(projectPreferenceKey('default'), id);
   currentProject = projects.find(p => p.id === id);
   if (!currentProject) return;
   currentProjectAccess = currentProject.user_access_level || 'none';
@@ -1818,16 +1865,7 @@ function renderSidebarProjects() {
         <span>${escapeHtml(p.name)}</span>
       </div>
       <span class="default-view-tag">${p.id === localStorage.getItem(projectPreferenceKey('default')) ? 'Default · ' : ''}${escapeHtml(p.default_view || 'folder')}</span>
-      <span class="project-reorder-controls"><button type="button" aria-label="Move ${escapeHtml(p.name)} up" ${orderedProjects.indexOf(p) === 0 ? 'disabled' : ''}>↑</button><button type="button" aria-label="Move ${escapeHtml(p.name)} down" ${orderedProjects.indexOf(p) === orderedProjects.length - 1 ? 'disabled' : ''}>↓</button></span>
     `;
-    li.querySelectorAll('.project-reorder-controls button').forEach((button, direction) => button.addEventListener('click', event => {
-      event.stopPropagation();
-      const ids = orderedProjects.map(project => project.id);
-      const index = ids.indexOf(p.id), destination = index + (direction === 0 ? -1 : 1);
-      if (destination < 0 || destination >= ids.length) return;
-      ids.splice(destination, 0, ids.splice(index, 1)[0]);
-      persistProjectOrder(ids);
-    }));
     li.addEventListener('click', () => selectProject(p.id));
     projectList.appendChild(li);
   });
@@ -1841,6 +1879,10 @@ function renderCurrentView() {
   if (currentProjectAccess === 'none') return;
   const hasGrades = hasGradedCategories();
   document.getElementById('folderViewTabLabel').textContent = hasGrades ? 'Folders & Grades' : 'Folders';
+  const statusOptions = projectStatusOptions();
+  document.querySelector('#boardView [data-status="todo"] .column-title').textContent = statusOptions.todo[0];
+  document.querySelector('#boardView [data-status="in_progress"] .column-title').textContent = statusOptions.in_progress[0];
+  document.querySelector('#boardView [data-status="done"] .column-title').textContent = statusOptions.done[0];
   document.querySelector('.grade-cards-grid').classList.toggle('completion-only', !hasGrades);
   document.querySelectorAll('.grade-info-card').forEach(element => element.classList.toggle('hidden', !hasGrades));
   if (currentView !== 'folder') {
@@ -1883,6 +1925,7 @@ async function loadTimeEntries() {
     const entries = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`);
     if (version !== timeEntryLoadVersion || currentView !== 'time') return;
     timeEntries = entries;
+    ganttTimeDataLoaded = true;
     renderTimeEntries();
   } catch (error) { document.getElementById('timeSummary').textContent = `Could not load time entries: ${error.message}`; }
 }
@@ -1897,7 +1940,7 @@ function renderTimeEntries() {
   userFilter.innerHTML = '<option value="">All people</option>' + people.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
   userFilter.value = selectedUser;
   const selectedTask = taskFilter.value;
-  taskFilter.innerHTML = '<option value="">All tasks</option>' + tasks.map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+  taskFilter.innerHTML = '<option value="">All tasks</option>' + sortedTasks().map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
   taskFilter.value = selectedTask;
   const tagFilter = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
   const filtered = timeEntries.filter(entry => {
@@ -1911,20 +1954,38 @@ function renderTimeEntries() {
   document.getElementById('timeStartStop').textContent = timeEntries.some(entry => !entry.ended_at && entry.user_id === currentUser?.id) ? 'Stop timer' : 'Start timer';
   const canEditTimes = hasProjectEditAccess();
   ['timeStartStop', 'timeAddEntry', 'timeExport', 'pomodoroStart', 'timeImportFile'].forEach(id => { document.getElementById(id).disabled = !canEditTimes; });
-  document.getElementById('timeEntriesBody').innerHTML = filtered.map(entry => {
+  const renderEntryRow = entry => {
     const elapsed = Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at));
-    const duration = `${Math.floor(elapsed / 3600000)}h ${Math.floor(elapsed % 3600000 / 60000)}m`;
+    const duration = formatElapsed(elapsed);
     const started = new Date(entry.started_at);
     const subject = entry.task_title || entry.folder_name || 'Unassigned';
     const actions = hasProjectEditAccess() ? `<button class="btn-secondary" data-time-action="edit" data-id="${escapeHtml(entry.id)}">Edit</button> <button class="btn-secondary" data-time-action="delete" data-id="${escapeHtml(entry.id)}">Delete</button>` : '';
-    return `<tr><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td>${duration}${entry.ended_at ? '' : ' · running'}</td><td>${actions}</td></tr>`;
-  }).join('');
+    return `<tr data-time-entry-id="${escapeHtml(entry.id)}"><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td>${duration}${entry.ended_at ? '' : ' · running'}</td><td>${actions}</td></tr>`;
+  };
+  const groupBy = document.getElementById('timeGroupBy').value;
+  if (!groupBy) document.getElementById('timeEntriesBody').innerHTML = filtered.map(renderEntryRow).join('');
+  else {
+    const getGroup = entry => groupBy === 'task' ? (entry.task_title || 'No task')
+      : groupBy === 'folder' ? (entry.folder_name || 'Unfiled') : entry.user_name;
+    const groups = new Map();
+    filtered.forEach(entry => { const key = getGroup(entry); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(entry); });
+    document.getElementById('timeEntriesBody').innerHTML = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
+      .map(([label, entries]) => `<tr class="time-group-row"><th colspan="6">${escapeHtml(label)} · ${pluralize(entries.length, 'entry')}</th></tr>${entries.map(renderEntryRow).join('')}`).join('');
+  }
   renderTimeDashboard(filtered);
   renderTimeCalendar();
 }
 
 function entryDurationMs(entry) {
   return Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at));
+}
+
+function formatElapsed(milliseconds) {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds % 3600 / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 function renderTimeDashboard(entries) {
@@ -1954,8 +2015,16 @@ function renderTimeDashboard(entries) {
   });
   document.getElementById('timeWeeklySummary').innerHTML = [...weekly.entries()].sort(([a], [b]) => b.localeCompare(a))
     .map(([week, ms]) => `<div>${escapeHtml(week)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
-  document.getElementById('timeFolderSummary').innerHTML = [...byFolder.entries()].sort(([, a], [, b]) => b - a)
-    .map(([folder, ms]) => `<div>${escapeHtml(folder)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
+  const distribution = [...byFolder.entries()].sort(([, a], [, b]) => b - a);
+  const colors = ['#2563eb', '#16a34a', '#f97316', '#9333ea', '#0891b2', '#db2777', '#ca8a04'];
+  let cursor = 0;
+  const stops = distribution.map(([, ms], index) => {
+    const start = cursor; cursor += total ? ms / total * 100 : 0;
+    return `${colors[index % colors.length]} ${start}% ${cursor}%`;
+  });
+  document.getElementById('timePieChart').style.background = stops.length ? `conic-gradient(${stops.join(',')})` : 'var(--border-color)';
+  document.getElementById('timeFolderSummary').innerHTML = distribution.map(([folder, ms], index) => `<div><i class="time-legend-swatch" style="background:${colors[index % colors.length]}"></i>${escapeHtml(folder)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
+  document.getElementById('timePieLegend').innerHTML = distribution.map(([folder, ms], index) => `<span class="badge">${escapeHtml(folder)} ${(ms / 3600000).toFixed(1)}h</span>`).join(' ');
 }
 
 function shiftTimeCalendar(delta) {
@@ -1983,36 +2052,51 @@ function renderTimeCalendar() {
   if (mode === 'week') dayStart.setDate(dayStart.getDate() - dayStart.getDay());
   if (mode === 'month') { dayStart.setDate(1); dayStart.setDate(dayStart.getDate() - dayStart.getDay()); }
   const count = mode === 'month' ? 42 : mode === 'week' ? 7 : 1;
-  const days = Array.from({ length: count }, (_, index) => { const date = new Date(dayStart); date.setDate(date.getDate() + index); return date; })
-    .filter(date => !hideNonWorking || !nonWorking.has(date.getDay()));
+  const days = Array.from({ length: count }, (_, index) => { const date = new Date(dayStart); date.setDate(date.getDate() + index); return date; });
+  const startLabel = days[0], endLabel = days.at(-1);
+  document.getElementById('timeCalendarRange').textContent = mode === 'day'
+    ? selected.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+    : `${startLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} – ${endLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
+  const isHiddenDay = date => hideNonWorking && nonWorking.has(date.getDay());
   const dayEntries = (date) => timeEntries.filter(entry => entry.started_at.slice(0, 10) === date.toISOString().slice(0, 10));
+  const calendarTasks = new Map();
+  sortedTasks().forEach(task => {
+    const date = task.due_date || task.start_date;
+    if (!date) return;
+    if (!calendarTasks.has(date)) calendarTasks.set(date, []);
+    calendarTasks.get(date).push(task);
+  });
+  const dayTasks = date => calendarTasks.get(date.toISOString().slice(0, 10)) || [];
   if (mode === 'month') {
     grid.className = 'time-calendar-grid month';
     grid.innerHTML = days.map(date => {
-      const entries = dayEntries(date), hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
-      return `<article class="time-calendar-day"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small></article>`;
+      const entries = isHiddenDay(date) ? [] : dayEntries(date), hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
+      const dueTasks = isHiddenDay(date) ? [] : dayTasks(date);
+      return `<article class="time-calendar-day ${isHiddenDay(date) ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small>${entries.slice(0, 2).map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Entry')}</button>`).join('')}${dueTasks.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
     }).join('');
   } else if (mode === 'day') {
     grid.className = 'time-calendar-grid day';
     const entries = dayEntries(selected);
     const people = [...new Set(entries.map(entry => entry.user_id))];
-    grid.innerHTML = (people.length ? people : ['']).map(userId => {
+    grid.innerHTML = (people.length ? people : ['']).map((userId, personIndex) => {
       const userEntries = entries.filter(entry => entry.user_id === userId);
       const name = userEntries[0]?.user_name || 'No entries';
       return `<section class="time-person-column"><h4>${escapeHtml(name)}</h4>${Array.from({ length: 24 }, (_, hour) => {
         const found = userEntries.filter(entry => new Date(entry.started_at).getHours() === hour);
-        return `<div class="time-hour-row"><time>${String(hour).padStart(2, '0')}:00</time><span>${found.map(entry => `${escapeHtml(entry.title || 'Untitled')} (${(entryDurationMs(entry) / 3600000).toFixed(1)} h)`).join('<br>')}</span></div>`;
+        const taskItems = personIndex === 0 && !isHiddenDay(selected) ? dayTasks(selected).filter(task => Number((task.due_time || task.start_time || '12:00').slice(0, 2)) === hour) : [];
+        return `<div class="time-hour-row"><time>${String(hour).padStart(2, '0')}:00</time><span>${found.map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Untitled')} (${formatElapsed(entryDurationMs(entry))})</button>`).join('<br>')}${taskItems.map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</span></div>`;
       }).join('')}</section>`;
     }).join('');
   } else {
     grid.className = 'time-calendar-grid week';
-    const activePeople = [...new Set(days.flatMap(date => dayEntries(date).map(entry => entry.user_id)))];
-    grid.innerHTML = `<div class="time-week-head"><span>Hour</span>${days.map(date => `<span>${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('')}</div>` +
-      (activePeople.length ? activePeople : ['']).map(userId => {
+    const activePeople = [...new Set(days.flatMap(date => isHiddenDay(date) ? [] : dayEntries(date).map(entry => entry.user_id)))];
+    grid.innerHTML = `<div class="time-week-head"><span>Hour</span>${days.map(date => `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('')}</div>` +
+      (activePeople.length ? activePeople : ['']).map((userId, personIndex) => {
         const sample = timeEntries.find(entry => entry.user_id === userId);
         return `<section class="time-week-person"><h4>${escapeHtml(sample?.user_name || 'No entries')}</h4>${Array.from({ length: 24 }, (_, hour) => `<div class="time-week-row"><time>${String(hour).padStart(2, '0')}:00</time>${days.map(date => {
-          const found = dayEntries(date).filter(entry => entry.user_id === userId && new Date(entry.started_at).getHours() === hour);
-          return `<span>${found.map(entry => `${escapeHtml(entry.title || 'Entry')} · ${(entryDurationMs(entry) / 3600000).toFixed(1)}h`).join('<br>')}</span>`;
+          const found = (isHiddenDay(date) ? [] : dayEntries(date)).filter(entry => entry.user_id === userId && new Date(entry.started_at).getHours() === hour);
+          const taskItems = personIndex === 0 && !isHiddenDay(date) ? dayTasks(date).filter(task => Number((task.due_time || task.start_time || '12:00').slice(0, 2)) === hour) : [];
+          return `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}">${found.map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Entry')} · ${formatElapsed(entryDurationMs(entry))}</button>`).join('<br>')}${taskItems.map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</span>`;
         }).join('')}</div>`).join('')}</section>`;
       }).join('');
   }
@@ -2027,6 +2111,9 @@ async function openTimeEntryForm(entry = null) {
   title.value = entry?.title || '';
   form.elements.notes.value = entry?.notes || '';
   form.elements.tags.value = entry?.tags || '';
+  const audit = document.getElementById('timeEntryAudit');
+  audit.hidden = !entry;
+  audit.textContent = entry ? `Created by ${entry.created_by_name || 'deleted account'} · ${new Date(entry.created_at).toLocaleString()} · Last edited by ${entry.edited_by_name || 'deleted account'} · ${new Date(entry.updated_at).toLocaleString()}` : '';
   let memberOptions = [...new Map([[currentUser.id, currentUser.name], ...timeEntries.map(item => [item.user_id, item.user_name])]).entries()];
   try {
     const members = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/members`);
@@ -2034,10 +2121,12 @@ async function openTimeEntryForm(entry = null) {
   } catch { /* Existing entry assignees remain available if member management is restricted. */ }
   form.elements.user_id.innerHTML = memberOptions.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
   form.elements.user_id.value = entry?.user_id || currentUser.id;
-  form.elements.task_id.innerHTML = '<option value="">No task</option>' + tasks.map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
-  form.elements.folder_id.innerHTML = '<option value="">No folder</option>' + folders.map(folder => `<option value="${escapeHtml(folder.id)}">${escapeHtml(getFolderPath(folder.id, folders))}</option>`).join('');
-  form.elements.task_id.value = entry?.task_id || '';
-  form.elements.folder_id.value = entry?.folder_id || '';
+  const assignments = form.elements.task_folder_ref;
+  assignments.innerHTML = '<option value="">No task or folder</option><optgroup label="Folders">' + [...folders]
+    .sort((a, b) => getFolderPath(a.id, folders).localeCompare(getFolderPath(b.id, folders)))
+    .map(folder => `<option value="folder:${escapeHtml(folder.id)}">${escapeHtml(getFolderPath(folder.id, folders))}</option>`).join('') + '</optgroup><optgroup label="Tasks">' + sortedTasks()
+    .map(task => `<option value="task:${escapeHtml(task.id)}">${escapeHtml(getFolderPath(task.folder_id, folders) || 'Unfiled')} / ${escapeHtml(task.title)}</option>`).join('') + '</optgroup>';
+  assignments.value = entry?.task_id ? `task:${entry.task_id}` : entry?.folder_id ? `folder:${entry.folder_id}` : '';
   form.classList.remove('hidden');
 }
 
@@ -2046,6 +2135,10 @@ async function saveTimeEntryForm(event) {
   const form = event.currentTarget;
   const data = new FormData(form);
   const body = Object.fromEntries(data.entries());
+  const assignment = body.task_folder_ref || '';
+  body.task_id = assignment.startsWith('task:') ? assignment.slice(5) : '';
+  body.folder_id = assignment.startsWith('folder:') ? assignment.slice(7) : '';
+  delete body.task_folder_ref;
   body.started_at = new Date(body.started_at).toISOString();
   body.ended_at = body.ended_at ? new Date(body.ended_at).toISOString() : null;
   try {
@@ -2066,6 +2159,18 @@ async function toggleTimeTimer() {
   } catch (error) { alert(`Timer action failed: ${error.message}`); }
 }
 
+async function startTaskTimer(taskId) {
+  const task = tasks.find(item => item.id === taskId);
+  if (!task || !hasProjectEditAccess()) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({
+      title: task.title, task_id: task.id, folder_id: task.folder_id || '', user_id: currentUser.id,
+      started_at: new Date().toISOString(), tags: ''
+    }) });
+    await loadTimeEntries();
+  } catch (error) { alert(`Could not start task timer: ${error.message}`); }
+}
+
 async function handleTimeEntryAction(event) {
   const button = event.target.closest('[data-time-action]');
   if (!button) return;
@@ -2080,29 +2185,47 @@ async function handleTimeEntryAction(event) {
 
 async function startPomodoro() {
   const minutes = Math.max(1, Math.min(180, Number(document.getElementById('pomodoroMinutes').value) || 25));
+  const breakMinutes = Math.max(1, Math.min(90, Number(document.getElementById('pomodoroBreakMinutes').value) || 5));
+  const taskName = document.getElementById('pomodoroTaskName').value.trim() || 'Focus session';
   try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (AudioContextClass) { pomodoroAudioContext ||= new AudioContextClass(); await pomodoroAudioContext.resume(); }
+    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
     const result = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({
-      title: 'Pomodoro focus', started_at: new Date().toISOString(), user_id: currentUser.id, tags: 'pomodoro'
+      title: taskName, started_at: new Date().toISOString(), user_id: currentUser.id, tags: 'pomodoro'
     }) });
-    const endsAt = Date.now() + minutes * 60000;
     const status = document.getElementById('pomodoroStatus');
-    const update = () => {
-      const remaining = Math.max(0, endsAt - Date.now());
-      status.textContent = `Focus session: ${Math.ceil(remaining / 60000)} min remaining`;
-      if (remaining > 0) return;
-      clearInterval(window.myPlanPomodoroInterval);
-      status.textContent = 'Pomodoro complete';
-      api(`/api/time-entries/${encodeURIComponent(result.id)}`, { method: 'PUT', body: JSON.stringify({ ended_at: new Date().toISOString() }) }).then(loadTimeEntries).catch(() => {});
-      try {
-        const context = new (window.AudioContext || window.webkitAudioContext)();
-        const oscillator = context.createOscillator();
-        oscillator.connect(context.destination); oscillator.frequency.value = 880; oscillator.start(); oscillator.stop(context.currentTime + 0.6);
-      } catch { /* Audio can be unavailable when the browser blocks sound. */ }
-      if ('Notification' in window && Notification.permission === 'granted') new Notification('Pomodoro complete', { body: 'Your focus session has ended.' });
+    const alarm = () => {
+      const playSound = () => { try {
+        if (!pomodoroAudioContext) return;
+        const oscillator = pomodoroAudioContext.createOscillator();
+        const gain = pomodoroAudioContext.createGain();
+        oscillator.connect(gain); gain.connect(pomodoroAudioContext.destination);
+        oscillator.frequency.value = 880; gain.gain.value = 0.15;
+        oscillator.start(); oscillator.stop(pomodoroAudioContext.currentTime + 0.75);
+      } catch { /* Audio can be unavailable when the browser blocks sound. */ } };
+      if (pomodoroAudioContext?.state === 'suspended') pomodoroAudioContext.resume().then(playSound).catch(playSound);
+      else playSound();
+      if ('Notification' in window && Notification.permission === 'granted') new Notification('Pomodoro', { body: 'The current session has ended.' });
     };
-    clearInterval(window.myPlanPomodoroInterval);
-    window.myPlanPomodoroInterval = setInterval(update, 1000);
-    update();
+    const runPhase = (phase, duration, after) => {
+      const endsAt = Date.now() + duration * 60000;
+      const update = () => {
+        const remaining = Math.max(0, endsAt - Date.now());
+        status.textContent = `${phase}: ${Math.ceil(remaining / 60000)} min remaining`;
+        if (remaining > 0) return;
+        clearInterval(window.myPlanPomodoroInterval);
+        alarm();
+        after();
+      };
+      clearInterval(window.myPlanPomodoroInterval);
+      window.myPlanPomodoroInterval = setInterval(update, 1000);
+      update();
+    };
+    runPhase('Focus', minutes, () => {
+      api(`/api/time-entries/${encodeURIComponent(result.id)}`, { method: 'PUT', body: JSON.stringify({ ended_at: new Date().toISOString() }) }).then(loadTimeEntries).catch(() => {});
+      runPhase('Break', breakMinutes, () => { status.textContent = 'Break complete'; });
+    });
     await loadTimeEntries();
   } catch (error) { alert(`Could not start Pomodoro: ${error.message}`); }
 }
@@ -2140,6 +2263,43 @@ function exportTimeEntries() {
   downloadFile(filename, '\uFEFF' + serializeCsv(headers, rows), 'text/csv;charset=utf-8');
 }
 
+async function enableDeviceReminders() {
+  if (!('Notification' in window)) { alert('This browser does not support device notifications.'); return; }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') { alert('Allow notifications in your browser settings to receive reminders.'); return; }
+  localStorage.setItem('myplan_device_reminders_enabled', 'true');
+  document.getElementById('enableMobileReminders').textContent = 'Device reminders enabled';
+  if (!window.myPlanReminderInterval) window.myPlanReminderInterval = setInterval(checkDeviceReminders, 60000);
+  checkDeviceReminders();
+}
+
+async function checkDeviceReminders() {
+  if (localStorage.getItem('myplan_device_reminders_enabled') !== 'true' || Notification.permission !== 'granted') return;
+  const now = new Date();
+  const notified = JSON.parse(localStorage.getItem('myplan_reminder_keys') || '{}');
+  const projectToken = currentProjectId || 'none';
+  tasks.filter(task => task.status !== 'done' && task.due_date).forEach(task => {
+    const due = new Date(`${task.due_date}T${task.due_time || '23:59'}:00`);
+    const minutes = (due.getTime() - now.getTime()) / 60000;
+    const key = `due:${projectToken}:${task.id}:${task.due_date}`;
+    if (minutes >= 0 && minutes <= 15 && !notified[key]) {
+      new Notification('Task due soon', { body: `${task.title} is due ${task.due_time ? `at ${task.due_time}` : 'today'}.` });
+      notified[key] = now.toISOString();
+    }
+  });
+  let running = [];
+  try { running = await api(`/api/projects/${encodeURIComponent(projectToken)}/time-entries/running`); } catch { }
+  running.forEach(entry => {
+    const elapsedHours = Math.floor((now.getTime() - Date.parse(entry.started_at)) / 3600000);
+    const key = `timer:${entry.id}:${elapsedHours}`;
+    if (elapsedHours >= 1 && !notified[key]) {
+      new Notification('Timer still running', { body: `${entry.title || 'Time entry'} has been running for ${elapsedHours} hour${elapsedHours === 1 ? '' : 's'}.` });
+      notified[key] = now.toISOString();
+    }
+  });
+  localStorage.setItem('myplan_reminder_keys', JSON.stringify(notified));
+}
+
 // ----------------- Task Transfer & Gantt Export -----------------
 function openDataTransferModal(selectedOnly = false) {
   exportSelectedOnly = Boolean(selectedOnly);
@@ -2169,7 +2329,7 @@ function updateExportHint() {
     clickup: 'ClickUp profile CSV uses Task Name, List Name, Status, Priority, dates, tags, and custom-field columns.'
   };
   const selectionHint = exportSelectedOnly
-    ? ` Exporting ${tasks.filter(task => selectedTaskIds.has(task.id)).length} selected task(s).`
+    ? ` Exporting ${pluralize(tasks.filter(task => selectedTaskIds.has(task.id)).length, 'selected task')}.`
     : '';
   document.getElementById('taskExportHint').textContent = `${hints[format] || hints.json}${selectionHint}`;
 }
@@ -2337,7 +2497,7 @@ function previewTaskImport() {
         const existingCategories = parsed.backup.folders.filter(folder => folder.parent_id && mergePreview.matchedFolders.has(folder.id)).length;
         const categoryCount = parsed.backup.folders.filter(folder => folder.parent_id).length;
         const newCategories = Math.max(0, categoryCount - existingCategories);
-        preview.textContent = `BYU Learning Suite: ${parsed.backup.tasks.length} assignments, ${parsed.backup.folders.length - 1} categories, ${parsed.gradedCount} graded. Ready to add ${adds} and update ${updates} matching task(s); ${newCategories} category folder(s) will be added and ${existingCategories} refreshed. ${ambiguous} ambiguous title match(es) will be skipped.`;
+        preview.textContent = `BYU Learning Suite: ${pluralize(parsed.backup.tasks.length, 'assignment')}, ${pluralize(parsed.backup.folders.length - 1, 'category')}, ${pluralize(parsed.gradedCount, 'graded item')}. Ready to add ${pluralize(adds, 'task')} and update ${pluralize(updates, 'matching task')}; ${pluralize(newCategories, 'category folder')} will be added and ${pluralize(existingCategories, 'folder')} refreshed. ${ambiguous} ambiguous title match(es) will be skipped.`;
         }
       } else if (file.name.toLowerCase().endsWith('.json') || content.trimStart().startsWith('{')) {
         const backup = JSON.parse(content);
@@ -2345,7 +2505,7 @@ function previewTaskImport() {
         if (!Array.isArray(rows)) throw new Error('The JSON file does not contain a tasks array.');
         const validCount = rows.filter(row => String(row.title || row.name || row.task_name || '').trim()).length;
         pendingImport = { type: 'json', data: backup, count: validCount, skipped: rows.length - validCount };
-        preview.textContent = `MyPlan/JSON data: ${validCount} task(s) ready; ${rows.length - validCount} row(s) without a task name will be skipped. Folders and custom fields: ${backup.folders?.length || 0} / ${backup.custom_fields?.length || 0}.`;
+        preview.textContent = `MyPlan/JSON data: ${pluralize(validCount, 'task')} ready; ${pluralize(rows.length - validCount, 'row')} without a task name will be skipped. Folders and custom fields: ${backup.folders?.length || 0} / ${backup.custom_fields?.length || 0}.`;
       } else {
         const { headers, records } = parseCsv(content);
         if (!headers.length) throw new Error('No CSV header row was found.');
@@ -2361,7 +2521,7 @@ function previewTaskImport() {
         const unknown = headers.filter(header => !known.has(normalizeHeader(header)));
         pendingImport = { type: 'csv', profile, headers, records, mapped, count: validRows.length, skipped };
         const sample = validRows.slice(0, 5).map(row => row.title).join(' · ');
-        preview.textContent = `${profileLabel(profile)} CSV: ${validRows.length} task(s) ready; ${skipped} row(s) without a task name will be skipped. ${unknown.length} custom column(s): ${unknown.map(header => header.replace(/^custom\s*:\s*/i, '')).join(', ') || 'none'}.${sample ? ` Sample: ${sample}` : ''}`;
+        preview.textContent = `${profileLabel(profile)} CSV: ${pluralize(validRows.length, 'task')} ready; ${pluralize(skipped, 'row')} without a task name will be skipped. ${pluralize(unknown.length, 'custom column')}: ${unknown.map(header => header.replace(/^custom\s*:\s*/i, '')).join(', ') || 'none'}.${sample ? ` Sample: ${sample}` : ''}`;
       }
       const missingCourseName = isLearningSuiteFile && !document.getElementById('taskImportCourseName').value.trim();
       importButton.disabled = !pendingImport.count || currentProjectAccess !== 'edit' || missingCourseName;
@@ -2407,35 +2567,39 @@ function isBuiltInStatusLabel(value) {
 
 function getTaskStatusLabel(task) {
   if (task?.status_label?.trim()) return task.status_label.trim();
-  return ({ todo: 'Not Active', in_progress: 'Active', done: 'Completed' })[task?.status] || 'Not Active';
+  return projectStatusOptions()[task?.status]?.[0] || ({ todo: 'To do', in_progress: 'Doing', done: 'Finished' })[task?.status] || 'To do';
 }
 
 function projectStatusOptions() {
   try {
     const options = JSON.parse(currentProject?.status_options_json || '{}');
     return {
-      todo: Array.isArray(options.todo) ? options.todo : [],
-      in_progress: Array.isArray(options.in_progress) ? options.in_progress : [],
-      done: Array.isArray(options.done) ? options.done : []
+      todo: Array.isArray(options.todo) && options.todo.length ? options.todo : ['To do'],
+      in_progress: Array.isArray(options.in_progress) && options.in_progress.length ? options.in_progress : ['Doing'],
+      done: Array.isArray(options.done) && options.done.length ? options.done : ['Finished']
     };
   } catch {
-    return { todo: [], in_progress: [], done: [] };
+    return { todo: ['To do'], in_progress: ['Doing'], done: ['Finished'] };
   }
 }
 
 function populateTaskStatusOptions(group, selectedLabel = '') {
   const select = document.getElementById('taskStatusLabel');
-  const groupName = ({ todo: 'Not Active', in_progress: 'Active', done: 'Completed' })[group] || 'Not Active';
-  const labels = projectStatusOptions()[group] || [];
-  const options = [['', `Use ${groupName}`], ...labels.map(label => [label, label])];
-  if (selectedLabel && !labels.includes(selectedLabel)) options.push([selectedLabel, `${selectedLabel} (existing)`]);
-  select.replaceChildren(...options.map(([value, label]) => {
+  const statusOptions = projectStatusOptions();
+  const options = Object.entries(statusOptions).flatMap(([statusGroup, labels]) => labels.map(label => ({
+    value: `${statusGroup}::${label}`, label, group: statusGroup
+  })));
+  const selected = options.find(option => option.group === group && option.label === selectedLabel)
+    || options.find(option => option.group === group)
+    || options[0];
+  select.replaceChildren(...options.map(({ value, label, group: statusGroup }) => {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = label;
+    option.dataset.group = statusGroup;
     return option;
   }));
-  select.value = selectedLabel;
+  if (selected) { select.value = selected.value; document.getElementById('taskStatus').value = selected.group; }
 }
 
 function normalizeTransferPriority(value, profile) {
@@ -2806,14 +2970,14 @@ async function importTasks() {
     }
     await loadProjectWorkspace();
     preview.textContent = isLearningSuite
-      ? `Learning Suite import complete: ${createdCount} task(s) added, ${updatedCount} updated, ${updatedFolderCount} category folder(s) refreshed${ambiguousCount ? `, ${ambiguousCount} ambiguous match(es) skipped` : ''}.`
+      ? `Learning Suite import complete: ${pluralize(createdCount, 'task')} added, ${pluralize(updatedCount, 'task')} updated, ${pluralize(updatedFolderCount, 'category folder')} refreshed${ambiguousCount ? `, ${pluralize(ambiguousCount, 'ambiguous match')} skipped` : ''}.`
       : isCanvas
-        ? `Canvas import complete: ${createdCount} task(s) added, ${updatedCount} updated, ${updatedFolderCount} assignment group(s) refreshed${ambiguousCount ? `, ${ambiguousCount} ambiguous title match(es) skipped` : ''}.`
-        : `Import complete: ${createdCount} task(s) added. ${data.skipped || 0} nameless row(s) were skipped.`;
+        ? `Canvas import complete: ${pluralize(createdCount, 'task')} added, ${pluralize(updatedCount, 'task')} updated, ${pluralize(updatedFolderCount, 'assignment group')} refreshed${ambiguousCount ? `, ${pluralize(ambiguousCount, 'ambiguous title match')} skipped` : ''}.`
+        : `Import complete: ${pluralize(createdCount, 'task')} added. ${pluralize(data.skipped || 0, 'nameless row')} skipped.`;
     pendingImport = null;
     setTimeout(closeDataTransferModal, 900);
   } catch (error) {
-    preview.textContent = `Import stopped after ${createdCount + updatedCount} task(s): ${error.message}. Completed adds and updates remain in the project; preview and retry the remaining items.`;
+    preview.textContent = `Import stopped after ${pluralize(createdCount + updatedCount, 'task')}: ${error.message}. Completed adds and updates remain in the project; preview and retry the remaining items.`;
   } finally {
     button.disabled = currentProjectAccess !== 'edit' || !pendingImport;
   }
@@ -3008,7 +3172,7 @@ function renderFolderView() {
   const doneTasks = scopedTasks.filter(task => task.status === 'done').length;
   const progressPct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
   document.getElementById('valClassProgress').textContent = `${progressPct}%`;
-  document.getElementById('subClassProgress').textContent = `${doneTasks} of ${totalTasks} tasks completed`;
+  document.getElementById('subClassProgress').textContent = `${doneTasks} of ${pluralize(totalTasks, 'task')} finished`;
   document.querySelector('.grade-card.pace .grade-card-label').textContent = 'Overall Completion';
   document.getElementById('subCurrentGrade').textContent = selectedStatsFolderId
     ? `Current score for ${folders.find(folder => folder.id === selectedStatsFolderId)?.name || 'selected folder'}`
@@ -3045,7 +3209,7 @@ function renderFolderView() {
         <div class="folder-title-left">
           <span class="folder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg></span>
           <strong>General Tasks (Unfiled)</strong>
-          <span class="badge badge-dep">${unassignedTasks.length} tasks</span>
+          <span class="badge badge-dep">${pluralize(unassignedTasks.length, 'task')}</span>
         </div>
       </div>
       <div class="folder-content-area" id="tasks-unfiled"></div>
@@ -3113,7 +3277,7 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
         ${weightBadge}
         ${dropRuleBadges}
         ${gradeBadge}
-        <span class="task-count">${folderStats.totalCount} tasks</span>
+        <span class="task-count">${pluralize(folderStats.totalCount, 'task')}</span>
       </div>
       <div class="folder-actions-right">
         <button class="btn-icon-subtle edit-required" title="Add Task in this Folder" data-action="add-task">
@@ -3381,6 +3545,7 @@ function createTaskTreeRow(task) {
       ${taskIsGraded ? `<span class="tree-task-grade">Score: <strong>${gradeText}</strong></span>` : ''}
       <span class="tree-task-date">Due: ${escapeHtml(displayTask.due_date ? formatTaskDateAndTime(displayTask.due_date, displayTask.due_time) : 'No due date')}</span>
       <span class="tree-task-progress">${task.progress}%</span>
+      ${hasProjectEditAccess() ? `<button class="btn-secondary start-task-time" type="button" data-start-task-time="${escapeHtml(task.id)}" aria-label="Start tracking ${escapeHtml(task.title)}">Track</button>` : ''}
       <button class="btn-secondary edit-required" style="padding: 2px 8px; font-size: 0.75rem;" data-action="edit-task">Edit</button>
     </div>
   `;
@@ -3489,7 +3654,7 @@ function renderBoardView() {
 
     const filtered = sortedByManualOrder.filter(t => t.status === status);
     countEl.textContent = filtered.length;
-    const groupName = ({ todo: 'Not Active', in_progress: 'Active', done: 'Completed' })[status];
+    const groupName = projectStatusOptions()[status][0];
     const labels = [...new Set([
       ...projectStatusOptions()[status],
       ...filtered.map(task => task.status_label).filter(Boolean)
@@ -3564,10 +3729,12 @@ function renderBoardView() {
         </div>
         <div class="task-dates">
           ${displayTask.due_date ? `Due: ${escapeHtml(formatTaskDateAndTime(displayTask.due_date, displayTask.due_time))}` : 'No due date'}
+          ${task.planned_minutes != null ? ` · Planned ${escapeHtml(task.planned_minutes)} min` : ''}${Number(task.actual_seconds) > 0 ? ` · Tracked ${formatElapsed(Number(task.actual_seconds) * 1000)}` : ''}
         </div>
         <div class="progress-bar-bg">
           <div class="progress-bar-fill" style="width: ${task.progress}%"></div>
         </div>
+        ${hasProjectEditAccess() ? `<button class="btn-secondary start-task-time" type="button" data-start-task-time="${escapeHtml(task.id)}">Track time</button>` : ''}
       `;
 
       card.addEventListener('click', () => {
@@ -3587,7 +3754,8 @@ function renderBoardView() {
 function sortedTasks() {
   // Pass only the task. Array.map otherwise supplies the row index as the
   // second argument, which getNextTaskOccurrence interprets as fromDate.
-  return sortTasks(excludeDoneTasks(tasks, excludeDoneFromList)
+  const filtered = excludeDoneTasks(tasks, excludeDoneFromList).filter(task => !onlyActiveTasks || task.status === 'in_progress');
+  return sortTasks(filtered
     .map(task => getProjectNextTaskOccurrence(task))
     .filter(Boolean), folders, listSortState, projectStatusOptions());
 }
@@ -3713,7 +3881,7 @@ function renderListView() {
     applyTaskFolderColor(row, item);
     const folderPath = getFolderPath(item.folder_id, folders);
     const taskIsGraded = isFolderGraded(item.folder_id);
-    const statusOptions = [['todo', 'Not Active'], ['in_progress', 'Active'], ['done', 'Completed']];
+    const statusOptions = Object.entries(projectStatusOptions()).flatMap(([group, labels]) => labels.map(label => [`${group}::${label}`, label]));
     const priorityOptions = [['none', 'None'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['urgent', 'Urgent']];
     const dependencyOptions = tasks.filter(other => other.id !== item.id)
       .map(other => [other.id, `${other.folder_id ? `${getFolderPath(other.folder_id, folders)} / ` : ''}${other.title}`]);
@@ -3728,7 +3896,7 @@ function renderListView() {
       <span class="list-score-points">(<span data-list-edit-field="earned_points" title="Earned points">${earnedDisplay}</span> / <span data-list-edit-field="max_points" title="Possible points">${possibleDisplay}</span>${calculatedGrade ? `, ${calculatedGrade}` : ''})</span>`;
     row.innerHTML = `
       <td><input type="checkbox" class="task-select-checkbox" aria-label="Select task" ${selectedTaskIds.has(item.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}></td>
-      <td data-list-edit-field="status">${editOrText('status', listEditSelect('status', statusOptions, item.status, 'Status')) || `<span class="badge badge-${item.status}">${escapeHtml(getTaskStatusLabel(item))}</span>`}</td>
+      <td data-list-edit-field="status">${editOrText('status', listEditSelect('status', statusOptions, `${item.status}::${getTaskStatusLabel(item)}`, 'Status')) || `<span class="badge badge-${item.status}">${escapeHtml(getTaskStatusLabel(item))}</span>`}</td>
       <td data-list-edit-field="title" style="font-weight:600;">${editOrText('title', listEditInput('title', item.title, 'Task name', 'text', 'maxlength="200" required')) || `${escapeHtml(item.title)}${taskIsGraded && item.extra_credit ? ' <span class="badge badge-custom">Extra Credit</span>' : ''}${taskIsGraded && item.never_drop ? ' <span class="badge badge-custom">Never drop</span>' : ''}`}</td>
       <td data-list-edit-field="folder_id">${editOrText('folder_id', listEditSelect('folder_id', listFolderOptions(), item.folder_id || '', 'Folder path')) || `<span class="badge badge-course folder-path-badge">${escapeHtml(folderPath || '-')}</span>`}</td>
       <td data-list-edit-field="priority">${editOrText('priority', listEditSelect('priority', priorityOptions, item.priority, 'Priority')) || `<span class="badge badge-${item.priority}">${escapeHtml(item.priority)}</span>`}</td>
@@ -3748,16 +3916,10 @@ function renderListView() {
         const editor = isEditing(item.id, key) ? listCustomFieldEditor(item, field) : null;
         return `<td data-list-edit-field="${escapeHtml(key)}">${editor || escapeHtml(value !== null && value !== undefined && value !== '' ? formatCustomFieldValue(field, value) : '-')}</td>`;
       }).join('')}
-      <td>${hasProjectEditAccess() ? (activeListEditor?.taskId === item.id
+      <td>${hasProjectEditAccess() ? `<button class="btn-secondary start-task-time" type="button" data-start-task-time="${escapeHtml(item.id)}">Track</button> ` + (activeListEditor?.taskId === item.id
         ? `<button class="btn-primary edit-required" type="button" title="Save this list edit" data-action="save-list-edit">Save</button>`
         : `<button class="btn-secondary edit-required" type="button" title="Edit task details" data-action="open-task-details">Details</button>`) : '-'}</td>
     `;
-    row.addEventListener('dblclick', event => {
-      if (event.target.closest('button, .task-select-checkbox') || Date.now() - lastListDropAt < 350) return;
-      // A first click may open one inline field; double-click still enters the full editor for the entire task.
-      activeListEditor = null;
-      openTaskModal(item);
-    });
     row.addEventListener('keydown', event => handleListEditKeydown(event, item.id));
     row.querySelector('.task-select-checkbox').addEventListener('change', event => {
       if (event.target.checked) selectedTaskIds.add(item.id);
@@ -3790,7 +3952,7 @@ async function handleBulkDeleteTasks() {
   if (!selectedTasks.length || currentProjectAccess !== 'edit') return;
   const preview = selectedTasks.slice(0, 5).map(task => `â€¢ ${task.title}`).join('\n');
   const extra = selectedTasks.length > 5 ? `\nâ€¦and ${selectedTasks.length - 5} more` : '';
-  if (!confirm(`Permanently delete ${selectedTasks.length} selected task(s)? This cannot be undone.\n\n${preview}${extra}`)) return;
+  if (!confirm(`Permanently delete ${pluralize(selectedTasks.length, 'selected task')}? This cannot be undone.\n\n${preview}${extra}`)) return;
 
   const button = document.getElementById('btnDeleteSelectedTasks');
   const originalText = button.textContent;
@@ -3816,7 +3978,7 @@ async function handleBulkDeleteTasks() {
     button.textContent = originalText;
     updateBulkDeleteControls();
   }
-  if (failure) alert(`Deleted ${deletedCount} of ${selectedTasks.length} task(s). The remaining selections were kept. ${failure.message}`);
+  if (failure) alert(`Deleted ${pluralize(deletedCount, 'task')} of ${pluralize(selectedTasks.length, 'selected task')}. The remaining selections were kept. ${failure.message}`);
 }
 
 // ----------------- 4. Gantt Chart View -----------------
@@ -3856,6 +4018,11 @@ function renderGanttView() {
   const svgLines = document.getElementById('ganttSvgLines');
   const viewport = document.getElementById('ganttViewport');
   const preferences = getGanttPreferences();
+  const peopleSelect = document.getElementById('ganttTimePerson');
+  const selectedPerson = peopleSelect.value;
+  const people = [...new Map(timeEntries.map(entry => [entry.user_id, entry.user_name])).entries()];
+  peopleSelect.innerHTML = '<option value="">All people</option>' + people.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
+  peopleSelect.value = selectedPerson;
   const yScale = preferences.rowHeight / 42;
   viewport.style.setProperty('--gantt-y-scale', String(yScale));
   const projectCalendar = getProjectCalendar();
@@ -4061,7 +4228,11 @@ function renderGanttView() {
     sideCell.style.height = `${rowHeight(entry)}px`;
     sideCell.style.flexBasis = `${rowHeight(entry)}px`;
     sideCell.style.fontSize = `${Math.max(1, 13.6 * yScale)}px`;
-    sideCell.textContent = task.title;
+    const trackedMs = ganttShowTrackedTime
+      ? timeEntries.filter(entry => entry.task_id === task.id && (!selectedPerson || entry.user_id === selectedPerson)).reduce((sum, entry) => sum + entryDurationMs(entry), 0)
+      : Number(task.actual_seconds || 0) * 1000;
+    const trackedLabel = trackedMs > 0 && ganttShowTrackedTime ? `<small class="gantt-tracked-time">${formatElapsed(trackedMs)} / ${task.planned_minutes ? `${task.planned_minutes} min planned` : 'tracked'}</small>` : '';
+    sideCell.innerHTML = `<span>${escapeHtml(task.title)}</span>${trackedLabel}${hasProjectEditAccess() ? ` <button type="button" class="start-task-time" data-start-task-time="${escapeHtml(task.id)}" title="Start timer">▶</button>` : ''}`;
     sideCell.title = task.title;
     sideCell.addEventListener('click', () => {
       if (Date.now() - lastGanttDropAt >= 350) openTaskModal(task);
@@ -4105,6 +4276,7 @@ function renderGanttView() {
       bar.innerHTML = `
         <div class="gantt-bar-progress" style="width: ${task.progress}%"></div>
         <span style="position:relative; z-index:2; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(task.title)}</span>
+        ${ganttShowTrackedTime && task.planned_minutes ? `<div class="gantt-time-progress" title="${formatElapsed(trackedMs)} tracked of ${task.planned_minutes} planned minutes" style="width:${Math.min(100, trackedMs / (task.planned_minutes * 60000) * 100)}%"></div>` : ''}
       `;
 
       bar.addEventListener('click', () => {
@@ -4222,6 +4394,21 @@ function updateTaskGradeFieldVisibility() {
   document.querySelectorAll('.task-grade-fields').forEach(field => field.classList.toggle('hidden', !visible));
 }
 
+function updateTaskTimeEstimate() {
+  const wordCount = Number(document.getElementById('taskWordCount').value);
+  const currentId = document.getElementById('taskId').value;
+  const current = tasks.find(task => task.id === currentId);
+  const candidates = tasks.filter(task => task.id !== currentId && Number(task.word_count_target) > 0 && Number(task.actual_seconds) > 0);
+  const sameFolder = candidates.filter(task => (task.folder_id || '') === (current?.folder_id || document.getElementById('taskFolder').value || ''));
+  const history = sameFolder.length ? sameFolder : candidates;
+  const secondsPerWord = history.length
+    ? history.reduce((sum, task) => sum + Number(task.actual_seconds), 0) / history.reduce((sum, task) => sum + Number(task.word_count_target), 0)
+    : null;
+  const planned = document.getElementById('taskPlannedMinutes').value;
+  const prediction = wordCount > 0 && secondsPerWord ? `${formatElapsed(wordCount * secondsPerWord * 1000)} based on ${sameFolder.length ? 'this folder' : 'project'} history` : 'Not enough word-count and tracking history yet.';
+  document.getElementById('taskPredictedTime').textContent = planned !== '' ? `${prediction} · planned ${planned} min` : prediction;
+}
+
 function openTaskModal(task = null, presetFolderId = '') {
   task = task?._recurrenceParent || task;
   document.getElementById('taskModalTitle').textContent = task ? 'Edit Task' : 'Create Task';
@@ -4232,6 +4419,10 @@ function openTaskModal(task = null, presetFolderId = '') {
   attribution.classList.toggle('hidden', !task);
   document.getElementById('taskId').value = task ? task.id : '';
   document.getElementById('taskTitle').value = task ? task.title : '';
+  document.getElementById('taskPlannedMinutes').value = task?.planned_minutes ?? '';
+  document.getElementById('taskWordCount').value = task?.word_count_target ?? '';
+  document.getElementById('taskActualTime').textContent = formatElapsed(Number(task?.actual_seconds || 0) * 1000);
+  updateTaskTimeEstimate();
   document.getElementById('taskDesc').value = task ? task.description : '';
   document.getElementById('taskStatus').value = task ? task.status : 'todo';
   populateTaskStatusOptions(task ? task.status : 'todo', task?.status_label || '');
@@ -4367,8 +4558,8 @@ async function handleSaveTask(e) {
   const title = document.getElementById('taskTitle').value;
   const description = document.getElementById('taskDesc').value;
   const folder_id = document.getElementById('taskFolder').value;
-  const status = document.getElementById('taskStatus').value;
-  const status_label = document.getElementById('taskStatusLabel').value.trim();
+  const [status = 'todo', ...statusLabelParts] = document.getElementById('taskStatusLabel').value.split('::');
+  const status_label = statusLabelParts.join('::').trim();
   const priority = document.getElementById('taskPriority').value;
   const start_date = document.getElementById('taskStartDate').value;
   const due_date = document.getElementById('taskDueDate').value;
@@ -4417,6 +4608,8 @@ async function handleSaveTask(e) {
     folder_id,
     status,
     status_label,
+    planned_minutes: document.getElementById('taskPlannedMinutes').value === '' ? null : Number(document.getElementById('taskPlannedMinutes').value),
+    word_count_target: document.getElementById('taskWordCount').value === '' ? null : Number(document.getElementById('taskWordCount').value),
     priority,
     start_date,
     due_date,
@@ -4850,6 +5043,7 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projColor').value = projectToEdit.color || '#38d8aa';
     document.getElementById('projDefaultView').value = projectToEdit.default_view || 'folder';
     document.getElementById('projGraded').checked = Boolean(projectToEdit.graded);
+    document.getElementById('projIsDefault').checked = localStorage.getItem(projectPreferenceKey('default')) === projectToEdit.id;
     document.getElementById('btnDeleteProject').classList.remove('hidden');
   } else {
     document.getElementById('projectModalTitle').textContent = 'New Project / Workflow';
@@ -4859,21 +5053,24 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projColor').value = '#38d8aa';
     document.getElementById('projDefaultView').value = 'folder';
     document.getElementById('projGraded').checked = false;
+    document.getElementById('projIsDefault').checked = !localStorage.getItem(projectPreferenceKey('default'));
     document.getElementById('btnDeleteProject').classList.add('hidden');
   }
   let statusOptions = { todo: [], in_progress: [], done: [] };
   try {
     statusOptions = JSON.parse(projectToEdit?.status_options_json || '{}');
   } catch { }
-  document.getElementById('statusOptionsTodo').value = (statusOptions.todo || []).join('\n');
-  document.getElementById('statusOptionsInProgress').value = (statusOptions.in_progress || []).join('\n');
-  document.getElementById('statusOptionsDone').value = (statusOptions.done || []).join('\n');
+  document.getElementById('statusOptionsTodo').value = (statusOptions.todo?.length ? statusOptions.todo : ['To do']).join('\n');
+  document.getElementById('statusOptionsInProgress').value = (statusOptions.in_progress?.length ? statusOptions.in_progress : ['Doing']).join('\n');
+  document.getElementById('statusOptionsDone').value = (statusOptions.done?.length ? statusOptions.done : ['Finished']).join('\n');
   projectModal.classList.remove('hidden');
 }
 
 async function handleSaveProject(e) {
   e.preventDefault();
   const id = document.getElementById('editProjId').value;
+  const previousDefaultProjectId = localStorage.getItem(projectPreferenceKey('default')) || '';
+  const makeDefault = document.getElementById('projIsDefault').checked;
   const name = document.getElementById('projName').value;
   const description = document.getElementById('projDesc').value;
   const color = document.getElementById('projColor').value;
@@ -4893,6 +5090,8 @@ async function handleSaveProject(e) {
         method: 'PUT',
         body: JSON.stringify({ name, description, color, default_view, graded, non_working_days, holidays, status_options })
       });
+      if (makeDefault) await saveDefaultProjectPreference(id);
+      else if (previousDefaultProjectId === id) await saveDefaultProjectPreference('');
       projectModal.classList.add('hidden');
       await loadProjects();
       selectProject(id);
@@ -4901,6 +5100,7 @@ async function handleSaveProject(e) {
         method: 'POST',
         body: JSON.stringify({ name, description, color, default_view, graded, non_working_days, holidays, status_options })
       });
+      if (makeDefault) await saveDefaultProjectPreference(newProj.id);
       projectModal.classList.add('hidden');
       await loadProjects();
       selectProject(newProj.id);
@@ -4908,6 +5108,13 @@ async function handleSaveProject(e) {
   } catch (err) {
     alert('Failed to save project: ' + err.message);
   }
+}
+
+async function saveDefaultProjectPreference(projectId) {
+  const key = projectPreferenceKey('default');
+  await api('/api/user/preferences/default_project', { method: 'PUT', body: JSON.stringify({ value: projectId }) });
+  if (projectId) localStorage.setItem(key, projectId);
+  else localStorage.removeItem(key);
 }
 
 async function handleDeleteProject() {
@@ -5038,6 +5245,10 @@ window.handleDeleteField = async (fieldId) => {
 };
 
 // ----------------- Utility -----------------
+function pluralize(count, singular, plural = `${singular}s`) {
+  return `${count} ${Number(count) === 1 ? singular : plural}`;
+}
+
 function escapeHtml(str) {
   if (!str) return '';
   return String(str)

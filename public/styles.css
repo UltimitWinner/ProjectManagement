@@ -336,9 +336,6 @@ body {
   opacity: 0.45;
 }
 
-.project-reorder-controls { display: flex; gap: 0.15rem; margin-left: auto; }
-.project-reorder-controls button { min-width: 1.6rem; min-height: 1.6rem; padding: 0; border: 1px solid var(--border-color); border-radius: 0.3rem; background: var(--bg-primary); color: var(--text-secondary); cursor: pointer; }
-.project-reorder-controls button:disabled { opacity: 0.4; cursor: default; }
 
 .project-item:hover {
   background-color: var(--bg-card);
@@ -1063,6 +1060,17 @@ body {
 .time-breakdowns > div > div { display: grid; gap: 0.25rem; color: var(--text-secondary); font-size: 0.85rem; }
 .time-calendar-toolbar { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; margin-bottom: 0.8rem; }
 .time-calendar-toolbar h3 { margin-right: auto; }
+.time-calendar-toolbar #timeCalendarRange { min-width: 12rem; text-align: center; color: var(--text-secondary); font-size: 0.85rem; }
+.time-calendar-day.non-working-hidden, .non-working-hidden { visibility: hidden; }
+.time-calendar-entry, .time-calendar-task { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0.1rem 0; padding: 0.15rem 0.3rem; border: 0; border-left: 3px solid var(--folder-color); border-radius: 0.2rem; background: color-mix(in srgb, var(--folder-color) 14%, var(--bg-primary)); color: var(--text-primary); font-size: 0.72rem; text-align: left; cursor: pointer; }
+.time-pie-chart { width: 130px; height: 130px; border-radius: 50%; margin: 0.5rem auto; }
+.time-legend-swatch { display: inline-block; width: 0.7rem; height: 0.7rem; margin-right: 0.3rem; }
+.time-audit { grid-column: 1 / -1; color: var(--text-muted); font-size: 0.8rem; }
+.time-assignment summary { cursor: pointer; }
+.start-task-time { padding: 0.15rem 0.35rem; font-size: 0.72rem; }
+.gantt-tracked-time { display: block; color: var(--text-secondary); font-size: 0.68rem; font-weight: 400; }
+.gantt-time-progress { position: absolute; left: 0; bottom: 0; height: 3px; background: #f97316; z-index: 3; }
+.time-group-row th { position: sticky; left: 0; padding: 0.55rem; background: var(--bg-secondary); text-align: left; }
 .time-calendar-grid.month { display: grid; grid-template-columns: repeat(7, minmax(70px, 1fr)); overflow-x: auto; }
 .time-calendar-day { min-height: 78px; padding: 0.45rem; display: flex; flex-direction: column; gap: 0.2rem; border: 1px solid var(--border-color); }
 .time-calendar-day strong { font-size: 0.9rem; }

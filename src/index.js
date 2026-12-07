@@ -102,9 +102,11 @@ function normalizeStatusOptions(value) {
     || groups.some(group => !Array.isArray(value[group]) || value[group].length > 20
       || value[group].some(label => typeof label !== 'string' || !label.trim() || label.trim().length > 60))
     || Object.keys(value).some(group => !groups.includes(group))) return null;
-  return Object.fromEntries(groups.map(group => [group,
-    [...new Map(value[group].map(label => [label.trim().toLocaleLowerCase(), sanitizeString(label, 60)])).values()]
-  ]));
+  const defaultLabels = { todo: 'To do', in_progress: 'Doing', done: 'Finished' };
+  return Object.fromEntries(groups.map(group => {
+    const labels = [...new Map(value[group].map(label => [label.trim().toLocaleLowerCase(), sanitizeString(label, 60)])).values()];
+    return [group, labels.length ? labels : [defaultLabels[group]]];
+  }));
 }
 
 function normalizeTime(value) {
@@ -338,7 +340,8 @@ async function collectDailyDigest(db, user, preferences, localDate) {
   }
   for (const key of ['overdue', 'dueToday', 'upcoming', 'undated']) {
     for (const item of groups[key]) delete item.projectId;
-    groups[key].sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.title.localeCompare(b.title));
+    groups[key].sort((a, b) => a.dueDate.localeCompare(b.dueDate)
+      || (a.dueTime || '99:99').localeCompare(b.dueTime || '99:99') || a.title.localeCompare(b.title));
   }
   return groups;
 }
@@ -405,7 +408,9 @@ function buildDailyDigestEmail(user, localDate, groups, appUrl = '') {
       </table>
     </td></tr></table>
   </body></html>`;
-  const textLines = [`MYPLAN DAILY DIGEST — ${dateLabel}`, `Hi ${user.name || user.username}, here’s what needs your attention.`, `${total} task${total === 1 ? '' : 's'} in this digest.`, ''];
+  const textLines = [`MYPLAN DAILY DIGEST — ${dateLabel}`, `Hi ${user.name || user.username}, here’s what needs your attention.`,
+    `Digest counts: ${counts.overdue} overdue; ${counts.dueToday} due today; ${counts.upcoming} coming up in the next ${groups.lookaheadDays} day${groups.lookaheadDays === 1 ? '' : 's'}; ${counts.undated} open with no date.`,
+    `${total} dated task${total === 1 ? '' : 's'} in this digest.`, ''];
   const upcomingTextHeading = groups.lookaheadDays === 0
     ? 'COMING UP · TODAY ONLY'
     : `COMING UP · NEXT ${groups.lookaheadDays} DAY${groups.lookaheadDays === 1 ? '' : 'S'}`;
@@ -819,7 +824,7 @@ async function initializeTables(db) {
       default_view TEXT DEFAULT 'board',
       non_working_days_json TEXT NOT NULL DEFAULT '[0,6]',
       holidays_json TEXT NOT NULL DEFAULT '[]',
-      status_options_json TEXT NOT NULL DEFAULT '{"todo":[],"in_progress":[],"done":[]}',
+      status_options_json TEXT NOT NULL DEFAULT '{"todo":["To do"],"in_progress":["Doing"],"done":["Finished"]}',
       graded INTEGER NOT NULL DEFAULT 0,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
@@ -1026,7 +1031,7 @@ async function initializeTables(db) {
   for (const [table, column, definition] of [
     ['projects', 'non_working_days_json', "TEXT NOT NULL DEFAULT '[0,6]'"],
     ['projects', 'holidays_json', "TEXT NOT NULL DEFAULT '[]'"],
-    ['projects', 'status_options_json', `TEXT NOT NULL DEFAULT '{"todo":[],"in_progress":[],"done":[]}'`],
+    ['projects', 'status_options_json', `TEXT NOT NULL DEFAULT '{"todo":["To do"],"in_progress":["Doing"],"done":["Finished"]}'`],
     ['projects', 'graded', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'drop_lowest_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'drop_highest_count', 'INTEGER NOT NULL DEFAULT 0'],
@@ -1043,6 +1048,8 @@ async function initializeTables(db) {
     ['tasks', 'due_time', 'TEXT'],
     ['tasks', 'open_at', 'TEXT'],
     ['tasks', 'status_label', "TEXT NOT NULL DEFAULT ''"],
+    ['tasks', 'planned_minutes', 'INTEGER DEFAULT NULL'],
+    ['tasks', 'word_count_target', 'INTEGER DEFAULT NULL'],
     ['user_email_preferences', 'lookahead_days', 'INTEGER NOT NULL DEFAULT 7'],
     ['user_email_preferences', 'daily_digest_enabled', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_email_preferences', 'alert_due_soon', 'INTEGER NOT NULL DEFAULT 0'],
@@ -2027,6 +2034,10 @@ app.put('/api/user/preferences/:key', async (c) => {
   const body = await c.req.json().catch(() => null);
   const value = body?.value;
   if (typeof value !== 'string' || value.length > 4000) return c.json({ error: 'Invalid preference value' }, 400);
+  if (key === 'default_project' && value === '') {
+    await c.env.DB.prepare('DELETE FROM user_preferences WHERE user_id = ? AND preference_key = ?').bind(user.id, key).run();
+    return c.json({ success: true });
+  }
   if (key === 'default_project') {
     const access = await getProjectAccessLevel(c.env.DB, value, user);
     if (!access || access === 'none') return c.json({ error: 'Project is not available to this account' }, 403);
@@ -2105,7 +2116,7 @@ app.post('/api/projects', async (c) => {
   const nonWorkingDays = normalizeCalendarDays(body.non_working_days, [0, 6]);
   const holidays = normalizeHolidayDates(body.holidays, []);
   const statusOptions = body.status_options === undefined
-    ? { todo: [], in_progress: [], done: [] }
+    ? { todo: ['To do'], in_progress: ['Doing'], done: ['Finished'] }
     : normalizeStatusOptions(body.status_options);
   if (!statusOptions) return c.json({ error: 'Each status group must contain up to 20 non-empty labels of 60 characters or fewer.' }, 400);
   const graded = body.graded === true || body.graded === 1 || body.graded === '1' || body.graded === 'true' ? 1 : 0;
@@ -2142,7 +2153,9 @@ function projectTasksStatement(db, projectId) {
       COALESCE((SELECT json_group_array(td.depends_on_task_id)
         FROM task_dependencies td WHERE td.task_id = t.id), '[]') AS dependencies_json,
       COALESCE((SELECT json_group_object(tcv.custom_field_id, tcv.value)
-        FROM task_custom_values tcv WHERE tcv.task_id = t.id), '{}') AS custom_values_json
+        FROM task_custom_values tcv WHERE tcv.task_id = t.id), '{}') AS custom_values_json,
+      COALESCE((SELECT SUM(MAX(0, (julianday(COALESCE(te.ended_at, CURRENT_TIMESTAMP)) - julianday(te.started_at)) * 86400))
+        FROM time_entries te WHERE te.task_id = t.id), 0) AS actual_seconds
     FROM tasks t
     LEFT JOIN users editor ON editor.id = t.last_edited_by
     WHERE t.project_id = ?
@@ -2655,11 +2668,22 @@ app.get('/api/projects/:id/time-entries', async (c) => {
   const access = await getProjectAccessLevel(c.env.DB, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
   const { results } = await c.env.DB.prepare(`SELECT e.*, u.name AS user_name, creator.name AS created_by_name,
-    editor.name AS edited_by_name, t.title AS task_title, f.name AS folder_name
+    editor.name AS edited_by_name, t.title AS task_title, f.name AS folder_name, f.color AS folder_color
     FROM time_entries e JOIN users u ON u.id = e.user_id
     LEFT JOIN users creator ON creator.id = e.created_by LEFT JOIN users editor ON editor.id = e.edited_by
     LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN folders f ON f.id = e.folder_id
     WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 2000`).bind(projectId).all();
+  return c.json(results || []);
+});
+
+app.get('/api/projects/:id/time-entries/running', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const projectId = c.req.param('id');
+  const access = await getProjectAccessLevel(c.env.DB, projectId, user);
+  if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const { results } = await c.env.DB.prepare(`SELECT id, title, started_at FROM time_entries
+    WHERE project_id = ? AND user_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 5`).bind(projectId, user.id).all();
   return c.json(results || []);
 });
 
@@ -2802,6 +2826,9 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
   }
 
   const { results: projectTasks } = await db.prepare('SELECT id, sort_order, status, status_label FROM tasks WHERE project_id = ?').bind(projectId).all();
+  const projectStatusRow = await db.prepare('SELECT status_options_json FROM projects WHERE id = ?').bind(projectId).first();
+  let configuredStatuses = {};
+  try { configuredStatuses = JSON.parse(projectStatusRow?.status_options_json || '{}'); } catch { }
   const existingTasks = new Map((projectTasks || []).map(task => [task.id, task]));
   const existingIds = new Set(existingTasks.keys());
   if (taskIds.length !== existingIds.size || taskIds.some(id => !existingIds.has(id))) {
@@ -2825,23 +2852,21 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
     return existing.sort_order === null || Number(existing.sort_order) !== index
       || nextStatus !== existing.status || nextStatusLabel !== existing.status_label;
   }));
-  await db.batch(taskIds.map((id, index) => db.prepare(`
-    UPDATE tasks
-    SET sort_order = ?, status = COALESCE(?, status), last_edited_by = COALESCE(?, last_edited_by),
-        status_label = CASE WHEN ? = 1 THEN ? WHEN ? IS NOT NULL THEN '' ELSE status_label END,
-        updated_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE updated_at END
-    WHERE id = ? AND project_id = ?
-  `).bind(
-    index,
-    Object.hasOwn(statuses, id) ? statuses[id] : null,
-    editedTaskIds.has(id) ? user.id : null,
-    Object.hasOwn(statusLabels, id) ? 1 : 0,
-    Object.hasOwn(statusLabels, id) ? sanitizeString(statusLabels[id], 60) : null,
-    Object.hasOwn(statuses, id) ? statuses[id] : null,
-    editedTaskIds.has(id) ? user.id : null,
-    id,
-    projectId
-  )));
+  const updates = [];
+  for (const [index, id] of taskIds.entries()) {
+    const existing = existingTasks.get(id);
+    const nextStatus = Object.hasOwn(statuses, id) ? statuses[id] : existing.status;
+    const candidate = Object.hasOwn(statusLabels, id) ? sanitizeString(statusLabels[id], 60)
+      : Object.hasOwn(statuses, id) && nextStatus !== existing.status ? '' : existing.status_label;
+    const nextLabel = candidate && configuredStatuses[nextStatus]?.includes(candidate)
+      ? candidate : configuredStatuses[nextStatus]?.[0];
+    if (!nextLabel) return c.json({ error: 'Every workflow phase needs at least one configured custom status.' }, 400);
+    updates.push(db.prepare(`UPDATE tasks SET sort_order = ?, status = ?, status_label = ?,
+      last_edited_by = CASE WHEN ? = 1 THEN ? ELSE last_edited_by END,
+      updated_at = CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE updated_at END WHERE id = ? AND project_id = ?`)
+      .bind(index, nextStatus, nextLabel, editedTaskIds.has(id) ? 1 : 0, user.id, editedTaskIds.has(id) ? 1 : 0, id, projectId));
+  }
+  await db.batch(updates);
 
   return c.json({ success: true });
 });
@@ -2918,14 +2943,16 @@ function prepareTaskInsert(db, projectId, body, id, editorId) {
   const status = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
   const priority = ['none', 'low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : 'medium';
   const progress = Math.max(0, Math.min(100, Number(body.progress) || 0));
+  const plannedMinutes = Number.isInteger(Number(body.planned_minutes)) && Number(body.planned_minutes) >= 0 ? Math.min(1000000, Number(body.planned_minutes)) : null;
+  const wordCountTarget = Number.isInteger(Number(body.word_count_target)) && Number(body.word_count_target) >= 0 ? Math.min(10000000, Number(body.word_count_target)) : null;
   const extraCredit = body.extra_credit === true || body.extra_credit === 1 || body.extra_credit === '1' || body.extra_credit === 'true' ? 1 : 0;
   const neverDrop = body.never_drop === true || body.never_drop === 1 || body.never_drop === '1' || body.never_drop === 'true' ? 1 : 0;
   return {
     title,
     description,
     statement: db.prepare(`
-      INSERT INTO tasks (id, project_id, folder_id, title, description, status, status_label, priority, start_date, due_date, start_time, due_time, open_at, progress, color, earned_points, max_points, grade, weight_override, extra_credit, never_drop, repeat_frequency, repeat_interval, repeat_until, last_edited_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO tasks (id, project_id, folder_id, title, description, status, status_label, priority, start_date, due_date, start_time, due_time, open_at, progress, color, earned_points, max_points, grade, weight_override, extra_credit, never_drop, repeat_frequency, repeat_interval, repeat_until, planned_minutes, word_count_target, last_edited_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       id, projectId, folderId, title, description, status, sanitizeString(body.status_label || '', 60), priority,
       body.start_date || null, body.due_date || null, normalizeTime(body.start_time), normalizeTime(body.due_time),
@@ -2934,9 +2961,18 @@ function prepareTaskInsert(db, projectId, body, id, editorId) {
       body.max_points !== undefined && body.max_points !== '' && body.max_points !== null ? Number(body.max_points) : null,
       body.grade !== undefined && body.grade !== '' && body.grade !== null ? Number(body.grade) : null,
       body.weight_override !== undefined && body.weight_override !== '' && body.weight_override !== null ? Number(body.weight_override) : null,
-      extraCredit, neverDrop, repeat.frequency, repeat.interval, repeat.until, editorId
+      extraCredit, neverDrop, repeat.frequency, repeat.interval, repeat.until, plannedMinutes, wordCountTarget, editorId
     )
   };
+}
+
+async function resolveProjectTaskStatus(db, projectId, status, label) {
+  const project = await db.prepare('SELECT status_options_json FROM projects WHERE id = ?').bind(projectId).first();
+  let options = {};
+  try { options = JSON.parse(project?.status_options_json || '{}'); } catch { }
+  if (!['todo', 'in_progress', 'done'].includes(status) || !Array.isArray(options[status])) return null;
+  if (typeof label === 'string' && options[status].includes(label)) return label;
+  return typeof label === 'string' && !label ? options[status][0] || null : null;
 }
 
 function appendTaskRelatedWrites(db, taskId, body, statements) {
@@ -3052,6 +3088,10 @@ app.post('/api/projects/:id/tasks', async (c) => {
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
 
   const body = await c.req.json();
+  const statusGroup = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
+  const statusLabel = await resolveProjectTaskStatus(db, projectId, statusGroup, sanitizeString(body.status_label || '', 60));
+  if (!statusLabel) return c.json({ error: 'Choose a status configured for this project.' }, 400);
+  body.status_label = statusLabel;
   const id = 'task-' + generateSalt().substring(0, 8);
   const prepared = prepareTaskInsert(db, projectId, body, id, user.id);
   if (prepared.error) return c.json({ error: prepared.error }, 400);
@@ -3076,6 +3116,10 @@ app.put('/api/tasks/:id', async (c) => {
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
 
   const body = await c.req.json();
+  const statusGroup = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
+  const statusLabel = await resolveProjectTaskStatus(db, task.project_id, statusGroup, sanitizeString(body.status_label || '', 60));
+  if (!statusLabel) return c.json({ error: 'Choose a status configured for this project.' }, 400);
+  body.status_label = statusLabel;
   const repeat = normalizeRepeatRule({
     ...task,
     ...body,
@@ -3090,12 +3134,14 @@ app.put('/api/tasks/:id', async (c) => {
   const status = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
   const priority = ['none', 'low', 'medium', 'high', 'urgent'].includes(body.priority) ? body.priority : 'medium';
   const progress = Math.max(0, Math.min(100, Number(body.progress) || 0));
+  const plannedMinutes = Number.isInteger(Number(body.planned_minutes)) && Number(body.planned_minutes) >= 0 ? Math.min(1000000, Number(body.planned_minutes)) : null;
+  const wordCountTarget = Number.isInteger(Number(body.word_count_target)) && Number(body.word_count_target) >= 0 ? Math.min(10000000, Number(body.word_count_target)) : null;
   const extra_credit = body.extra_credit === true || body.extra_credit === 1 || body.extra_credit === '1' || body.extra_credit === 'true' ? 1 : 0;
   const never_drop = body.never_drop === true || body.never_drop === 1 || body.never_drop === '1' || body.never_drop === 'true' ? 1 : 0;
 
   await db.prepare(`
     UPDATE tasks
-    SET title = ?, description = ?, folder_id = ?, status = ?, status_label = ?, priority = ?, start_date = ?, due_date = ?, start_time = ?, due_time = ?, open_at = ?, progress = ?, color = ?,
+    SET title = ?, description = ?, folder_id = ?, status = ?, status_label = ?, priority = ?, start_date = ?, due_date = ?, start_time = ?, due_time = ?, open_at = ?, progress = ?, color = ?, planned_minutes = ?, word_count_target = ?,
         earned_points = ?, max_points = ?, grade = ?, weight_override = ?, extra_credit = ?, never_drop = ?,
         repeat_frequency = ?, repeat_interval = ?, repeat_until = ?, last_edited_by = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
@@ -3113,6 +3159,8 @@ app.put('/api/tasks/:id', async (c) => {
     normalizeLocalDateTime(body.open_at),
     progress,
     sanitizeString(body.color || '', 20),
+    plannedMinutes,
+    wordCountTarget,
     body.earned_points !== undefined && body.earned_points !== '' && body.earned_points !== null ? Number(body.earned_points) : null,
     body.max_points !== undefined && body.max_points !== '' && body.max_points !== null ? Number(body.max_points) : null,
     body.grade !== undefined && body.grade !== '' && body.grade !== null ? Number(body.grade) : null,
@@ -3221,7 +3269,16 @@ app.patch('/api/tasks/:id/field', async (c) => {
     cleanValue = sanitizeString(value, 200);
     if (!cleanValue) return c.json({ error: 'Task name is required.' }, 400);
   } else if (field === 'status') {
-    if (!['todo', 'in_progress', 'done'].includes(value)) return c.json({ error: 'Invalid task status.' }, 400);
+    const [statusGroup, ...labelParts] = String(value || '').split('::');
+    const statusLabel = labelParts.join('::');
+    if (!['todo', 'in_progress', 'done'].includes(statusGroup) || !statusLabel) return c.json({ error: 'Choose a project status.' }, 400);
+    const project = await db.prepare('SELECT status_options_json FROM projects WHERE id = ?').bind(task.project_id).first();
+    let options = {};
+    try { options = JSON.parse(project?.status_options_json || '{}'); } catch { }
+    if (!Array.isArray(options[statusGroup]) || !options[statusGroup].includes(statusLabel)) return c.json({ error: 'That status is not available in this project.' }, 400);
+    await db.prepare('UPDATE tasks SET status = ?, status_label = ?, last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .bind(statusGroup, statusLabel, user.id, id).run();
+    return c.json({ success: true, field, value });
   } else if (field === 'priority') {
     if (!['none', 'low', 'medium', 'high', 'urgent'].includes(value)) return c.json({ error: 'Invalid task priority.' }, 400);
   } else if (field === 'folder_id') {

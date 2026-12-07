@@ -413,7 +413,7 @@
           <div class="grade-card pace">
             <div class="grade-card-label">Overall Completion</div>
             <div class="grade-card-val" id="valClassProgress">--</div>
-            <div class="grade-card-sub" id="subClassProgress">0 / 0 tasks completed</div>
+            <div class="grade-card-sub" id="subClassProgress">0 / 0 tasks finished</div>
           </div>
         </div>
 
@@ -444,21 +444,21 @@
         <div class="kanban-grid">
           <div class="kanban-column" data-status="todo">
             <div class="column-header">
-              <span class="column-title">Not Active</span>
+              <span class="column-title">To do</span>
               <span class="task-count" id="count-todo">0</span>
             </div>
             <div class="column-tasks" id="tasks-todo"></div>
           </div>
           <div class="kanban-column" data-status="in_progress">
             <div class="column-header">
-              <span class="column-title">Active</span>
+              <span class="column-title">Doing</span>
               <span class="task-count" id="count-in_progress">0</span>
             </div>
             <div class="column-tasks" id="tasks-in_progress"></div>
           </div>
           <div class="kanban-column" data-status="done">
             <div class="column-header">
-              <span class="column-title">Completed</span>
+              <span class="column-title">Finished</span>
               <span class="task-count" id="count-done">0</span>
             </div>
             <div class="column-tasks" id="tasks-done"></div>
@@ -469,7 +469,7 @@
       <!-- 3. Table List View -->
       <section id="listView" class="view-section">
         <div class="list-toolbar">
-          <label class="list-filter"><input id="excludeDoneTasks" type="checkbox"> Hide completed tasks</label>
+          <details class="list-filter-menu"><summary>Filters</summary><label class="list-filter"><input id="excludeDoneTasks" type="checkbox"> Hide finished</label><label class="list-filter"><input id="onlyActiveTasks" type="checkbox"> Only active</label></details>
           <span id="listSortSummary" class="list-sort-summary">Sort order: Status ↑</span>
           <button id="clearListSort" class="btn-secondary" type="button">Clear sort</button>
           <span id="selectedTaskCount" class="list-sort-summary" aria-live="polite">0 selected</span>
@@ -528,7 +528,9 @@
             <button type="button" class="btn-secondary gantt-control-button" id="applyGanttRange">Apply</button>
             <button type="button" class="btn-secondary gantt-control-button" id="resetGanttRange">Reset range</button>
             <label class="gantt-hide-completed"><input id="excludeDoneTasksGantt" type="checkbox"> Hide
-              completed</label>
+              finished</label>
+            <label class="gantt-hide-completed"><input id="ganttShowTrackedTime" type="checkbox"> Compare tracked time</label>
+            <select id="ganttTimePerson" aria-label="Filter tracked time by person"><option value="">All people</option></select>
             <button type="button" class="btn-secondary gantt-control-button" id="toggleGanttSidebar">Hide task
               names</button>
             <button type="button" class="btn-secondary gantt-control-button" id="exportGanttSvg">Export Gantt
@@ -553,29 +555,29 @@
       <section id="timeView" class="view-section">
         <div class="time-toolbar">
           <div><h2>Time tracking</h2><p class="form-hint">Track, review, and edit time for this project.</p></div>
-          <div><button class="btn-secondary" id="timeExport" type="button">Export CSV</button>
+          <div><button class="btn-secondary" id="enableMobileReminders" type="button">Enable device reminders</button><button class="btn-secondary" id="timeExport" type="button">Export CSV</button>
             <button class="btn-primary" id="timeStartStop" type="button">Start timer</button>
             <button class="btn-secondary" id="timeAddEntry" type="button">Add entry</button></div>
         </div>
-        <div class="time-pomodoro"><label>Focus minutes <input id="pomodoroMinutes" type="number" min="1" max="180" value="25"></label><button class="btn-secondary" id="pomodoroStart" type="button">Start Pomodoro</button><span id="pomodoroStatus" aria-live="polite"></span></div>
+        <div class="time-pomodoro"><label>Focus minutes <input id="pomodoroMinutes" type="number" min="1" max="180" value="25"></label><label>Break minutes <input id="pomodoroBreakMinutes" type="number" min="1" max="90" value="5"></label><label>Task <input id="pomodoroTaskName" maxlength="200" placeholder="Focus session"></label><button class="btn-secondary" id="pomodoroStart" type="button">Start Pomodoro</button><span id="pomodoroStatus" aria-live="polite"></span></div>
         <form id="timeEntryForm" class="time-entry-form hidden">
           <label>Title <input name="title" maxlength="200" required></label>
           <label>Person <select name="user_id" required></select></label>
-          <label>Task <select name="task_id"><option value="">No task</option></select></label>
-          <label>Folder <select name="folder_id"><option value="">No folder</option></select></label>
+          <details class="time-assignment"><summary>Task or folder</summary><label>Assign entry <select name="task_folder_ref"><option value="">No task or folder</option></select></label></details>
           <label>Start <input name="started_at" type="datetime-local" required></label>
           <label>End <input name="ended_at" type="datetime-local"></label>
           <label class="time-notes">Notes <input name="notes" maxlength="4000"></label>
           <label>Tags <input name="tags" maxlength="500" placeholder="planning, review"></label>
+          <p id="timeEntryAudit" class="time-audit" hidden></p>
           <button class="btn-primary" type="submit">Save entry</button>
           <button class="btn-secondary" id="timeCancelEntry" type="button">Cancel</button>
         </form>
-        <div class="time-report-filters"><label>From <input id="timeFrom" type="date"></label><label>To <input id="timeTo" type="date"></label><label>Person <select id="timeUserFilter"><option value="">All people</option></select></label><label>Task <select id="timeTaskFilter"><option value="">All tasks</option></select></label><label>Tag <input id="timeTagFilter" type="search" placeholder="Filter tag"></label></div>
+        <div class="time-report-filters"><label>From <input id="timeFrom" type="date"></label><label>To <input id="timeTo" type="date"></label><label>Person <select id="timeUserFilter"><option value="">All people</option></select></label><label>Task <select id="timeTaskFilter"><option value="">All tasks</option></select></label><label>Tag <input id="timeTagFilter" type="search" placeholder="Filter tag"></label><label>Group by <select id="timeGroupBy"><option value="">No grouping</option><option value="task">Task</option><option value="folder">Folder</option><option value="person">Person</option></select></label></div>
         <label class="time-import">Import CSV <input id="timeImportFile" type="file" accept=".csv,text/csv"></label>
         <p id="timeSummary" aria-live="polite"></p>
-        <section class="time-dashboard" aria-labelledby="timeDashboardTitle"><h3 id="timeDashboardTitle">Dashboard</h3><div id="timeDashboardCards" class="time-dashboard-cards"></div><div id="timePeopleSummary"></div><div class="time-breakdowns"><div><h4>Hours per week</h4><div id="timeWeeklySummary"></div></div><div><h4>Time per folder</h4><div id="timeFolderSummary"></div></div></div></section>
-        <section class="time-calendar" aria-labelledby="timeCalendarTitle"><div class="time-calendar-toolbar"><h3 id="timeCalendarTitle">Calendar</h3><button id="timeCalendarPrev" class="btn-secondary" type="button" aria-label="Previous period">‹</button><input id="timeCalendarDate" type="date"><button id="timeCalendarNext" class="btn-secondary" type="button" aria-label="Next period">›</button><select id="timeCalendarMode" aria-label="Calendar view"><option value="month">Month</option><option value="week">Week</option><option value="day">Day</option></select><label><input id="timeHideNonWorking" type="checkbox"> Hide non-working days</label></div><div id="timeCalendarGrid" class="time-calendar-grid"></div></section>
-        <div class="time-table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Person</th><th>Entry</th><th>Task / folder</th><th>Duration</th><th>Actions</th></tr></thead><tbody id="timeEntriesBody"></tbody></table></div>
+        <section class="time-dashboard" aria-labelledby="timeDashboardTitle"><h3 id="timeDashboardTitle">Dashboard</h3><div id="timeDashboardCards" class="time-dashboard-cards"></div><div id="timePeopleSummary"></div><div class="time-breakdowns"><div><h4>Hours per week</h4><div id="timeWeeklySummary"></div></div><div><h4>Time per folder</h4><div id="timeFolderSummary"></div></div><div><h4>Time distribution</h4><div id="timePieChart" class="time-pie-chart" role="img" aria-label="Time spent by folder"></div><div id="timePieLegend"></div></div></div></section>
+        <section class="time-calendar" aria-labelledby="timeCalendarTitle"><div class="time-calendar-toolbar"><h3 id="timeCalendarTitle">Calendar</h3><button id="timeCalendarPrev" class="btn-secondary" type="button" aria-label="Previous period">‹</button><input id="timeCalendarDate" type="date"><button id="timeCalendarNext" class="btn-secondary" type="button" aria-label="Next period">›</button><button id="timeCalendarToday" class="btn-secondary" type="button">Today</button><span id="timeCalendarRange" aria-live="polite"></span><select id="timeCalendarMode" aria-label="Calendar view"><option value="month">Month</option><option value="week">Week</option><option value="day">Day</option></select><label><input id="timeHideNonWorking" type="checkbox"> Hide non-working days</label></div><div id="timeCalendarGrid" class="time-calendar-grid"></div></section>
+        <h3>Time entries</h3><div class="time-table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Person</th><th>Entry</th><th>Task / folder</th><th>Duration</th><th>Actions</th></tr></thead><tbody id="timeEntriesBody"></tbody></table></div>
       </section>
     </main>
   </div>
@@ -605,20 +607,18 @@
             </select>
           </div>
           <div class="form-group">
-            <label for="taskStatus">Status group</label>
-            <select id="taskStatus">
-              <option value="todo">Not Active</option>
-              <option value="in_progress">Active</option>
-              <option value="done">Completed</option>
+            <label for="taskStatus" hidden>Workflow phase</label>
+            <select id="taskStatus" hidden>
+              <option value="todo">To do</option>
+              <option value="in_progress">Doing</option>
+              <option value="done">Finished</option>
             </select>
           </div>
         </div>
         <div class="form-group">
-          <label for="taskStatusLabel">Status option</label>
-          <select id="taskStatusLabel">
-            <option value="">Use the group name</option>
-          </select>
-          <span class="form-hint">Add or edit options in the project settings.</span>
+          <label for="taskStatusLabel">Status</label>
+          <select id="taskStatusLabel" required></select>
+          <span class="form-hint">Choose a project status. Add and rename statuses in project settings.</span>
         </div>
 
         <div class="form-row task-grade-fields">
@@ -680,6 +680,12 @@
             <label for="taskStartTime">Start / Reminder Time</label>
             <input type="time" id="taskStartTime">
           </div>
+        </div>
+        <div class="form-row task-time-planning">
+          <div class="form-group"><label for="taskPlannedMinutes">Planned minutes</label><input id="taskPlannedMinutes" type="number" min="0" max="1000000" step="1"></div>
+          <div class="form-group"><label for="taskWordCount">Required word count</label><input id="taskWordCount" type="number" min="0" max="10000000" step="1"></div>
+          <div class="form-group"><label>Tracked actual</label><p id="taskActualTime" class="form-hint">0 seconds</p></div>
+          <div class="form-group"><label>Suggested estimate</label><p id="taskPredictedTime" class="form-hint">Enter a word count to see a suggestion based on past tracked work.</p></div>
         </div>
 
         <div class="form-row">
@@ -945,22 +951,25 @@
             <input type="color" id="projColor" value="#38d8aa">
           </div>
         </div>
+        <div class="form-group project-default-setting">
+          <label class="folder-bonus-cap-toggle" for="projIsDefault"><input type="checkbox" id="projIsDefault"><strong>Open this project when MyPlan starts</strong></label>
+          <span class="form-hint">This is saved to your account and syncs across devices.</span>
+        </div>
         <fieldset class="project-calendar-settings">
-          <legend>Task status options</legend>
-          <p class="form-hint">Add one status per line (up to 20 per group, 60 characters each). Options are available
-            when editing tasks. Removing an option does not change tasks already using it.</p>
+          <legend>Task statuses</legend>
+          <p class="form-hint">Create the status names people can choose. The app keeps each status in a workflow phase for filtering and completion reporting.</p>
           <div class="form-group">
-            <label for="statusOptionsTodo">Not Active</label>
-            <textarea id="statusOptionsTodo" rows="2" maxlength="1600" placeholder="Backlog&#10;Waiting"></textarea>
+            <label for="statusOptionsTodo">To do phase</label>
+            <textarea id="statusOptionsTodo" rows="2" maxlength="1600" placeholder="To do&#10;Backlog&#10;Waiting"></textarea>
           </div>
           <div class="form-group">
-            <label for="statusOptionsInProgress">Active</label>
+            <label for="statusOptionsInProgress">In progress phase</label>
             <textarea id="statusOptionsInProgress" rows="2" maxlength="1600"
-              placeholder="In Review&#10;Blocked"></textarea>
+              placeholder="Doing&#10;In Review&#10;Blocked"></textarea>
           </div>
           <div class="form-group">
-            <label for="statusOptionsDone">Completed</label>
-            <textarea id="statusOptionsDone" rows="2" maxlength="1600" placeholder="Verified&#10;Archived"></textarea>
+            <label for="statusOptionsDone">Finished phase</label>
+            <textarea id="statusOptionsDone" rows="2" maxlength="1600" placeholder="Finished&#10;Verified&#10;Archived"></textarea>
           </div>
         </fieldset>
         <fieldset class="project-calendar-settings">
