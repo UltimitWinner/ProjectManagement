@@ -1277,7 +1277,18 @@ function handleListAction(event) {
   if (!button) return;
   event.stopPropagation();
   const taskId = button.closest('tr[data-task-id]')?.dataset.taskId;
-  if (!taskId || button.dataset.action !== 'open-task-details') return;
+  if (!taskId || !['open-task-details', 'save-list-edit'].includes(button.dataset.action)) return;
+  if (button.dataset.action === 'save-list-edit') {
+    const row = button.closest('tr[data-task-id]');
+    const editor = activeListEditor;
+    if (!editor || editor.taskId !== taskId) return;
+    const customFieldId = editor.field.startsWith('custom:') ? editor.field.slice('custom:'.length) : '';
+    const control = customFieldId
+      ? [...(row?.querySelectorAll('[data-list-custom-field]') || [])].find(input => input.dataset.listCustomField === customFieldId)
+      : row?.querySelector(`[data-list-field="${CSS.escape(editor.field)}"]`);
+    if (control?.reportValidity()) await saveListFieldInline(taskId, control);
+    return;
+  }
   const task = tasks.find(item => item.id === taskId);
   if (task) {
     activeListEditor = null;
@@ -1569,12 +1580,18 @@ async function loadProjects() {
   if (!currentUser) return;
   try {
     projects = await api('/api/projects');
+    try {
+      const preferences = await api('/api/user/preferences');
+      if (preferences.project_order) localStorage.setItem(projectPreferenceKey('order'), preferences.project_order);
+      if (preferences.default_project) localStorage.setItem(projectPreferenceKey('default'), preferences.default_project);
+    } catch { /* Older deployments may not have applied the preferences migration yet. */ }
     renderSidebarProjects();
     updateProjectPermissionsButton();
 
     if (projects.length > 0) {
       if (!currentProjectId || !projects.find(p => p.id === currentProjectId)) {
-        await selectProject(projects[0].id);
+        const savedDefault = localStorage.getItem(projectPreferenceKey('default'));
+        await selectProject(projects.some(project => project.id === savedDefault) ? savedDefault : projects[0].id);
       } else {
         await selectProject(currentProjectId);
       }
@@ -1634,6 +1651,9 @@ async function selectProject(id) {
     customFields = [];
   }
   currentProjectId = id;
+  localStorage.setItem(projectPreferenceKey('default'), id);
+  api('/api/user/preferences/default_project', { method: 'PUT', body: JSON.stringify({ value: id }) }).catch(() => {});
+  localStorage.setItem(projectPreferenceKey('default'), id);
   currentProject = projects.find(p => p.id === id);
   if (!currentProject) return;
   currentProjectAccess = currentProject.user_access_level || 'none';
@@ -1745,9 +1765,34 @@ async function loadTasks(projectId = currentProjectId, selectionVersion = projec
 
 function renderSidebarProjects() {
   projectList.innerHTML = '';
-  projects.forEach(p => {
+  const orderKey = projectPreferenceKey('order');
+  let savedOrder = [];
+  try { savedOrder = JSON.parse(localStorage.getItem(orderKey) || '[]'); } catch { savedOrder = []; }
+  const positions = new Map(savedOrder.map((id, index) => [id, index]));
+  const orderedProjects = [...projects].sort((a, b) => (positions.get(a.id) ?? Infinity) - (positions.get(b.id) ?? Infinity));
+  orderedProjects.forEach(p => {
     const li = document.createElement('li');
     li.className = `project-item ${p.id === currentProjectId ? 'active' : ''}`;
+    li.draggable = true;
+    li.dataset.projectId = p.id;
+    li.addEventListener('dragstart', event => {
+      event.dataTransfer.setData('text/plain', p.id);
+      event.dataTransfer.effectAllowed = 'move';
+      li.classList.add('dragging');
+    });
+    li.addEventListener('dragend', () => li.classList.remove('dragging'));
+    li.addEventListener('dragover', event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; });
+    li.addEventListener('drop', event => {
+      event.preventDefault();
+      const draggedId = event.dataTransfer.getData('text/plain');
+      const ids = [...projectList.querySelectorAll('[data-project-id]')].map(item => item.dataset.projectId);
+      const from = ids.indexOf(draggedId), to = ids.indexOf(p.id);
+      if (from < 0 || to < 0 || from === to) return;
+      ids.splice(to, 0, ids.splice(from, 1)[0]);
+      localStorage.setItem(orderKey, JSON.stringify(ids));
+      api('/api/user/preferences/project_order', { method: 'PUT', body: JSON.stringify({ value: JSON.stringify(ids) }) }).catch(() => {});
+      renderSidebarProjects();
+    });
     li.innerHTML = `
       <div class="project-name-wrapper">
         <span class="project-indicator" style="background-color: ${p.color || '#38d8aa'}"></span>
@@ -1758,6 +1803,10 @@ function renderSidebarProjects() {
     li.addEventListener('click', () => selectProject(p.id));
     projectList.appendChild(li);
   });
+}
+
+function projectPreferenceKey(name) {
+  return `myplan_project_${name}_${currentUser?.id || 'guest'}`;
 }
 
 function renderCurrentView() {
@@ -3399,7 +3448,9 @@ function renderListView() {
         const editor = isEditing(item.id, key) ? listCustomFieldEditor(item, field) : null;
         return `<td data-list-edit-field="${escapeHtml(key)}">${editor || escapeHtml(value !== null && value !== undefined && value !== '' ? formatCustomFieldValue(field, value) : '-')}</td>`;
       }).join('')}
-      <td>${hasProjectEditAccess() ? `<button class="btn-secondary edit-required" type="button" title="Edit task details" data-action="open-task-details">Details</button>` : '-'}</td>
+      <td>${hasProjectEditAccess() ? (activeListEditor?.taskId === item.id
+        ? `<button class="btn-primary edit-required" type="button" title="Save this list edit" data-action="save-list-edit">Save</button>`
+        : `<button class="btn-secondary edit-required" type="button" title="Edit task details" data-action="open-task-details">Details</button>`) : '-'}</td>
     `;
     row.addEventListener('dblclick', event => {
       if (event.target.closest('button, .task-select-checkbox') || Date.now() - lastListDropAt < 350) return;

@@ -2011,6 +2011,43 @@ app.delete('/api/auth/account', async (c) => {
 });
 
 // ----------------- Projects API (Filtered by user project membership) -----------------
+app.get('/api/user/preferences', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const { results } = await c.env.DB.prepare('SELECT preference_key, preference_value FROM user_preferences WHERE user_id = ?')
+    .bind(user.id).all();
+  return c.json(Object.fromEntries((results || []).map(row => [row.preference_key, row.preference_value])));
+});
+
+app.put('/api/user/preferences/:key', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const key = c.req.param('key');
+  if (!['default_project', 'project_order'].includes(key)) return c.json({ error: 'Unsupported preference' }, 400);
+  const body = await c.req.json().catch(() => null);
+  const value = body?.value;
+  if (typeof value !== 'string' || value.length > 4000) return c.json({ error: 'Invalid preference value' }, 400);
+  if (key === 'default_project') {
+    const access = await getProjectAccessLevel(c.env.DB, value, user);
+    if (!access || access === 'none') return c.json({ error: 'Project is not available to this account' }, 403);
+  } else {
+    let ids;
+    try { ids = JSON.parse(value); } catch { return c.json({ error: 'Project order must be valid JSON' }, 400); }
+    if (!Array.isArray(ids) || ids.length > 200 || ids.some(id => typeof id !== 'string' || id.length > 100)) {
+      return c.json({ error: 'Invalid project order' }, 400);
+    }
+    const allowed = await c.env.DB.prepare("SELECT project_id FROM project_members WHERE user_id = ? AND access_level != 'none'")
+      .bind(user.id).all();
+    const allowedIds = new Set((allowed.results || []).map(row => row.project_id));
+    if (ids.some(id => !allowedIds.has(id)) || new Set(ids).size !== ids.length) return c.json({ error: 'Project order contains an unavailable project' }, 400);
+  }
+  await c.env.DB.prepare(`INSERT INTO user_preferences (user_id, preference_key, preference_value, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(user_id, preference_key)
+    DO UPDATE SET preference_value = excluded.preference_value, updated_at = CURRENT_TIMESTAMP`)
+    .bind(user.id, key, value).run();
+  return c.json({ success: true });
+});
+
 app.get('/api/projects', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
