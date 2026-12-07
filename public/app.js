@@ -19,6 +19,10 @@ let tasks = [];
 let currentView = 'folder';
 let timeEntries = [];
 let timeEntryLoadVersion = 0;
+let timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
+let timeBusinessMembers = [];
+let timeSchedule = [];
+let timeSheets = [];
 let pomodoroAudioContext = null;
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
@@ -149,6 +153,16 @@ function setupEventListeners() {
   document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
+  document.getElementById('timePdfExport').addEventListener('click', exportTimeReportPdf);
+  document.querySelectorAll('[data-time-panel]').forEach(button => button.addEventListener('click', () => setTimePanel(button.dataset.timePanel)));
+  document.getElementById('billingSettingsForm').addEventListener('submit', saveBillingSettings);
+  document.getElementById('expenseForm').addEventListener('submit', addExpense);
+  document.getElementById('expensesBody').addEventListener('click', deleteExpense);
+  document.getElementById('timesheetWeek').addEventListener('change', () => { normalizeTimesheetWeek(); loadTimesheets(); });
+  document.getElementById('submitTimesheet').addEventListener('click', submitTimesheet);
+  document.getElementById('timesheetsList').addEventListener('click', reviewTimesheet);
+  document.getElementById('scheduleForm').addEventListener('submit', addScheduleAssignment);
+  document.getElementById('scheduleList').addEventListener('click', deleteScheduleAssignment);
   document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
   document.getElementById('enableMobileReminders').addEventListener('click', enableDeviceReminders);
   if (localStorage.getItem('myplan_device_reminders_enabled') === 'true' && 'Notification' in window && Notification.permission === 'granted') {
@@ -167,6 +181,10 @@ function setupEventListeners() {
     const entry = timeEntries.find(item => item.id === row?.dataset.timeEntryId);
     if (entry && hasProjectEditAccess()) openTimeEntryForm(entry);
   });
+  document.getElementById('timesheetWeek').value = currentWeekStart();
+  document.querySelector('#expenseForm [name="incurred_on"]').value = new Date().toISOString().slice(0, 10);
+  document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
+  document.querySelector('[data-time-panel="overview"]').classList.add('active');
   document.getElementById('timeCalendarGrid').addEventListener('click', event => {
     const button = event.target.closest('[data-time-calendar-entry]');
     if (button) { const entry = timeEntries.find(item => item.id === button.dataset.timeCalendarEntry); if (entry) openTimeEntryForm(entry); }
@@ -1927,6 +1945,7 @@ async function loadTimeEntries() {
     timeEntries = entries;
     ganttTimeDataLoaded = true;
     renderTimeEntries();
+    loadTimeBusinessData();
   } catch (error) { document.getElementById('timeSummary').textContent = `Could not load time entries: ${error.message}`; }
 }
 
@@ -1953,7 +1972,7 @@ function renderTimeEntries() {
   document.getElementById('timeSummary').textContent = `${hours} hours across ${filtered.length} entries`;
   document.getElementById('timeStartStop').textContent = timeEntries.some(entry => !entry.ended_at && entry.user_id === currentUser?.id) ? 'Stop timer' : 'Start timer';
   const canEditTimes = hasProjectEditAccess();
-  ['timeStartStop', 'timeAddEntry', 'timeExport', 'pomodoroStart', 'timeImportFile'].forEach(id => { document.getElementById(id).disabled = !canEditTimes; });
+  ['timeStartStop', 'timeAddEntry', 'timeExport', 'timePdfExport', 'pomodoroStart', 'timeImportFile'].forEach(id => { document.getElementById(id).disabled = !canEditTimes; });
   const renderEntryRow = entry => {
     const elapsed = Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at));
     const duration = formatElapsed(elapsed);
@@ -1974,6 +1993,7 @@ function renderTimeEntries() {
   }
   renderTimeDashboard(filtered);
   renderTimeCalendar();
+  renderBilling();
 }
 
 function entryDurationMs(entry) {
@@ -2111,6 +2131,7 @@ async function openTimeEntryForm(entry = null) {
   title.value = entry?.title || '';
   form.elements.notes.value = entry?.notes || '';
   form.elements.tags.value = entry?.tags || '';
+  form.elements.billable.checked = entry?.billable !== 0;
   const audit = document.getElementById('timeEntryAudit');
   audit.hidden = !entry;
   audit.textContent = entry ? `Created by ${entry.created_by_name || 'deleted account'} · ${new Date(entry.created_at).toLocaleString()} · Last edited by ${entry.edited_by_name || 'deleted account'} · ${new Date(entry.updated_at).toLocaleString()}` : '';
@@ -2141,6 +2162,7 @@ async function saveTimeEntryForm(event) {
   delete body.task_folder_ref;
   body.started_at = new Date(body.started_at).toISOString();
   body.ended_at = body.ended_at ? new Date(body.ended_at).toISOString() : null;
+  body.billable = form.elements.billable.checked ? 1 : 0;
   try {
     if (form.dataset.entryId) await api(`/api/time-entries/${encodeURIComponent(form.dataset.entryId)}`, { method: 'PUT', body: JSON.stringify(body) });
     else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify(body) });
@@ -2237,7 +2259,7 @@ async function importTimeEntries(event) {
     const { records } = parseCsv(await file.text());
     const entries = records.map(row => ({
       started_at: row.started_at || row.start, ended_at: row.ended_at || row.end,
-      title: row.title || row.entry || '', notes: row.notes || '', tags: row.tags || '',
+      title: row.title || row.entry || '', notes: row.notes || '', tags: row.tags || '', billable: row.billable === '0' || row.billable?.toLowerCase() === 'false' ? 0 : 1,
       task_id: row.task_id || '', folder_id: row.folder_id || ''
     }));
     if (!entries.length) throw new Error('The CSV has no data rows.');
@@ -2249,7 +2271,7 @@ async function importTimeEntries(event) {
 }
 
 function exportTimeEntries() {
-  const headers = ['id', 'person', 'title', 'task_id', 'folder_id', 'started_at', 'ended_at', 'notes', 'tags', 'created_by', 'edited_by'];
+  const headers = ['id', 'person', 'title', 'task_id', 'folder_id', 'started_at', 'ended_at', 'notes', 'tags', 'billable', 'created_by', 'edited_by'];
   const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
   const userId = document.getElementById('timeUserFilter').value, taskId = document.getElementById('timeTaskFilter').value;
   const tag = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
@@ -2258,9 +2280,185 @@ function exportTimeEntries() {
     return (!from || day >= from) && (!to || day <= to) && (!userId || entry.user_id === userId)
       && (!taskId || entry.task_id === taskId) && (!tag || entry.tags?.toLocaleLowerCase().includes(tag));
   }).map(entry => [entry.id, entry.user_name, entry.title, entry.task_id || '', entry.folder_id || '',
-    entry.started_at, entry.ended_at || '', entry.notes, entry.tags || '', entry.created_by_name || '', entry.edited_by_name || '']);
+    entry.started_at, entry.ended_at || '', entry.notes, entry.tags || '', entry.billable === 0 ? 0 : 1, entry.created_by_name || '', entry.edited_by_name || '']);
   const filename = `time-entries-${new Date().toISOString().slice(0, 10)}.csv`;
   downloadFile(filename, '\uFEFF' + serializeCsv(headers, rows), 'text/csv;charset=utf-8');
+}
+
+function setTimePanel(name) {
+  document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== name; });
+  document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === name));
+  if (name === 'timesheets') loadTimesheets();
+  if (name === 'schedule') loadSchedule();
+  if (name === 'billing') loadBilling();
+}
+
+function currentWeekStart() {
+  const date = new Date(); date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function normalizeTimesheetWeek() {
+  const input = document.getElementById('timesheetWeek');
+  if (!input.value) return;
+  const [year, month, day] = input.value.split('-').map(Number);
+  const date = new Date(year, month - 1, day, 12);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+  input.value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function timeMembers() {
+  const byId = new Map(timeEntries.map(entry => [entry.user_id, { userId: entry.user_id, name: entry.user_name }]));
+  if (currentUser) byId.set(currentUser.id, { userId: currentUser.id, name: currentUser.name });
+  timeBusinessMembers.forEach(member => byId.set(member.userId, member));
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function memberOptions(selected = '') {
+  return timeMembers().map(member => `<option value="${escapeHtml(member.userId)}"${member.userId === selected ? ' selected' : ''}>${escapeHtml(member.name)}</option>`).join('');
+}
+
+async function loadTimeBusinessData() {
+  if (!currentProjectId || currentView !== 'time') return;
+  const requests = await Promise.allSettled([
+    api(`/api/projects/${encodeURIComponent(currentProjectId)}/billing`),
+    api(`/api/projects/${encodeURIComponent(currentProjectId)}/members`)
+  ]);
+  if (currentView !== 'time') return;
+  if (requests[0].status === 'fulfilled') timeBusiness = requests[0].value;
+  if (requests[1].status === 'fulfilled') timeBusinessMembers = requests[1].value.filter(member => member.accessLevel !== 'none');
+  renderBilling();
+  renderPeopleSelects();
+}
+
+function renderPeopleSelects() {
+  const options = memberOptions(currentUser?.id || '');
+  document.querySelectorAll('#expenseForm select[name="user_id"], #scheduleForm select[name="user_id"]').forEach(select => { const previous = select.value; select.innerHTML = options; if (previous) select.value = previous; });
+  const taskSelect = document.querySelector('#scheduleForm select[name="task_id"]');
+  if (taskSelect) taskSelect.innerHTML = '<option value="">No task</option>' + sortedTasks().map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+}
+
+function renderBilling() {
+  const form = document.getElementById('billingSettingsForm');
+  form.elements.currency.value = timeBusiness.currency || 'USD';
+  const expenseCurrency = document.querySelector('#expenseForm [name="currency"]');
+  expenseCurrency.value = timeBusiness.currency || 'USD'; expenseCurrency.readOnly = true;
+  form.querySelector('button[type="submit"]').disabled = !hasProjectEditAccess();
+  document.getElementById('expenseForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  const rateMap = new Map(timeBusiness.rates.map(rate => [rate.user_id, rate.hourly_rate]));
+  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${timeMembers().map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" max="1000000" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
+  const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(Number(amount) || 0);
+  const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
+  const selectedUser = document.getElementById('timeUserFilter').value, selectedTask = document.getElementById('timeTaskFilter').value;
+  const tag = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
+  const matches = item => {
+    const day = item.started_at.slice(0, 10);
+    return (!from || day >= from) && (!to || day <= to) && (!selectedUser || item.user_id === selectedUser)
+      && (!selectedTask || item.task_id === selectedTask) && (!tag || item.tags?.toLocaleLowerCase().includes(tag));
+  };
+  const matchingTime = timeBusiness.billedTime.filter(matches);
+  const matchingExpenses = timeBusiness.expenses.filter(expense => (!from || expense.incurred_on >= from) && (!to || expense.incurred_on <= to) && (!selectedUser || expense.user_id === selectedUser));
+  const billable = matchingTime.reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
+  const expenses = matchingExpenses.reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
+  document.getElementById('billingSummary').innerHTML = `<p>Billable time: <strong>${money(billable)}</strong> · Expenses: <strong>${money(expenses)}</strong> · Total: <strong>${money(billable + expenses)}</strong></p>`;
+  document.getElementById('expensesBody').innerHTML = matchingExpenses.map(expense => `<tr><td>${escapeHtml(expense.incurred_on)}</td><td>${escapeHtml(expense.person_name)}</td><td>${escapeHtml(expense.category)}</td><td>${escapeHtml(expense.description)}</td><td>${escapeHtml(new Intl.NumberFormat(undefined, { style: 'currency', currency: expense.currency || timeBusiness.currency }).format(Number(expense.amount)))}</td><td>${hasProjectEditAccess() ? `<button class="btn-secondary" data-delete-expense="${escapeHtml(expense.id)}">Delete</button>` : ''}</td></tr>`).join('');
+}
+
+async function loadBilling() { await loadTimeBusinessData(); }
+
+async function saveBillingSettings(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const rates = [...form.querySelectorAll('[name^="rate:"]')].map(input => ({ user_id: input.name.slice(5), hourly_rate: Number(input.value) }));
+  try {
+    await api(`/api/projects/${encodeURIComponent(currentProjectId)}/billing`, { method: 'PUT', body: JSON.stringify({ currency: form.elements.currency.value.toUpperCase(), rates }) });
+    await loadTimeBusinessData();
+  } catch (error) { alert(`Could not save billing settings: ${error.message}`); }
+}
+
+async function addExpense(event) {
+  event.preventDefault();
+  const form = event.currentTarget, body = Object.fromEntries(new FormData(form));
+  try {
+    await api(`/api/projects/${encodeURIComponent(currentProjectId)}/expenses`, { method: 'POST', body: JSON.stringify(body) });
+    form.reset(); form.elements.incurred_on.value = new Date().toISOString().slice(0, 10); form.elements.currency.value = timeBusiness.currency || 'USD';
+    await loadTimeBusinessData();
+  } catch (error) { alert(`Could not add expense: ${error.message}`); }
+}
+
+async function deleteExpense(event) {
+  const button = event.target.closest('[data-delete-expense]'); if (!button) return;
+  try { await api(`/api/expenses/${encodeURIComponent(button.dataset.deleteExpense)}`, { method: 'DELETE' }); await loadTimeBusinessData(); }
+  catch (error) { alert(`Could not delete expense: ${error.message}`); }
+}
+
+async function loadTimesheets() {
+  if (!currentProjectId) return;
+  const input = document.getElementById('timesheetWeek');
+  if (!input.value) input.value = currentWeekStart();
+  normalizeTimesheetWeek();
+  try {
+    timeSheets = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/timesheets?week=${encodeURIComponent(input.value)}`);
+    const canReview = hasProjectEditAccess();
+    document.getElementById('submitTimesheet').disabled = !currentUser || !input.value;
+    document.getElementById('timesheetsList').innerHTML = timeSheets.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Person</th><th>Hours</th><th>Status</th><th>Review</th></tr></thead><tbody>${timeSheets.map(sheet => `<tr><td>${escapeHtml(sheet.person_name)}</td><td>${(Number(sheet.seconds || 0) / 3600).toFixed(2)}</td><td>${escapeHtml(sheet.status)}</td><td>${sheet.status === 'submitted' && canReview ? `<button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="approved">Approve</button> <button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="rejected">Return</button>` : escapeHtml(sheet.reviewer_note || sheet.reviewer_name || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p>No timesheets submitted for this week.</p>';
+  } catch (error) { document.getElementById('timesheetsList').textContent = `Could not load timesheets: ${error.message}`; }
+}
+
+async function submitTimesheet() {
+  const week = document.getElementById('timesheetWeek').value;
+  try { await api(`/api/projects/${encodeURIComponent(currentProjectId)}/timesheets/${encodeURIComponent(week)}/submit`, { method: 'POST' }); await loadTimesheets(); }
+  catch (error) { alert(`Could not submit timesheet: ${error.message}`); }
+}
+
+async function reviewTimesheet(event) {
+  const button = event.target.closest('[data-review-sheet]'); if (!button) return;
+  const note = button.dataset.status === 'rejected' ? prompt('Optional note for the person:') : '';
+  try { await api(`/api/timesheets/${encodeURIComponent(button.dataset.reviewSheet)}/review`, { method: 'PUT', body: JSON.stringify({ status: button.dataset.status, note: note || '' }) }); await loadTimesheets(); }
+  catch (error) { alert(`Could not review timesheet: ${error.message}`); }
+}
+
+async function loadSchedule() {
+  if (!currentProjectId) return;
+  renderPeopleSelects();
+  document.getElementById('scheduleForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  try {
+    timeSchedule = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`);
+    document.getElementById('scheduleList').innerHTML = timeSchedule.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Starts</th><th>Ends</th><th>Person</th><th>Assignment</th><th>Notes</th><th></th></tr></thead><tbody>${timeSchedule.map(item => `<tr><td>${escapeHtml(new Date(item.starts_at).toLocaleString())}</td><td>${escapeHtml(new Date(item.ends_at).toLocaleString())}</td><td>${escapeHtml(item.person_name)}</td><td>${escapeHtml(item.task_title || item.title || 'Scheduled')}</td><td>${escapeHtml(item.notes)}</td><td>${hasProjectEditAccess() ? `<button class="btn-secondary" data-delete-schedule="${escapeHtml(item.id)}">Delete</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p>No scheduled assignments yet.</p>';
+  } catch (error) { document.getElementById('scheduleList').textContent = `Could not load schedule: ${error.message}`; }
+}
+
+async function addScheduleAssignment(event) {
+  event.preventDefault(); const form = event.currentTarget, body = Object.fromEntries(new FormData(form));
+  body.starts_at = new Date(body.starts_at).toISOString(); body.ends_at = new Date(body.ends_at).toISOString();
+  try { await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`, { method: 'POST', body: JSON.stringify(body) }); form.reset(); await loadSchedule(); }
+  catch (error) { alert(`Could not add schedule assignment: ${error.message}`); }
+}
+
+async function deleteScheduleAssignment(event) {
+  const button = event.target.closest('[data-delete-schedule]'); if (!button) return;
+  try { await api(`/api/schedule/${encodeURIComponent(button.dataset.deleteSchedule)}`, { method: 'DELETE' }); await loadSchedule(); }
+  catch (error) { alert(`Could not delete assignment: ${error.message}`); }
+}
+
+function exportTimeReportPdf() {
+  const popup = window.open('', '_blank');
+  if (!popup) { alert('Allow pop-ups to print or save the report as a PDF.'); return; }
+  const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
+  const user = document.getElementById('timeUserFilter').value, task = document.getElementById('timeTaskFilter').value;
+  const tag = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
+  const entries = timeEntries.filter(entry => {
+    const day = entry.started_at.slice(0, 10);
+    return (!from || day >= from) && (!to || day <= to) && (!user || entry.user_id === user) && (!task || entry.task_id === task) && (!tag || entry.tags?.toLocaleLowerCase().includes(tag));
+  });
+  const hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
+  const billed = entries.filter(entry => entry.billable !== 0).reduce((sum, entry) => sum + entryDurationMs(entry) / 3600000 * Number(timeBusiness.rates.find(rate => rate.user_id === entry.user_id)?.hourly_rate || 0), 0);
+  const expenses = timeBusiness.expenses.filter(expense => (!from || expense.incurred_on >= from) && (!to || expense.incurred_on <= to) && (!user || expense.user_id === user));
+  const expensesTotal = expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0);
+  const safe = escapeHtml;
+  popup.document.write(`<!doctype html><html><head><title>Time report</title><style>body{font:14px Arial,sans-serif;color:#222;margin:32px}h1{font-size:22px}p{color:#555}.summary{display:flex;gap:28px;margin:24px 0}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{text-align:left;border-bottom:1px solid #ccc;padding:8px}th{background:#f2f2f2}@media print{button{display:none}}</style></head><body><h1>${safe(currentProject?.name || 'Project')} · Time report</h1><p>Period: ${safe(from || 'All dates')} to ${safe(to || 'Present')} · Generated ${safe(new Date().toLocaleString())}</p><div class="summary"><div><b>Total time</b><br>${hours.toFixed(2)} hours</div><div><b>Billable value</b><br>${new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(billed)}</div><div><b>Expenses</b><br>${new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(expensesTotal)}</div></div><h2>Time entries</h2><table><thead><tr><th>Date</th><th>Person</th><th>Entry</th><th>Task</th><th>Hours</th><th>Billable</th></tr></thead><tbody>${entries.map(entry => `<tr><td>${safe(new Date(entry.started_at).toLocaleDateString())}</td><td>${safe(entry.user_name)}</td><td>${safe(entry.title)}</td><td>${safe(entry.task_title || entry.folder_name || '')}</td><td>${(entryDurationMs(entry) / 3600000).toFixed(2)}</td><td>${entry.billable !== 0 ? 'Yes' : 'No'}</td></tr>`).join('')}</tbody></table><h2>Expenses</h2><table><thead><tr><th>Date</th><th>Person</th><th>Category</th><th>Description</th><th>Amount</th></tr></thead><tbody>${expenses.map(expense => `<tr><td>${safe(expense.incurred_on)}</td><td>${safe(expense.person_name)}</td><td>${safe(expense.category)}</td><td>${safe(expense.description)}</td><td>${safe(expense.amount)} ${safe(expense.currency)}</td></tr>`).join('')}</tbody></table><button onclick="window.print()">Print / Save as PDF</button><script>window.onload=()=>window.print()<\/script></body></html>`);
+  popup.document.close();
 }
 
 async function enableDeviceReminders() {

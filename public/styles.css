@@ -2925,3 +2925,13 @@ textarea:focus {
     opacity: 0;
   }
 }
+/* Time tracking business tools */
+.time-tools-nav,.time-business-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin:1rem 0}
+.time-tools-nav button.active{background:var(--primary,#315efb);color:#fff}
+.time-business-form{display:flex;flex-wrap:wrap;align-items:end;gap:.75rem;margin:1rem 0;padding:1rem;border:1px solid var(--border-color,#ddd);border-radius:8px}
+.time-business-form label,.billing-rate-list label{display:flex;flex-direction:column;gap:.3rem}
+.billing-rate-list{display:flex;flex-wrap:wrap;gap:.75rem;width:100%}
+.billing-rate-list input{max-width:10rem}
+.time-billable{align-self:end}
+.time-billable input{width:auto}
+[data-time-tools-panel][hidden]{display:none}
