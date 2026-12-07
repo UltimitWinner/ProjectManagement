@@ -21,8 +21,12 @@ let timeEntries = [];
 let timeEntryLoadVersion = 0;
 let timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
 let timeBusinessMembers = [];
+let timeBudgets = { project_budget: 0, folders: [] };
 let timeSchedule = [];
 let timeSheets = [];
+let timeDisplayRefresh = null;
+let runningTaskTimers = [];
+let taskActualsLoadedAt = Date.now();
 let pomodoroAudioContext = null;
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
@@ -96,6 +100,8 @@ const timeView = document.getElementById('timeView');
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
   setupEventListeners();
+  registerPushServiceWorker();
+  setInterval(refreshRunningTaskDisplays, 1000);
   applyProjectsSidebarPreference();
   applyThemePreference();
   await checkAuthAndBootstrap();
@@ -149,13 +155,18 @@ function setupEventListeners() {
     });
   });
   document.getElementById('timeAddEntry').addEventListener('click', () => openTimeEntryForm());
-  document.getElementById('timeCancelEntry').addEventListener('click', () => document.getElementById('timeEntryForm').classList.add('hidden'));
+  const closeTimeEntry = () => document.getElementById('timeEntryModal').classList.add('hidden');
+  document.getElementById('timeCancelEntry').addEventListener('click', closeTimeEntry);
+  document.getElementById('timeEntryClose').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
+  document.getElementById('timeAssignmentButton').addEventListener('click', () => document.getElementById('timeAssignmentTree').classList.toggle('hidden'));
+  document.getElementById('timeAssignmentTree').addEventListener('click', handleTimeAssignmentSelection);
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
   document.getElementById('timePdfExport').addEventListener('click', exportTimeReportPdf);
   document.querySelectorAll('[data-time-panel]').forEach(button => button.addEventListener('click', () => setTimePanel(button.dataset.timePanel)));
   document.getElementById('billingSettingsForm').addEventListener('submit', saveBillingSettings);
+  document.getElementById('budgetForm').addEventListener('submit', saveBudgets);
   document.getElementById('expenseForm').addEventListener('submit', addExpense);
   document.getElementById('expensesBody').addEventListener('click', deleteExpense);
   document.getElementById('timesheetWeek').addEventListener('change', () => { normalizeTimesheetWeek(); loadTimesheets(); });
@@ -166,21 +177,31 @@ function setupEventListeners() {
   document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
   document.getElementById('enableMobileReminders').addEventListener('click', enableDeviceReminders);
   if (localStorage.getItem('myplan_device_reminders_enabled') === 'true' && 'Notification' in window && Notification.permission === 'granted') {
-    document.getElementById('enableMobileReminders').textContent = 'Device reminders enabled';
+    document.getElementById('enableMobileReminders').textContent = 'Disable local reminders';
     window.myPlanReminderInterval = setInterval(checkDeviceReminders, 60000);
   }
   document.getElementById('timeImportFile').addEventListener('change', importTimeEntries);
-  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeEntries));
-  ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking'].forEach(id => document.getElementById(id).addEventListener('change', renderTimeCalendar));
+  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', () => { renderTimeEntries(); renderBilling(); }));
+  ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking', 'timeShowTaskSchedule'].forEach(id => document.getElementById(id).addEventListener('change', () => { if (id === 'timeShowTaskSchedule') localStorage.setItem('myplan_show_task_schedule', document.getElementById(id).checked ? 'true' : 'false'); renderTimeCalendar(); }));
+  document.getElementById('timeShowTaskSchedule').checked = localStorage.getItem('myplan_show_task_schedule') === 'true';
+  [['timeDashboardDetails', 'myplan_time_dashboard_open'], ['timeCalendarDetails', 'myplan_time_calendar_open'], ['timeEntriesDetails', 'myplan_time_entries_open']].forEach(([id, key]) => {
+    const details = document.getElementById(id), saved = localStorage.getItem(key);
+    if (saved !== null) details.open = saved === 'true';
+    details.addEventListener('toggle', () => localStorage.setItem(key, String(details.open)));
+  });
   document.getElementById('timeCalendarPrev').addEventListener('click', () => shiftTimeCalendar(-1));
   document.getElementById('timeCalendarNext').addEventListener('click', () => shiftTimeCalendar(1));
   document.getElementById('timeCalendarToday').addEventListener('click', () => { document.getElementById('timeCalendarDate').value = new Date().toISOString().slice(0, 10); renderTimeCalendar(); });
+  document.getElementById('enablePushNotifications').addEventListener('click', enablePushNotifications);
+  document.getElementById('disablePushNotifications').addEventListener('click', disablePushNotifications);
   document.getElementById('timeEntriesBody').addEventListener('click', handleTimeEntryAction);
   document.getElementById('timeEntriesBody').addEventListener('dblclick', event => {
     const row = event.target.closest('tr[data-time-entry-id]');
     const entry = timeEntries.find(item => item.id === row?.dataset.timeEntryId);
     if (entry && hasProjectEditAccess()) openTimeEntryForm(entry);
   });
+  document.getElementById('btnTrackTaskTime').addEventListener('click', () => startTaskTimer(document.getElementById('taskId').value));
+  document.getElementById('btnTrackFolderTime').addEventListener('click', () => startFolderTimer(document.getElementById('folderId').value));
   document.getElementById('timesheetWeek').value = currentWeekStart();
   document.querySelector('#expenseForm [name="incurred_on"]').value = new Date().toISOString().slice(0, 10);
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
@@ -577,6 +598,9 @@ async function openEmailPreferencesModal() {
     document.getElementById('digestWeekendDelivery').value = preferences.weekend_delivery || 'always';
     document.getElementById('digestHolidayDelivery').value = preferences.holiday_delivery || 'always';
     renderProjectDigestSettings(result.project_preferences || [], preferences);
+    document.getElementById('enableMobileReminders').textContent = localStorage.getItem('myplan_device_reminders_enabled') === 'true' ? 'Disable local reminders' : 'Enable local reminders';
+    document.getElementById('deviceNotificationStatus').textContent = localStorage.getItem('myplan_device_reminders_enabled') === 'true' ? 'Local reminders are enabled on this device.' : 'Local reminders run while MyPlan is open on this device.';
+    updatePushNotificationControls();
     document.getElementById('emailSenderStatus').textContent = result.senderConfigured
       ? 'Email delivery is configured.'
       : 'Your preferences can be saved now. Email delivery will begin after the email provider is configured for this Worker.';
@@ -1708,15 +1732,38 @@ async function loadProjects() {
 
 async function loadProjectWorkspace(projectId = currentProjectId, selectionVersion = projectSelectionVersion, render = true) {
   // Fetch all project view data together to avoid serial requests during project switches.
-  const workspace = await api(`/api/projects/${projectId}/workspace`);
+  const [workspace, running] = await Promise.all([
+    api(`/api/projects/${projectId}/workspace`),
+    api(`/api/projects/${projectId}/time-entries/running-tasks`).catch(() => [])
+  ]);
   if (projectId !== currentProjectId || selectionVersion !== projectSelectionVersion) return false;
   currentProject = { ...currentProject, ...workspace.project };
   currentProjectAccess = workspace.project.user_access_level || 'none';
   folders = workspace.folders || [];
   customFields = workspace.customFields || [];
   tasks = workspace.tasks || [];
+  runningTaskTimers = running || [];
+  taskActualsLoadedAt = Date.now();
   if (render) renderCurrentView();
   return true;
+}
+
+function liveTaskActualSeconds(task) {
+  const base = Number(task.actual_seconds || 0);
+  const hasActiveTimer = runningTaskTimers.some(timer => timer.task_id === task.id);
+  return base + (hasActiveTimer ? Math.max(0, Date.now() - taskActualsLoadedAt) / 1000 : 0);
+}
+
+function refreshRunningTaskDisplays() {
+  document.querySelectorAll('[data-live-task-actual]').forEach(element => {
+    const task = tasks.find(item => item.id === element.dataset.liveTaskActual);
+    if (task) element.textContent = formatElapsed(liveTaskActualSeconds(task) * 1000);
+  });
+  const taskId = document.getElementById('taskId')?.value;
+  if (taskId) {
+    const task = tasks.find(item => item.id === taskId);
+    if (task) document.getElementById('taskActualTime').textContent = formatElapsed(liveTaskActualSeconds(task) * 1000);
+  }
 }
 
 async function selectProject(id) {
@@ -1732,6 +1779,11 @@ async function selectProject(id) {
     folders = [];
     customFields = [];
     timeEntries = [];
+    timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
+    timeBusinessMembers = [];
+    timeBudgets = { project_budget: 0, folders: [] };
+    runningTaskTimers = [];
+    taskActualsLoadedAt = Date.now();
     ganttTimeDataLoaded = false;
   }
   currentProjectId = id;
@@ -1894,6 +1946,8 @@ function projectPreferenceKey(name) {
 }
 
 function renderCurrentView() {
+  if (currentView === 'time' && !timeDisplayRefresh) timeDisplayRefresh = setInterval(() => { if (currentView === 'time') renderTimeEntries(); }, 1000);
+  else if (currentView !== 'time' && timeDisplayRefresh) { clearInterval(timeDisplayRefresh); timeDisplayRefresh = null; }
   if (currentProjectAccess === 'none') return;
   const hasGrades = hasGradedCategories();
   document.getElementById('folderViewTabLabel').textContent = hasGrades ? 'Folders & Grades' : 'Folders';
@@ -1928,6 +1982,7 @@ function renderCurrentView() {
     renderGanttView();
   } else if (currentView === 'time') {
     timeView.classList.add('active');
+    if (!timeDisplayRefresh) timeDisplayRefresh = setInterval(() => { if (currentView === 'time') renderTimeEntries(); }, 1000);
     loadTimeEntries();
   }
 }
@@ -1979,7 +2034,7 @@ function renderTimeEntries() {
     const started = new Date(entry.started_at);
     const subject = entry.task_title || entry.folder_name || 'Unassigned';
     const actions = hasProjectEditAccess() ? `<button class="btn-secondary" data-time-action="edit" data-id="${escapeHtml(entry.id)}">Edit</button> <button class="btn-secondary" data-time-action="delete" data-id="${escapeHtml(entry.id)}">Delete</button>` : '';
-    return `<tr data-time-entry-id="${escapeHtml(entry.id)}"><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td>${duration}${entry.ended_at ? '' : ' · running'}</td><td>${actions}</td></tr>`;
+    return `<tr data-time-entry-id="${escapeHtml(entry.id)}"><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td><span class="time-entry-duration" data-duration-id="${escapeHtml(entry.id)}">${duration}${entry.ended_at ? '' : ' · running'}</span></td><td>${entry.billable === 0 ? 'Non-billable' : 'Billable'}</td><td>${actions}</td></tr>`;
   };
   const groupBy = document.getElementById('timeGroupBy').value;
   if (!groupBy) document.getElementById('timeEntriesBody').innerHTML = filtered.map(renderEntryRow).join('');
@@ -1989,11 +2044,10 @@ function renderTimeEntries() {
     const groups = new Map();
     filtered.forEach(entry => { const key = getGroup(entry); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(entry); });
     document.getElementById('timeEntriesBody').innerHTML = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
-      .map(([label, entries]) => `<tr class="time-group-row"><th colspan="6">${escapeHtml(label)} · ${pluralize(entries.length, 'entry')}</th></tr>${entries.map(renderEntryRow).join('')}`).join('');
+      .map(([label, entries]) => `<tr class="time-group-row"><th colspan="7">${escapeHtml(label)} · ${pluralize(entries.length, 'entry')}</th></tr>${entries.map(renderEntryRow).join('')}`).join('');
   }
   renderTimeDashboard(filtered);
   renderTimeCalendar();
-  renderBilling();
 }
 
 function entryDurationMs(entry) {
@@ -2062,64 +2116,74 @@ function renderTimeCalendar() {
   if (!grid) return;
   const input = document.getElementById('timeCalendarDate');
   if (!input.value) input.value = new Date().toISOString().slice(0, 10);
-  const selected = new Date(`${input.value}T12:00:00`);
-  const mode = document.getElementById('timeCalendarMode').value;
+  const selected = new Date(`${input.value}T12:00:00`), mode = document.getElementById('timeCalendarMode').value;
   const hideNonWorking = document.getElementById('timeHideNonWorking').checked;
   let nonWorkingDays = currentProject?.non_working_days || currentProject?.non_working_days_json || [0, 6];
   if (typeof nonWorkingDays === 'string') { try { nonWorkingDays = JSON.parse(nonWorkingDays); } catch { nonWorkingDays = [0, 6]; } }
   const nonWorking = new Set(Array.isArray(nonWorkingDays) ? nonWorkingDays.map(Number) : [0, 6]);
-  const dayStart = new Date(selected);
-  if (mode === 'week') dayStart.setDate(dayStart.getDate() - dayStart.getDay());
-  if (mode === 'month') { dayStart.setDate(1); dayStart.setDate(dayStart.getDate() - dayStart.getDay()); }
+  const start = new Date(selected);
+  if (mode === 'week') start.setDate(start.getDate() - start.getDay());
+  if (mode === 'month') { start.setDate(1); start.setDate(start.getDate() - start.getDay()); }
   const count = mode === 'month' ? 42 : mode === 'week' ? 7 : 1;
-  const days = Array.from({ length: count }, (_, index) => { const date = new Date(dayStart); date.setDate(date.getDate() + index); return date; });
+  const days = Array.from({ length: count }, (_, index) => { const date = new Date(start); date.setDate(date.getDate() + index); return date; });
   const startLabel = days[0], endLabel = days.at(-1);
   document.getElementById('timeCalendarRange').textContent = mode === 'day'
     ? selected.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-    : `${startLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} – ${endLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
+    : `${startLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} - ${endLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
   const isHiddenDay = date => hideNonWorking && nonWorking.has(date.getDay());
-  const dayEntries = (date) => timeEntries.filter(entry => entry.started_at.slice(0, 10) === date.toISOString().slice(0, 10));
-  const calendarTasks = new Map();
-  sortedTasks().forEach(task => {
+  const dayEntries = date => {
+    const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+    return timeEntries.filter(entry => new Date(entry.started_at) < dayEnd && new Date(entry.ended_at || Date.now()) > dayStart);
+  };
+  const tasksByDay = new Map();
+  if (document.getElementById('timeShowTaskSchedule').checked) sortedTasks().forEach(task => {
     const date = task.due_date || task.start_date;
-    if (!date) return;
-    if (!calendarTasks.has(date)) calendarTasks.set(date, []);
-    calendarTasks.get(date).push(task);
+    if (date) { if (!tasksByDay.has(date)) tasksByDay.set(date, []); tasksByDay.get(date).push(task); }
   });
-  const dayTasks = date => calendarTasks.get(date.toISOString().slice(0, 10)) || [];
+  const dayTasks = date => tasksByDay.get(date.toISOString().slice(0, 10)) || [];
   if (mode === 'month') {
     grid.className = 'time-calendar-grid month';
     grid.innerHTML = days.map(date => {
-      const entries = isHiddenDay(date) ? [] : dayEntries(date), hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
-      const dueTasks = isHiddenDay(date) ? [] : dayTasks(date);
-      return `<article class="time-calendar-day ${isHiddenDay(date) ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small>${entries.slice(0, 2).map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Entry')}</button>`).join('')}${dueTasks.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
-    }).join('');
-  } else if (mode === 'day') {
-    grid.className = 'time-calendar-grid day';
-    const entries = dayEntries(selected);
-    const people = [...new Set(entries.map(entry => entry.user_id))];
-    grid.innerHTML = (people.length ? people : ['']).map((userId, personIndex) => {
-      const userEntries = entries.filter(entry => entry.user_id === userId);
-      const name = userEntries[0]?.user_name || 'No entries';
-      return `<section class="time-person-column"><h4>${escapeHtml(name)}</h4>${Array.from({ length: 24 }, (_, hour) => {
-        const found = userEntries.filter(entry => new Date(entry.started_at).getHours() === hour);
-        const taskItems = personIndex === 0 && !isHiddenDay(selected) ? dayTasks(selected).filter(task => Number((task.due_time || task.start_time || '12:00').slice(0, 2)) === hour) : [];
-        return `<div class="time-hour-row"><time>${String(hour).padStart(2, '0')}:00</time><span>${found.map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Untitled')} (${formatElapsed(entryDurationMs(entry))})</button>`).join('<br>')}${taskItems.map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</span></div>`;
-      }).join('')}</section>`;
+      const entries = isHiddenDay(date) ? [] : dayEntries(date);
+      const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+      const hours = entries.reduce((sum, entry) => sum + Math.max(0, Math.min(new Date(entry.ended_at || Date.now()), dayEnd) - Math.max(new Date(entry.started_at), dayStart)), 0) / 3600000;
+      const bars = entries.map(entry => {
+        const begins = Math.max(0, (new Date(entry.started_at) - dayStart) / 60000);
+        const ends = Math.min(1440, (new Date(entry.ended_at || Date.now()) - dayStart) / 60000);
+        return `<button class="time-month-bar" title="${escapeHtml(entry.title || 'Tracked time')} - ${escapeHtml(entry.user_name)}" style="--bar-start:${begins / 1440 * 100}%;--bar-width:${Math.max(0.8, (ends - begins) / 1440 * 100)}%;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"></button>`;
+      }).join('');
+      const scheduled = isHiddenDay(date) ? [] : dayTasks(date);
+      return `<article class="time-calendar-day ${isHiddenDay(date) ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
     }).join('');
   } else {
-    grid.className = 'time-calendar-grid week';
-    const activePeople = [...new Set(days.flatMap(date => isHiddenDay(date) ? [] : dayEntries(date).map(entry => entry.user_id)))];
-    grid.innerHTML = `<div class="time-week-head"><span>Hour</span>${days.map(date => `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('')}</div>` +
-      (activePeople.length ? activePeople : ['']).map((userId, personIndex) => {
-        const sample = timeEntries.find(entry => entry.user_id === userId);
-        return `<section class="time-week-person"><h4>${escapeHtml(sample?.user_name || 'No entries')}</h4>${Array.from({ length: 24 }, (_, hour) => `<div class="time-week-row"><time>${String(hour).padStart(2, '0')}:00</time>${days.map(date => {
-          const found = (isHiddenDay(date) ? [] : dayEntries(date)).filter(entry => entry.user_id === userId && new Date(entry.started_at).getHours() === hour);
-          const taskItems = personIndex === 0 && !isHiddenDay(date) ? dayTasks(date).filter(task => Number((task.due_time || task.start_time || '12:00').slice(0, 2)) === hour) : [];
-          return `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}">${found.map(entry => `<button class="time-calendar-entry" style="--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}">${escapeHtml(entry.title || 'Entry')} · ${formatElapsed(entryDurationMs(entry))}</button>`).join('<br>')}${taskItems.map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</span>`;
-        }).join('')}</div>`).join('')}</section>`;
-      }).join('');
+    grid.className = `time-calendar-grid timeline ${mode}`;
+    grid.innerHTML = renderTimeTimeline(days, isHiddenDay);
   }
+}
+
+function renderTimeTimeline(days, isHiddenDay) {
+  const columns = `repeat(${days.length}, minmax(130px, 1fr))`;
+  const dayColumns = days.map((date, index) => {
+    if (isHiddenDay(date)) return `<div class="time-timeline-day non-working-hidden" style="grid-column:${index + 2};grid-row:1"></div>`;
+    const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+    const entries = timeEntries.filter(entry => new Date(entry.started_at) < dayEnd && new Date(entry.ended_at || Date.now()) > dayStart).map(entry => {
+      const startAt = new Date(Math.max(new Date(entry.started_at).getTime(), dayStart.getTime()));
+      const endAt = new Date(Math.min(new Date(entry.ended_at || Date.now()).getTime(), dayEnd.getTime()));
+      const top = (startAt - dayStart) / 60000, duration = Math.max(12, (endAt - startAt) / 60000);
+      return `<button class="time-timeline-event" style="--event-top:${top}px;--event-height:${duration}px;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"><strong>${escapeHtml(entry.title || 'Tracked time')}</strong><small>${escapeHtml(entry.user_name)} - ${startAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} to ${endAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</small></button>`;
+    }).join('');
+    const scheduled = (document.getElementById('timeShowTaskSchedule').checked ? sortedTasks() : []).filter(task => (task.due_date || task.start_date) === date.toISOString().slice(0, 10)).map(task => {
+      const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
+      return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
+    }).join('');
+    return `<div class="time-timeline-day" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}</div>`;
+  }).join('');
+  const hours = Array.from({ length: 24 }, (_, hour) => `<span style="top:${hour * 60}px">${String(hour).padStart(2, '0')}:00</span>`).join('');
+  const headers = days.map((date, index) => `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}" style="grid-column:${index + 2};grid-row:1">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('');
+  return `<div class="time-timeline-header" style="grid-template-columns:55px ${columns}"><span style="grid-column:1">Time</span>${headers}</div><div class="time-timeline-body" style="grid-template-columns:55px ${columns}"><div class="time-timeline-hours">${hours}</div>${dayColumns}</div>`;
 }
 
 async function openTimeEntryForm(entry = null) {
@@ -2142,13 +2206,44 @@ async function openTimeEntryForm(entry = null) {
   } catch { /* Existing entry assignees remain available if member management is restricted. */ }
   form.elements.user_id.innerHTML = memberOptions.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
   form.elements.user_id.value = entry?.user_id || currentUser.id;
-  const assignments = form.elements.task_folder_ref;
-  assignments.innerHTML = '<option value="">No task or folder</option><optgroup label="Folders">' + [...folders]
-    .sort((a, b) => getFolderPath(a.id, folders).localeCompare(getFolderPath(b.id, folders)))
-    .map(folder => `<option value="folder:${escapeHtml(folder.id)}">${escapeHtml(getFolderPath(folder.id, folders))}</option>`).join('') + '</optgroup><optgroup label="Tasks">' + sortedTasks()
-    .map(task => `<option value="task:${escapeHtml(task.id)}">${escapeHtml(getFolderPath(task.folder_id, folders) || 'Unfiled')} / ${escapeHtml(task.title)}</option>`).join('') + '</optgroup>';
-  assignments.value = entry?.task_id ? `task:${entry.task_id}` : entry?.folder_id ? `folder:${entry.folder_id}` : '';
-  form.classList.remove('hidden');
+  const assignment = entry?.task_id ? `task:${entry.task_id}` : entry?.folder_id ? `folder:${entry.folder_id}` : '';
+  form.elements.task_folder_ref.value = assignment;
+  renderTimeAssignmentTree(assignment);
+  document.getElementById('timeEntryModalTitle').textContent = entry ? 'Edit time entry' : 'Add time entry';
+  document.getElementById('timeEntryModal').classList.remove('hidden');
+  requestAnimationFrame(() => { title.focus(); title.scrollIntoView({ block: 'center', behavior: 'smooth' }); });
+}
+
+function renderTimeAssignmentTree(selectedRef = '') {
+  const tree = document.getElementById('timeAssignmentTree');
+  const selected = String(selectedRef || '');
+  const currentName = selected.startsWith('task:') ? tasks.find(task => task.id === selected.slice(5))?.title
+    : selected.startsWith('folder:') ? getFolderPath(selected.slice(7), folders) : '';
+  document.getElementById('timeAssignmentButton').textContent = currentName || 'No task or folder';
+  const tasksByFolder = new Map();
+  sortedTasks().forEach(task => { const key = task.folder_id || ''; if (!tasksByFolder.has(key)) tasksByFolder.set(key, []); tasksByFolder.get(key).push(task); });
+  const renderTasks = (folderId, depth = 0) => (tasksByFolder.get(folderId || '') || []).map(task => `<div class="assignment-task-row" style="--tree-depth:${depth}"><span aria-hidden="true">↳</span><button type="button" class="time-assignment-option ${selected === `task:${task.id}` ? 'selected' : ''}" data-assignment-ref="task:${escapeHtml(task.id)}">${escapeHtml(task.title)}</button></div>`).join('');
+  const renderFolder = (folder, depth = 0) => {
+    const children = folders.filter(item => item.parent_id === folder.id).sort((a, b) => a.name.localeCompare(b.name));
+    const content = `${renderTasks(folder.id, depth + 1)}${children.map(child => renderFolder(child, depth + 1)).join('')}`;
+    return `<div class="assignment-folder-row" style="--tree-depth:${depth}"><button type="button" class="assignment-collapse" data-toggle-assignment-folder="${escapeHtml(folder.id)}" aria-expanded="true" aria-label="Collapse ${escapeHtml(folder.name)}">▾</button><button type="button" class="time-assignment-option ${selected === `folder:${folder.id}` ? 'selected' : ''}" data-assignment-ref="folder:${escapeHtml(folder.id)}">📁 ${escapeHtml(folder.name)}</button></div><div class="assignment-children" data-assignment-children="${escapeHtml(folder.id)}">${content}</div>`;
+  };
+  tree.innerHTML = `<button type="button" class="time-assignment-option ${!selected ? 'selected' : ''}" data-assignment-ref="">No task or folder</button>${renderTasks('', 0)}${folders.filter(folder => !folder.parent_id).sort((a, b) => a.name.localeCompare(b.name)).map(folder => renderFolder(folder)).join('')}`;
+}
+
+function handleTimeAssignmentSelection(event) {
+  const collapse = event.target.closest('[data-toggle-assignment-folder]');
+  if (collapse) {
+    const children = [...document.querySelectorAll('[data-assignment-children]')].find(item => item.dataset.assignmentChildren === collapse.dataset.toggleAssignmentFolder);
+    if (!children) return;
+    children.hidden = !children.hidden; collapse.textContent = children.hidden ? '▸' : '▾'; collapse.setAttribute('aria-expanded', String(!children.hidden));
+    return;
+  }
+  const option = event.target.closest('[data-assignment-ref]'); if (!option) return;
+  document.getElementById('timeEntryForm').elements.task_folder_ref.value = option.dataset.assignmentRef;
+  document.getElementById('timeAssignmentButton').textContent = option.textContent.trim().replace(/^↳\s*/, '');
+  document.getElementById('timeAssignmentTree').classList.add('hidden');
+  renderTimeAssignmentTree(option.dataset.assignmentRef);
 }
 
 async function saveTimeEntryForm(event) {
@@ -2166,8 +2261,9 @@ async function saveTimeEntryForm(event) {
   try {
     if (form.dataset.entryId) await api(`/api/time-entries/${encodeURIComponent(form.dataset.entryId)}`, { method: 'PUT', body: JSON.stringify(body) });
     else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify(body) });
-    form.classList.add('hidden');
+    document.getElementById('timeEntryModal').classList.add('hidden');
     form.reset();
+    await loadProjectWorkspace(currentProjectId, projectSelectionVersion, false);
     await loadTimeEntries();
   } catch (error) { alert(`Could not save entry: ${error.message}`); }
 }
@@ -2177,6 +2273,7 @@ async function toggleTimeTimer() {
   try {
     if (running) await api(`/api/time-entries/${encodeURIComponent(running.id)}`, { method: 'PUT', body: JSON.stringify({ ended_at: new Date().toISOString() }) });
     else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({ title: 'Tracked time', started_at: new Date().toISOString(), user_id: currentUser.id }) });
+    await loadProjectWorkspace(currentProjectId, projectSelectionVersion, false);
     await loadTimeEntries();
   } catch (error) { alert(`Timer action failed: ${error.message}`); }
 }
@@ -2189,8 +2286,24 @@ async function startTaskTimer(taskId) {
       title: task.title, task_id: task.id, folder_id: task.folder_id || '', user_id: currentUser.id,
       started_at: new Date().toISOString(), tags: ''
     }) });
+    await loadProjectWorkspace(currentProjectId, projectSelectionVersion, false);
     await loadTimeEntries();
+    taskModal.classList.add('hidden');
+    document.querySelector('.view-btn[data-view="time"]')?.click();
   } catch (error) { alert(`Could not start task timer: ${error.message}`); }
+}
+
+async function startFolderTimer(folderId) {
+  const folder = folders.find(item => item.id === folderId);
+  if (!folder || !hasProjectEditAccess()) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({
+      title: getFolderPath(folder.id, folders), folder_id: folder.id, user_id: currentUser.id,
+      started_at: new Date().toISOString(), tags: ''
+    }) });
+    folderModal.classList.add('hidden');
+    document.querySelector('.view-btn[data-view="time"]')?.click();
+  } catch (error) { alert(`Could not start folder timer: ${error.message}`); }
 }
 
 async function handleTimeEntryAction(event) {
@@ -2321,13 +2434,16 @@ function memberOptions(selected = '') {
 
 async function loadTimeBusinessData() {
   if (!currentProjectId || currentView !== 'time') return;
+  const projectId = currentProjectId;
   const requests = await Promise.allSettled([
-    api(`/api/projects/${encodeURIComponent(currentProjectId)}/billing`),
-    api(`/api/projects/${encodeURIComponent(currentProjectId)}/members`)
+    api(`/api/projects/${encodeURIComponent(projectId)}/billing`),
+    api(`/api/projects/${encodeURIComponent(projectId)}/members`),
+    api(`/api/projects/${encodeURIComponent(projectId)}/budgets`)
   ]);
-  if (currentView !== 'time') return;
+  if (currentProjectId !== projectId || currentView !== 'time') return;
   if (requests[0].status === 'fulfilled') timeBusiness = requests[0].value;
   if (requests[1].status === 'fulfilled') timeBusinessMembers = requests[1].value.filter(member => member.accessLevel !== 'none');
+  if (requests[2].status === 'fulfilled') timeBudgets = requests[2].value;
   renderBilling();
   renderPeopleSelects();
 }
@@ -2341,13 +2457,16 @@ function renderPeopleSelects() {
 
 function renderBilling() {
   const form = document.getElementById('billingSettingsForm');
+  form.hidden = !hasProjectEditAccess();
   form.elements.currency.value = timeBusiness.currency || 'USD';
   const expenseCurrency = document.querySelector('#expenseForm [name="currency"]');
   expenseCurrency.value = timeBusiness.currency || 'USD'; expenseCurrency.readOnly = true;
   form.querySelector('button[type="submit"]').disabled = !hasProjectEditAccess();
   document.getElementById('expenseForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  const billableMembers = timeMembers().filter(member => member.accessLevel !== 'view');
   const rateMap = new Map(timeBusiness.rates.map(rate => [rate.user_id, rate.hourly_rate]));
-  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${timeMembers().map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" max="1000000" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
+  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${billableMembers.map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" max="1000000" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
+  renderBudgets();
   const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(Number(amount) || 0);
   const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
   const selectedUser = document.getElementById('timeUserFilter').value, selectedTask = document.getElementById('timeTaskFilter').value;
@@ -2363,6 +2482,42 @@ function renderBilling() {
   const expenses = matchingExpenses.reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
   document.getElementById('billingSummary').innerHTML = `<p>Billable time: <strong>${money(billable)}</strong> · Expenses: <strong>${money(expenses)}</strong> · Total: <strong>${money(billable + expenses)}</strong></p>`;
   document.getElementById('expensesBody').innerHTML = matchingExpenses.map(expense => `<tr><td>${escapeHtml(expense.incurred_on)}</td><td>${escapeHtml(expense.person_name)}</td><td>${escapeHtml(expense.category)}</td><td>${escapeHtml(expense.description)}</td><td>${escapeHtml(new Intl.NumberFormat(undefined, { style: 'currency', currency: expense.currency || timeBusiness.currency }).format(Number(expense.amount)))}</td><td>${hasProjectEditAccess() ? `<button class="btn-secondary" data-delete-expense="${escapeHtml(expense.id)}">Delete</button>` : ''}</td></tr>`).join('');
+}
+
+function renderBudgets() {
+  const canEdit = hasProjectEditAccess(), currency = timeBusiness.currency || 'USD';
+  const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(amount) || 0);
+  const existing = new Map(timeBudgets.folders.map(item => [item.folder_id, item.budget_amount]));
+  const foldersWithBudget = [...folders].sort((a, b) => getFolderPath(a.id, folders).localeCompare(getFolderPath(b.id, folders)));
+  const form = document.getElementById('budgetForm');
+  form.elements.project_budget.value = Number(timeBudgets.project_budget || 0);
+  form.elements.project_budget.disabled = !canEdit;
+  form.querySelector('button[type="submit"]').disabled = !canEdit;
+  document.getElementById('folderBudgets').innerHTML = foldersWithBudget.map(folder => `<label>${escapeHtml(getFolderPath(folder.id, folders))} allocation <input type="number" min="0" max="1000000000" step="0.01" name="budget:${escapeHtml(folder.id)}" value="${escapeHtml(existing.get(folder.id) ?? 0)}" ${canEdit ? '' : 'disabled'}></label>`).join('');
+  const allocated = Number(timeBudgets.project_budget || 0);
+  const actual = timeBusiness.billedTime.reduce((sum, entry) => sum + Number(entry.amount || 0), 0) + timeBusiness.expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0);
+  const folderSpend = new Map(), folderById = new Map(folders.map(folder => [folder.id, folder]));
+  timeBusiness.billedTime.forEach(entry => {
+    let folderId = entry.folder_id;
+    while (folderId && folderById.has(folderId)) {
+      folderSpend.set(folderId, (folderSpend.get(folderId) || 0) + Number(entry.amount || 0));
+      folderId = folderById.get(folderId).parent_id;
+    }
+  });
+  document.getElementById('budgetSummary').innerHTML = `<p>Project budget ${money(allocated)} · Actuals ${money(actual)} · Remaining ${money(allocated - actual)}</p><ul>${foldersWithBudget.filter(folder => Number(existing.get(folder.id) || 0) > 0).map(folder => {
+    const budget = Number(existing.get(folder.id)), spent = folderSpend.get(folder.id) || 0;
+    return `<li>${escapeHtml(getFolderPath(folder.id, folders))}: ${money(spent)} of ${money(budget)} spent (${money(budget - spent)} remaining)</li>`;
+  }).join('')}</ul>`;
+}
+
+async function saveBudgets(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const foldersPayload = [...form.querySelectorAll('[name^="budget:"]')].map(input => ({ folder_id: input.name.slice(7), budget_amount: Number(input.value) }));
+  try {
+    await api(`/api/projects/${encodeURIComponent(currentProjectId)}/budgets`, { method: 'PUT', body: JSON.stringify({ project_budget: Number(form.elements.project_budget.value), folders: foldersPayload }) });
+    await loadTimeBusinessData();
+  } catch (error) { alert(`Could not save budgets: ${error.message}`); }
 }
 
 async function loadBilling() { await loadTimeBusinessData(); }
@@ -2461,13 +2616,103 @@ function exportTimeReportPdf() {
   popup.document.close();
 }
 
+async function registerPushServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  try { return await navigator.serviceWorker.register('/sw.js'); }
+  catch { return null; }
+}
+
+function decodePushKey(value) {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4));
+  return Uint8Array.from(raw, character => character.charCodeAt(0));
+}
+
+async function updatePushNotificationControls() {
+  const status = document.getElementById('pushNotificationStatus');
+  const enable = document.getElementById('enablePushNotifications'), disable = document.getElementById('disablePushNotifications');
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    status.textContent = 'Background push is not supported by this browser.'; enable.disabled = true; disable.classList.add('hidden'); return;
+  }
+  const registration = await registerPushServiceWorker();
+  if (!registration) { status.textContent = 'Could not register the notification worker.'; return; }
+  const subscription = await registration.pushManager.getSubscription();
+  enable.classList.toggle('hidden', Boolean(subscription)); disable.classList.toggle('hidden', !subscription);
+  status.textContent = subscription ? 'Push is enabled here. The Worker needs a VAPID sender to deliver background alerts.' : 'Push can be enabled when the Worker public key is configured.';
+}
+
+async function enablePushNotifications() {
+  const status = document.getElementById('pushNotificationStatus');
+  try {
+    if (!('Notification' in window) || !('PushManager' in window)) throw new Error('This browser does not support web push notifications.');
+    if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications in browser settings to continue.');
+    const { publicKey } = await api('/api/push/public-key');
+    if (!publicKey) throw new Error('The server needs its VAPID_PUBLIC_KEY configured before push can be enabled.');
+    const registration = await registerPushServiceWorker();
+    if (!registration) throw new Error('Could not register the notification worker.');
+    const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodePushKey(publicKey) });
+    await api('/api/push/subscriptions', { method: 'POST', body: JSON.stringify(subscription.toJSON()) });
+    status.textContent = 'Push subscription saved. The Worker still needs a VAPID sender to deliver background alerts.';
+    await updatePushNotificationControls();
+    await showDeviceNotification('Push notifications enabled', 'This device is ready to receive MyPlan notifications.');
+  } catch (error) { status.textContent = error.message; }
+}
+
+async function disablePushNotifications() {
+  const status = document.getElementById('pushNotificationStatus');
+  try {
+    const registration = await navigator.serviceWorker.ready, subscription = await registration.pushManager.getSubscription();
+    if (subscription) {
+      await api('/api/push/subscriptions', { method: 'DELETE', body: JSON.stringify({ endpoint: subscription.endpoint }) });
+      await subscription.unsubscribe();
+    }
+    status.textContent = 'Push was disabled on this device.';
+    await updatePushNotificationControls();
+  } catch (error) { status.textContent = `Could not disable push: ${error.message}`; }
+}
+
+async function showDeviceNotification(title, body) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    if (registration?.showNotification) await registration.showNotification(title, { body, icon: '/myplan-icon-180.png', badge: '/myplan-icon-180.png', tag: `myplan-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` });
+    else new Notification(title, { body });
+    playNotificationSound();
+  } catch { try { new Notification(title, { body }); playNotificationSound(); } catch { /* The browser may block notifications when the page is backgrounded. */ } }
+}
+
+function playNotificationSound() {
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return;
+    pomodoroAudioContext ||= new AudioContextClass();
+    const sound = () => {
+      const oscillator = pomodoroAudioContext.createOscillator(), gain = pomodoroAudioContext.createGain();
+      oscillator.connect(gain); gain.connect(pomodoroAudioContext.destination);
+      oscillator.frequency.value = 740; gain.gain.value = 0.12;
+      oscillator.start(); oscillator.stop(pomodoroAudioContext.currentTime + 0.25);
+    };
+    if (pomodoroAudioContext.state === 'suspended') pomodoroAudioContext.resume().then(sound).catch(() => {}); else sound();
+  } catch { /* Audio may be unavailable or blocked by the browser. */ }
+}
+
 async function enableDeviceReminders() {
+  if (localStorage.getItem('myplan_device_reminders_enabled') === 'true') {
+    localStorage.removeItem('myplan_device_reminders_enabled');
+    clearInterval(window.myPlanReminderInterval); window.myPlanReminderInterval = null;
+    document.getElementById('enableMobileReminders').textContent = 'Enable local reminders';
+    document.getElementById('deviceNotificationStatus').textContent = 'Local reminders are disabled on this device.';
+    return;
+  }
   if (!('Notification' in window)) { alert('This browser does not support device notifications.'); return; }
+  try { const AudioContextClass = window.AudioContext || window.webkitAudioContext; if (AudioContextClass) { pomodoroAudioContext ||= new AudioContextClass(); pomodoroAudioContext.resume().catch(() => {}); } } catch { }
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') { alert('Allow notifications in your browser settings to receive reminders.'); return; }
   localStorage.setItem('myplan_device_reminders_enabled', 'true');
-  document.getElementById('enableMobileReminders').textContent = 'Device reminders enabled';
+  document.getElementById('enableMobileReminders').textContent = 'Disable local reminders';
   if (!window.myPlanReminderInterval) window.myPlanReminderInterval = setInterval(checkDeviceReminders, 60000);
+  document.getElementById('deviceNotificationStatus').textContent = 'Local reminders are enabled on this device.';
+  await showDeviceNotification('MyPlan reminders enabled', 'You will be notified about tasks due soon and long-running timers while this app is open.');
   checkDeviceReminders();
 }
 
@@ -2481,7 +2726,7 @@ async function checkDeviceReminders() {
     const minutes = (due.getTime() - now.getTime()) / 60000;
     const key = `due:${projectToken}:${task.id}:${task.due_date}`;
     if (minutes >= 0 && minutes <= 15 && !notified[key]) {
-      new Notification('Task due soon', { body: `${task.title} is due ${task.due_time ? `at ${task.due_time}` : 'today'}.` });
+      showDeviceNotification('Task due soon', `${task.title} is due ${task.due_time ? `at ${task.due_time}` : 'today'}.`);
       notified[key] = now.toISOString();
     }
   });
@@ -2491,7 +2736,7 @@ async function checkDeviceReminders() {
     const elapsedHours = Math.floor((now.getTime() - Date.parse(entry.started_at)) / 3600000);
     const key = `timer:${entry.id}:${elapsedHours}`;
     if (elapsedHours >= 1 && !notified[key]) {
-      new Notification('Timer still running', { body: `${entry.title || 'Time entry'} has been running for ${elapsedHours} hour${elapsedHours === 1 ? '' : 's'}.` });
+      showDeviceNotification('Timer still running', `${entry.title || 'Time entry'} has been running for ${elapsedHours} hour${elapsedHours === 1 ? '' : 's'}.`);
       notified[key] = now.toISOString();
     }
   });
@@ -3927,7 +4172,7 @@ function renderBoardView() {
         </div>
         <div class="task-dates">
           ${displayTask.due_date ? `Due: ${escapeHtml(formatTaskDateAndTime(displayTask.due_date, displayTask.due_time))}` : 'No due date'}
-          ${task.planned_minutes != null ? ` · Planned ${escapeHtml(task.planned_minutes)} min` : ''}${Number(task.actual_seconds) > 0 ? ` · Tracked ${formatElapsed(Number(task.actual_seconds) * 1000)}` : ''}
+          ${task.planned_minutes != null ? ` · Planned ${escapeHtml(task.planned_minutes)} min` : ''}${Number(task.actual_seconds) > 0 ? ` · Tracked <span data-live-task-actual="${escapeHtml(task.id)}">${formatElapsed(liveTaskActualSeconds(task) * 1000)}</span>` : ''}
         </div>
         <div class="progress-bar-bg">
           <div class="progress-bar-fill" style="width: ${task.progress}%"></div>
@@ -4430,7 +4675,7 @@ function renderGanttView() {
       ? timeEntries.filter(entry => entry.task_id === task.id && (!selectedPerson || entry.user_id === selectedPerson)).reduce((sum, entry) => sum + entryDurationMs(entry), 0)
       : Number(task.actual_seconds || 0) * 1000;
     const trackedLabel = trackedMs > 0 && ganttShowTrackedTime ? `<small class="gantt-tracked-time">${formatElapsed(trackedMs)} / ${task.planned_minutes ? `${task.planned_minutes} min planned` : 'tracked'}</small>` : '';
-    sideCell.innerHTML = `<span>${escapeHtml(task.title)}</span>${trackedLabel}${hasProjectEditAccess() ? ` <button type="button" class="start-task-time" data-start-task-time="${escapeHtml(task.id)}" title="Start timer">▶</button>` : ''}`;
+    sideCell.innerHTML = `<span>${escapeHtml(task.title)}</span>${trackedLabel}`;
     sideCell.title = task.title;
     sideCell.addEventListener('click', () => {
       if (Date.now() - lastGanttDropAt >= 350) openTaskModal(task);
@@ -4619,7 +4864,7 @@ function openTaskModal(task = null, presetFolderId = '') {
   document.getElementById('taskTitle').value = task ? task.title : '';
   document.getElementById('taskPlannedMinutes').value = task?.planned_minutes ?? '';
   document.getElementById('taskWordCount').value = task?.word_count_target ?? '';
-  document.getElementById('taskActualTime').textContent = formatElapsed(Number(task?.actual_seconds || 0) * 1000);
+  document.getElementById('taskActualTime').textContent = formatElapsed(task ? liveTaskActualSeconds(task) * 1000 : 0);
   updateTaskTimeEstimate();
   document.getElementById('taskDesc').value = task ? task.description : '';
   document.getElementById('taskStatus').value = task ? task.status : 'todo';
@@ -4655,6 +4900,7 @@ function openTaskModal(task = null, presetFolderId = '') {
   } else {
     btnDelete.classList.add('hidden');
   }
+  document.getElementById('btnTrackTaskTime').hidden = !task || !hasProjectEditAccess();
 
   // Populate dependencies
   const depSelect = document.getElementById('taskDependencies');
@@ -4903,6 +5149,7 @@ function openFolderModal(folderToEdit = null, presetParentId = '') {
     document.getElementById('folderColor').value = folderToEdit.color || currentProject?.color || '#38d8aa';
     populateParentFolderDropdown(folderToEdit.parent_id, folderToEdit.id);
     document.getElementById('btnDeleteFolder').classList.remove('hidden');
+    document.getElementById('btnTrackFolderTime').hidden = !hasProjectEditAccess();
   } else {
     document.getElementById('folderModalTitle').textContent = 'New Folder / Subfolder';
     document.getElementById('folderId').value = '';
@@ -4916,6 +5163,7 @@ function openFolderModal(folderToEdit = null, presetParentId = '') {
     document.getElementById('folderColor').value = currentProject?.color || '#38d8aa';
     populateParentFolderDropdown(presetParentId);
     document.getElementById('btnDeleteFolder').classList.add('hidden');
+    document.getElementById('btnTrackFolderTime').hidden = true;
   }
   folderModal.classList.remove('hidden');
 }

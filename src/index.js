@@ -2400,6 +2400,9 @@ app.put('/api/projects/:id/members/:userId', async (c) => {
     INSERT OR REPLACE INTO project_members (project_id, user_id, access_level)
     VALUES (?, ?, ?)
   `).bind(projectId, targetUserId, access_level).run();
+  if (access_level === 'view' || access_level === 'none') {
+    await db.prepare('DELETE FROM project_member_rates WHERE project_id = ? AND user_id = ?').bind(projectId, targetUserId).run();
+  }
 
   return c.json({ success: true, projectId, targetUserId, access_level });
 });
@@ -2687,6 +2690,16 @@ app.get('/api/projects/:id/time-entries/running', async (c) => {
   return c.json(results || []);
 });
 
+app.get('/api/projects/:id/time-entries/running-tasks', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const projectId = c.req.param('id'), access = await getProjectAccessLevel(c.env.DB, projectId, user);
+  if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const { results } = await c.env.DB.prepare(`SELECT task_id, started_at FROM time_entries
+    WHERE project_id = ? AND task_id IS NOT NULL AND ended_at IS NULL`).bind(projectId).all();
+  return c.json(results || []);
+});
+
 app.post('/api/projects/:id/time-entries', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
@@ -2797,14 +2810,19 @@ app.get('/api/projects/:id/billing', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const canViewRates = ['edit', 'creator'].includes(access);
   const results = await db.batch([
     db.prepare('SELECT currency FROM project_billing_settings WHERE project_id = ?').bind(projectId),
-    db.prepare(`SELECT r.user_id, r.hourly_rate, u.name FROM project_member_rates r JOIN users u ON u.id = r.user_id WHERE r.project_id = ?`).bind(projectId),
+    db.prepare(`SELECT r.user_id, r.hourly_rate, u.name FROM project_member_rates r JOIN users u ON u.id = r.user_id
+      JOIN project_members pmem ON pmem.project_id = r.project_id AND pmem.user_id = r.user_id
+      WHERE r.project_id = ? AND pmem.access_level IN ('edit', 'creator')`).bind(projectId),
     db.prepare(`SELECT e.*, u.name AS person_name FROM project_expenses e JOIN users u ON u.id = e.user_id WHERE e.project_id = ? ORDER BY e.incurred_on DESC LIMIT 1000`).bind(projectId),
-    db.prepare(`SELECT te.*, pm.hourly_rate, CASE WHEN te.billable = 1 THEN MAX(0, julianday(COALESCE(te.ended_at, CURRENT_TIMESTAMP)) - julianday(te.started_at)) * 86400 / 3600 * COALESCE(pm.hourly_rate, 0) ELSE 0 END AS amount
-      FROM time_entries te LEFT JOIN project_member_rates pm ON pm.project_id = te.project_id AND pm.user_id = te.user_id WHERE te.project_id = ?`).bind(projectId)
+    db.prepare(`SELECT te.*, ${canViewRates ? 'pm.hourly_rate' : 'NULL AS hourly_rate'}, CASE WHEN ${canViewRates ? 'te.billable = 1' : '0'} THEN MAX(0, julianday(COALESCE(te.ended_at, CURRENT_TIMESTAMP)) - julianday(te.started_at)) * 86400 / 3600 * COALESCE(pm.hourly_rate, 0) ELSE 0 END AS amount
+      FROM time_entries te JOIN project_members pmem ON pmem.project_id = te.project_id AND pmem.user_id = te.user_id
+      LEFT JOIN project_member_rates pm ON pm.project_id = te.project_id AND pm.user_id = te.user_id AND pmem.access_level IN ('edit', 'creator')
+      WHERE te.project_id = ?`).bind(projectId)
   ]);
-  return c.json({ currency: results[0]?.results?.[0]?.currency || 'USD', rates: results[1]?.results || [], expenses: results[2]?.results || [], billedTime: results[3]?.results || [] });
+  return c.json({ currency: results[0]?.results?.[0]?.currency || 'USD', rates: canViewRates ? (results[1]?.results || []) : [], expenses: results[2]?.results || [], billedTime: results[3]?.results || [] });
 });
 
 app.put('/api/projects/:id/billing', async c => {
@@ -2820,18 +2838,95 @@ app.put('/api/projects/:id/billing', async c => {
   if (existingCurrency && existingCurrency.currency !== currency && await db.prepare('SELECT 1 FROM project_expenses WHERE project_id = ? LIMIT 1').bind(projectId).first()) {
     return c.json({ error: 'Project currency cannot be changed after expenses have been recorded.' }, 400);
   }
-  const members = await db.prepare("SELECT user_id FROM project_members WHERE project_id = ? AND access_level != 'none'").bind(projectId).all();
-  const memberIds = new Set((members.results || []).map(row => row.user_id));
+  const members = await db.prepare('SELECT user_id, access_level FROM project_members WHERE project_id = ?').bind(projectId).all();
+  const memberIds = new Set((members.results || []).filter(row => row.access_level !== 'none').map(row => row.user_id));
+  const billableMemberIds = new Set((members.results || []).filter(row => ['edit', 'creator'].includes(row.access_level)).map(row => row.user_id));
   const statements = [db.prepare(`INSERT INTO project_billing_settings (project_id, currency) VALUES (?, ?)
     ON CONFLICT(project_id) DO UPDATE SET currency = excluded.currency`).bind(projectId, currency)];
   for (const rate of body.rates) {
     const amount = Number(rate.hourly_rate);
-    if (!memberIds.has(rate.user_id) || !Number.isFinite(amount) || amount < 0 || amount > 1000000) return c.json({ error: 'Each rate must belong to a project member and be a valid non-negative amount.' }, 400);
+    if (!memberIds.has(rate.user_id) || !billableMemberIds.has(rate.user_id) || !Number.isFinite(amount) || amount < 0 || amount > 1000000) return c.json({ error: 'Rates may only be set for non-viewer project members and must be valid non-negative amounts.' }, 400);
     statements.push(db.prepare(`INSERT INTO project_member_rates (project_id, user_id, hourly_rate, updated_by, updated_at)
       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(project_id, user_id) DO UPDATE SET hourly_rate = excluded.hourly_rate, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
       .bind(projectId, rate.user_id, amount, user.id));
   }
+  for (const member of (members.results || []).filter(row => !billableMemberIds.has(row.user_id))) {
+    statements.push(db.prepare('DELETE FROM project_member_rates WHERE project_id = ? AND user_id = ?').bind(projectId, member.user_id));
+  }
   await db.batch(statements);
+  return c.json({ success: true });
+});
+
+app.get('/api/projects/:id/budgets', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const projectId = c.req.param('id'), db = c.env.DB;
+  const access = await getProjectAccessLevel(db, projectId, user);
+  if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const results = await db.batch([
+    db.prepare('SELECT budget_amount FROM project_budget_settings WHERE project_id = ?').bind(projectId),
+    db.prepare(`SELECT b.folder_id, b.budget_amount, f.name, f.parent_id FROM folder_budgets b
+      JOIN folders f ON f.id = b.folder_id WHERE b.project_id = ? ORDER BY f.name`).bind(projectId)
+  ]);
+  return c.json({ project_budget: results[0]?.results?.[0]?.budget_amount ?? 0, folders: results[1]?.results || [] });
+});
+
+app.put('/api/projects/:id/budgets', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const projectId = c.req.param('id'), db = c.env.DB;
+  const access = await getProjectAccessLevel(db, projectId, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
+  const body = await c.req.json().catch(() => null), projectBudget = Number(body?.project_budget);
+  if (!Number.isFinite(projectBudget) || projectBudget < 0 || projectBudget > 1000000000 || !Array.isArray(body?.folders) || body.folders.length > 500) {
+    return c.json({ error: 'Provide a non-negative project budget and up to 500 folder allocations.' }, 400);
+  }
+  const projectFolders = await db.prepare('SELECT id FROM folders WHERE project_id = ?').bind(projectId).all();
+  const folderIds = new Set((projectFolders.results || []).map(folder => folder.id));
+  const seen = new Set(), statements = [
+    db.prepare(`INSERT INTO project_budget_settings (project_id, budget_amount, updated_by, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(project_id) DO UPDATE SET budget_amount = excluded.budget_amount, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
+      .bind(projectId, projectBudget, user.id),
+    db.prepare('DELETE FROM folder_budgets WHERE project_id = ?').bind(projectId)
+  ];
+  for (const allocation of body.folders) {
+    const amount = Number(allocation.budget_amount);
+    if (!folderIds.has(allocation.folder_id) || seen.has(allocation.folder_id) || !Number.isFinite(amount) || amount < 0 || amount > 1000000000) {
+      return c.json({ error: 'Each folder allocation must have a unique project folder and a non-negative amount.' }, 400);
+    }
+    seen.add(allocation.folder_id);
+    statements.push(db.prepare(`INSERT INTO folder_budgets (project_id, folder_id, budget_amount, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`).bind(projectId, allocation.folder_id, amount, user.id));
+  }
+  await db.batch(statements);
+  return c.json({ success: true });
+});
+
+app.get('/api/push/public-key', async c => c.json({ publicKey: c.env.VAPID_PUBLIC_KEY || null }));
+
+app.post('/api/push/subscriptions', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => null), endpoint = body?.endpoint;
+  const p256dh = body?.keys?.p256dh, auth = body?.keys?.auth;
+  let validEndpoint = false;
+  try { validEndpoint = new URL(endpoint).protocol === 'https:'; } catch { }
+  if (!validEndpoint || typeof p256dh !== 'string' || p256dh.length > 256 || typeof auth !== 'string' || auth.length > 128) {
+    return c.json({ error: 'A valid HTTPS push subscription is required.' }, 400);
+  }
+  await c.env.DB.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+    auth = excluded.auth, user_agent = excluded.user_agent, updated_at = CURRENT_TIMESTAMP`)
+    .bind(crypto.randomUUID(), user.id, endpoint, p256dh, auth, sanitizeString(c.req.header('user-agent') || '', 300)).run();
+  return c.json({ success: true }, 201);
+});
+
+app.delete('/api/push/subscriptions', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.endpoint !== 'string') return c.json({ error: 'A subscription endpoint is required.' }, 400);
+  await c.env.DB.prepare('DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?').bind(user.id, body.endpoint).run();
   return c.json({ success: true });
 });
 
