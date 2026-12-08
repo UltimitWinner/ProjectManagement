@@ -2194,6 +2194,13 @@ function isDateWithinProjectBounds(dateValue) {
     && (!currentProject?.end_date || dateKey <= currentProject.end_date);
 }
 
+function getScheduledAssignmentsForCalendarDay(date) {
+  if (!document.getElementById('timeShowScheduledAssignments').checked) return [];
+  const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
+  const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+  return timeSchedule.filter(item => !item.completed_at && new Date(item.starts_at) < dayEnd && new Date(item.ends_at) > dayStart);
+}
+
 function shiftTimeCalendar(delta) {
   const input = document.getElementById('timeCalendarDate');
   const date = new Date(`${input.value || localDateString(new Date())}T12:00:00`);
@@ -2278,12 +2285,6 @@ function renderTimeCalendar() {
     if (date) { if (!tasksByDay.has(date)) tasksByDay.set(date, []); tasksByDay.get(date).push(task); }
   });
   const dayTasks = date => tasksByDay.get(localDateString(date)) || [];
-  const scheduledForDay = date => {
-    if (!document.getElementById('timeShowScheduledAssignments').checked) return [];
-    const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
-    const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
-    return timeSchedule.filter(item => !item.completed_at && new Date(item.starts_at) < dayEnd && new Date(item.ends_at) > dayStart);
-  };
   const scheduleTitle = item => item.title || item.task_title || item.folder_name || 'Scheduled time';
   const canCompleteSchedule = item => item.user_id === currentUser?.id || hasProjectEditAccess();
   const monthScheduleCard = item => `<div class="time-month-schedule" style="--folder-color:${escapeHtml(currentProject?.color || '#25c2fd')}"><strong title="${escapeHtml(scheduleTitle(item))}">${escapeHtml(scheduleTitle(item))}</strong><small>${escapeHtml(new Date(item.starts_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))} · ${escapeHtml(item.person_name)}${item.billable === 0 ? ' · Non-billable' : ''}</small>${canCompleteSchedule(item) ? `<button type="button" class="time-calendar-complete" data-complete-calendar-schedule="${escapeHtml(item.id)}">Complete &amp; add time</button>` : ''}</div>`;
@@ -2301,7 +2302,7 @@ function renderTimeCalendar() {
         return `<button class="time-month-bar" title="${escapeHtml(entry.title || 'Tracked time')} - ${escapeHtml(entry.user_name)}" style="--bar-start:${begins / 1440 * 100}%;--bar-width:${Math.max(0.8, (ends - begins) / 1440 * 100)}%;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"></button>`;
       }).join('');
       const scheduled = isHiddenDay(date) ? [] : dayTasks(date);
-      const scheduledAssignments = isHiddenDay(date) ? [] : scheduledForDay(date);
+      const scheduledAssignments = isHiddenDay(date) ? [] : getScheduledAssignmentsForCalendarDay(date);
       const scheduleCards = scheduledAssignments.slice(0, 2).map(monthScheduleCard).join('');
       const moreSchedules = scheduledAssignments.length > 2 ? `<small>+${scheduledAssignments.length - 2} more scheduled</small>` : '';
       return `<article class="time-calendar-day ${!inBounds ? 'calendar-out-of-bounds' : ''} ${isHiddenDay(date) && inBounds ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : !inBounds ? 'Outside project' : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}${scheduleCards}${moreSchedules}</article>`;
@@ -2324,7 +2325,7 @@ function renderTimeCalendar() {
   } else {
     grid.className = `time-calendar-grid timeline ${mode}`;
     grid.innerHTML = renderTimeTimeline(days, isHiddenDay, {
-      holidays, nonWorking, todayKey, isInBounds, scheduledForDay, scheduleTitle, canCompleteSchedule
+      holidays, nonWorking, todayKey, isInBounds, getScheduledAssignmentsForCalendarDay, scheduleTitle, canCompleteSchedule
     });
   }
 }
@@ -2354,7 +2355,7 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
       const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
       return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
     }).join('');
-    const scheduledAssignments = calendar.scheduledForDay(date).map(item => {
+    const scheduledAssignments = calendar.getScheduledAssignmentsForCalendarDay(date).map(item => {
       const startsAt = new Date(Math.max(new Date(item.starts_at).getTime(), dayStart.getTime()));
       const endsAt = new Date(Math.min(new Date(item.ends_at).getTime(), dayEnd.getTime()));
       const top = (startsAt - dayStart) / 60000, duration = Math.max(24, (endsAt - startsAt) / 60000);
