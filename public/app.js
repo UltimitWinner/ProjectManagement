@@ -13,7 +13,6 @@ let currentProject = null;
 let projectCalendarCache = null;
 let selectedStatsFolderId;
 let folders = []; // All folders & subfolders
-let collapsedFolderIds = new Set();
 let customFields = [];
 let tasks = [];
 let currentView = 'folder';
@@ -159,8 +158,6 @@ function setupEventListeners() {
   document.getElementById('timeCancelEntry').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryClose').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
-  document.getElementById('timeAssignmentButton').addEventListener('click', () => document.getElementById('timeAssignmentTree').classList.toggle('hidden'));
-  document.getElementById('timeAssignmentTree').addEventListener('click', handleTimeAssignmentSelection);
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
   document.getElementById('timePdfExport').addEventListener('click', exportTimeReportPdf);
@@ -173,7 +170,9 @@ function setupEventListeners() {
   document.getElementById('submitTimesheet').addEventListener('click', submitTimesheet);
   document.getElementById('timesheetsList').addEventListener('click', reviewTimesheet);
   document.getElementById('scheduleForm').addEventListener('submit', addScheduleAssignment);
-  document.getElementById('scheduleList').addEventListener('click', deleteScheduleAssignment);
+  document.getElementById('scheduleForm').elements.repeat_frequency.addEventListener('change', renderScheduleRepeatFields);
+  document.getElementById('scheduleCancelEdit').addEventListener('click', resetScheduleForm);
+  document.getElementById('scheduleList').addEventListener('click', handleScheduleListAction);
   document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
   document.getElementById('enableMobileReminders').addEventListener('click', enableDeviceReminders);
   if (localStorage.getItem('myplan_device_reminders_enabled') === 'true' && 'Notification' in window && Notification.permission === 'granted') {
@@ -342,19 +341,8 @@ function setupEventListeners() {
   document.getElementById('taskImportUpdateMatches').addEventListener('change', previewTaskImport);
   document.getElementById('exportGanttSvg').addEventListener('click', () => exportGanttSvg());
   document.getElementById('exportGanttPdf').addEventListener('click', () => exportGanttSvg('pdf'));
-  const ganttSidebar = document.getElementById('ganttSidebarCol');
   const ganttChart = document.getElementById('ganttChartArea');
-  ganttSidebar.addEventListener('click', event => {
-    const folderCell = event.target.closest('.gantt-folder-sidebar-cell');
-    if (folderCell) toggleGanttFolder(folderCell.dataset.folderId);
-  });
-  ganttSidebar.addEventListener('keydown', event => {
-    const folderCell = event.target.closest('.gantt-folder-sidebar-cell');
-    if (folderCell && ['Enter', ' '].includes(event.key)) {
-      event.preventDefault();
-      toggleGanttFolder(folderCell.dataset.folderId);
-    }
-  });
+  const ganttSidebar = document.getElementById('ganttSidebarCol');
   ganttSidebar.addEventListener('scroll', () => {
     if (ganttChart.scrollTop !== ganttSidebar.scrollTop) ganttChart.scrollTop = ganttSidebar.scrollTop;
   });
@@ -942,29 +930,6 @@ function saveListPreferences() {
   }
 }
 
-function collapsedFoldersKey() {
-  return `myplan_collapsed_folders_${currentProjectId || 'none'}`;
-}
-
-function loadCollapsedFolders() {
-  collapsedFolderIds = new Set();
-  try {
-    const saved = JSON.parse(localStorage.getItem(collapsedFoldersKey()) || '[]');
-    if (Array.isArray(saved)) collapsedFolderIds = new Set(saved.filter(id => typeof id === 'string'));
-  } catch {
-    // Keep all folders expanded if browser storage is unavailable or malformed.
-  }
-}
-
-function saveCollapsedFolders() {
-  if (!currentProjectId) return;
-  try {
-    localStorage.setItem(collapsedFoldersKey(), JSON.stringify([...collapsedFolderIds]));
-  } catch {
-    // The current session still uses the selected collapsed state if storage is unavailable.
-  }
-}
-
 function learningSuiteSyncMapKey(courseId, source = 'learning_suite') {
   return `myplan_${source}_sync_${currentProjectId || 'none'}_${String(courseId || 'unknown')}`;
 }
@@ -1220,12 +1185,11 @@ function getGanttPreferences() {
       rowHeight: Math.max(1, Math.min(80, Number(saved.rowHeight) || 42)),
       sidebarWidth: Math.max(180, Math.min(600, Number(saved.sidebarWidth) || 250)),
       sidebarHidden: Boolean(saved.sidebarHidden),
-      collapsedFolders: Array.isArray(saved.collapsedFolders) ? saved.collapsedFolders.filter(id => typeof id === 'string') : [],
       rangeStart: typeof saved.rangeStart === 'string' ? saved.rangeStart : '',
       rangeEnd: typeof saved.rangeEnd === 'string' ? saved.rangeEnd : '',
     };
   } catch {
-    return { dayWidth: 40, rowHeight: 42, sidebarWidth: 250, sidebarHidden: false, collapsedFolders: [], rangeStart: '', rangeEnd: '' };
+    return { dayWidth: 40, rowHeight: 42, sidebarWidth: 250, sidebarHidden: false, rangeStart: '', rangeEnd: '' };
   }
 }
 
@@ -1236,16 +1200,6 @@ function saveGanttPreferences(preferences) {
 function toggleGanttSidebar() {
   const preferences = getGanttPreferences();
   preferences.sidebarHidden = !preferences.sidebarHidden;
-  saveGanttPreferences(preferences);
-  renderGanttView();
-}
-
-function toggleGanttFolder(folderId) {
-  const preferences = getGanttPreferences();
-  const collapsed = new Set(preferences.collapsedFolders);
-  if (collapsed.has(folderId)) collapsed.delete(folderId);
-  else collapsed.add(folderId);
-  preferences.collapsedFolders = [...collapsed];
   saveGanttPreferences(preferences);
   renderGanttView();
 }
@@ -1791,7 +1745,6 @@ async function selectProject(id) {
   if (!currentProject) return;
   currentProjectAccess = currentProject.user_access_level || 'none';
   loadListPreferences();
-  loadCollapsedFolders();
 
   if (projectChanged) renderCurrentView();
 
@@ -2015,7 +1968,10 @@ function renderTimeEntries() {
   userFilter.innerHTML = '<option value="">All people</option>' + people.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
   userFilter.value = selectedUser;
   const selectedTask = taskFilter.value;
-  taskFilter.innerHTML = '<option value="">All tasks</option>' + sortedTasks().map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+  taskFilter.innerHTML = '<option value="">All tasks</option>' + sortedTasks().map(task => {
+    const path = task.folder_id ? getFolderPath(task.folder_id, folders) : 'Unfiled';
+    return `<option value="${escapeHtml(task.id)}">${escapeHtml(path)} / ${escapeHtml(task.title)}</option>`;
+  }).join('');
   taskFilter.value = selectedTask;
   const tagFilter = document.getElementById('timeTagFilter').value.trim().toLocaleLowerCase();
   const filtered = timeEntries.filter(entry => {
@@ -2208,44 +2164,35 @@ async function openTimeEntryForm(entry = null) {
   } catch { /* Existing entry assignees remain available if member management is restricted. */ }
   form.elements.user_id.innerHTML = memberOptions.map(([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join('');
   form.elements.user_id.value = entry?.user_id || currentUser.id;
+  form.elements.user_id.disabled = !hasProjectEditAccess();
   const assignment = entry?.task_id ? `task:${entry.task_id}` : entry?.folder_id ? `folder:${entry.folder_id}` : '';
   form.elements.task_folder_ref.value = assignment;
-  renderTimeAssignmentTree(assignment);
+  renderFolderTaskSelect(form.elements.task_folder_ref, assignment);
   document.getElementById('timeEntryModalTitle').textContent = entry ? 'Edit time entry' : 'Add time entry';
   document.getElementById('timeEntryModal').classList.remove('hidden');
   requestAnimationFrame(() => { title.focus(); title.scrollIntoView({ block: 'center', behavior: 'smooth' }); });
 }
 
-function renderTimeAssignmentTree(selectedRef = '') {
-  const tree = document.getElementById('timeAssignmentTree');
-  const selected = String(selectedRef || '');
-  const currentName = selected.startsWith('task:') ? tasks.find(task => task.id === selected.slice(5))?.title
-    : selected.startsWith('folder:') ? getFolderPath(selected.slice(7), folders) : '';
-  document.getElementById('timeAssignmentButton').textContent = currentName || 'No task or folder';
-  const tasksByFolder = new Map();
-  sortedTasks().forEach(task => { const key = task.folder_id || ''; if (!tasksByFolder.has(key)) tasksByFolder.set(key, []); tasksByFolder.get(key).push(task); });
-  const renderTasks = (folderId, depth = 0) => (tasksByFolder.get(folderId || '') || []).map(task => `<div class="assignment-task-row" style="--tree-depth:${depth}"><span aria-hidden="true">↳</span><button type="button" class="time-assignment-option ${selected === `task:${task.id}` ? 'selected' : ''}" data-assignment-ref="task:${escapeHtml(task.id)}">${escapeHtml(task.title)}</button></div>`).join('');
-  const renderFolder = (folder, depth = 0) => {
-    const children = folders.filter(item => item.parent_id === folder.id).sort((a, b) => a.name.localeCompare(b.name));
-    const content = `${renderTasks(folder.id, depth + 1)}${children.map(child => renderFolder(child, depth + 1)).join('')}`;
-    return `<div class="assignment-folder-row" style="--tree-depth:${depth}"><button type="button" class="assignment-collapse" data-toggle-assignment-folder="${escapeHtml(folder.id)}" aria-expanded="true" aria-label="Collapse ${escapeHtml(folder.name)}">▾</button><button type="button" class="time-assignment-option ${selected === `folder:${folder.id}` ? 'selected' : ''}" data-assignment-ref="folder:${escapeHtml(folder.id)}">📁 ${escapeHtml(folder.name)}</button></div><div class="assignment-children" data-assignment-children="${escapeHtml(folder.id)}">${content}</div>`;
-  };
-  tree.innerHTML = `<button type="button" class="time-assignment-option ${!selected ? 'selected' : ''}" data-assignment-ref="">No task or folder</button>${renderTasks('', 0)}${folders.filter(folder => !folder.parent_id).sort((a, b) => a.name.localeCompare(b.name)).map(folder => renderFolder(folder)).join('')}`;
+function folderTaskOptions(selected = '') {
+  const options = ['<option value="">No task or folder</option>'];
+  const folderOptions = [...folders].sort((a, b) => getFolderPath(a.id, folders).localeCompare(getFolderPath(b.id, folders)));
+  if (folderOptions.length) options.push('<optgroup label="Folders">', ...folderOptions.map(folder => `<option value="folder:${escapeHtml(folder.id)}">${escapeHtml(getFolderPath(folder.id, folders))}</option>`), '</optgroup>');
+  const taskOptions = [...sortedTasks()].sort((a, b) => {
+    const pathA = a.folder_id ? getFolderPath(a.folder_id, folders) : 'Unfiled';
+    const pathB = b.folder_id ? getFolderPath(b.folder_id, folders) : 'Unfiled';
+    return pathA.localeCompare(pathB) || a.title.localeCompare(b.title);
+  });
+  if (taskOptions.length) options.push('<optgroup label="Tasks">', ...taskOptions.map(task => {
+    const path = task.folder_id ? getFolderPath(task.folder_id, folders) : 'Unfiled';
+    return `<option value="task:${escapeHtml(task.id)}">${escapeHtml(path)} / ${escapeHtml(task.title)}</option>`;
+  }), '</optgroup>');
+  if (selected && !options.join('').includes(`value="${escapeHtml(selected)}"`)) options.push(`<option value="${escapeHtml(selected)}">${escapeHtml(selected)}</option>`);
+  return options.join('');
 }
 
-function handleTimeAssignmentSelection(event) {
-  const collapse = event.target.closest('[data-toggle-assignment-folder]');
-  if (collapse) {
-    const children = [...document.querySelectorAll('[data-assignment-children]')].find(item => item.dataset.assignmentChildren === collapse.dataset.toggleAssignmentFolder);
-    if (!children) return;
-    children.hidden = !children.hidden; collapse.textContent = children.hidden ? '▸' : '▾'; collapse.setAttribute('aria-expanded', String(!children.hidden));
-    return;
-  }
-  const option = event.target.closest('[data-assignment-ref]'); if (!option) return;
-  document.getElementById('timeEntryForm').elements.task_folder_ref.value = option.dataset.assignmentRef;
-  document.getElementById('timeAssignmentButton').textContent = option.textContent.trim().replace(/^↳\s*/, '');
-  document.getElementById('timeAssignmentTree').classList.add('hidden');
-  renderTimeAssignmentTree(option.dataset.assignmentRef);
+function renderFolderTaskSelect(select, selected = '') {
+  select.innerHTML = folderTaskOptions(selected);
+  select.value = selected;
 }
 
 async function saveTimeEntryForm(event) {
@@ -2455,8 +2402,8 @@ async function loadTimeBusinessData() {
 function renderPeopleSelects() {
   const options = memberOptions(currentUser?.id || '');
   document.querySelectorAll('#expenseForm select[name="user_id"], #scheduleForm select[name="user_id"]').forEach(select => { const previous = select.value; select.innerHTML = options; if (previous) select.value = previous; });
-  const taskSelect = document.querySelector('#scheduleForm select[name="task_id"]');
-  if (taskSelect) taskSelect.innerHTML = '<option value="">No task</option>' + sortedTasks().map(task => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('');
+  const scheduleAssignment = document.querySelector('#scheduleForm select[name="task_folder_ref"]');
+  if (scheduleAssignment) renderFolderTaskSelect(scheduleAssignment, scheduleAssignment.value);
 }
 
 function renderBilling() {
@@ -2508,6 +2455,7 @@ function renderBudgets() {
   const folderSpend = new Map(), folderById = new Map(folders.map(folder => [folder.id, folder]));
   timeBusiness.billedTime.forEach(entry => {
     let folderId = entry.folder_id;
+    // A child folder's actuals count against every ancestor allocation too.
     while (folderId && folderById.has(folderId)) {
       folderSpend.set(folderId, (folderSpend.get(folderId) || 0) + Number(entry.amount || 0));
       folderId = folderById.get(folderId).parent_id;
@@ -2566,7 +2514,7 @@ async function loadTimesheets() {
     timeSheets = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/timesheets?week=${encodeURIComponent(input.value)}`);
     const canReview = hasProjectEditAccess();
     document.getElementById('submitTimesheet').disabled = !currentUser || !input.value;
-    document.getElementById('timesheetsList').innerHTML = timeSheets.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Person</th><th>Hours</th><th>Status</th><th>Review</th></tr></thead><tbody>${timeSheets.map(sheet => `<tr><td>${escapeHtml(sheet.person_name)}</td><td>${(Number(sheet.seconds || 0) / 3600).toFixed(2)}</td><td>${escapeHtml(sheet.status)}</td><td>${sheet.status === 'submitted' && canReview ? `<button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="approved">Approve</button> <button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="rejected">Return</button>` : escapeHtml(sheet.reviewer_note || sheet.reviewer_name || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p>No timesheets submitted for this week.</p>';
+    document.getElementById('timesheetsList').innerHTML = timeSheets.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Person</th><th>Hours</th><th>Status</th><th>Review</th><th></th></tr></thead><tbody>${timeSheets.map(sheet => `<tr><td>${escapeHtml(sheet.person_name)}</td><td>${(Number(sheet.seconds || 0) / 3600).toFixed(2)}</td><td><strong>${escapeHtml(sheet.status === 'rejected' ? 'Returned' : sheet.status)}</strong>${sheet.status === 'rejected' && sheet.reviewer_note ? `<div class="form-hint">${escapeHtml(sheet.reviewer_note)}</div>` : ''}</td><td>${sheet.status === 'submitted' && canReview ? `<button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="approved">Approve</button> <button class="btn-secondary" data-review-sheet="${escapeHtml(sheet.id)}" data-status="rejected">Return</button>` : escapeHtml(sheet.reviewer_name || '')}</td><td>${canReview ? `<button class="btn-secondary" data-delete-sheet="${escapeHtml(sheet.id)}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p>No timesheets submitted for this week.</p>';
   } catch (error) { document.getElementById('timesheetsList').textContent = `Could not load timesheets: ${error.message}`; }
 }
 
@@ -2577,32 +2525,121 @@ async function submitTimesheet() {
 }
 
 async function reviewTimesheet(event) {
+  const removeButton = event.target.closest('[data-delete-sheet]');
+  if (removeButton) {
+    if (!confirm('Remove this timesheet? Its time entries will remain.')) return;
+    try { await api(`/api/timesheets/${encodeURIComponent(removeButton.dataset.deleteSheet)}`, { method: 'DELETE' }); await loadTimesheets(); }
+    catch (error) { alert(`Could not remove timesheet: ${error.message}`); }
+    return;
+  }
   const button = event.target.closest('[data-review-sheet]'); if (!button) return;
   const note = button.dataset.status === 'rejected' ? prompt('Optional note for the person:') : '';
-  try { await api(`/api/timesheets/${encodeURIComponent(button.dataset.reviewSheet)}/review`, { method: 'PUT', body: JSON.stringify({ status: button.dataset.status, note: note || '' }) }); await loadTimesheets(); }
+  try {
+    const result = await api(`/api/timesheets/${encodeURIComponent(button.dataset.reviewSheet)}/review`, { method: 'PUT', body: JSON.stringify({ status: button.dataset.status, note: note || '' }) });
+    await loadTimesheets();
+    if (button.dataset.status === 'rejected' && !result.notified) alert('Timesheet returned. No push device received the alert; the person can still see the returned status and note in Timesheets.');
+  }
   catch (error) { alert(`Could not review timesheet: ${error.message}`); }
 }
 
 async function loadSchedule() {
   if (!currentProjectId) return;
   renderPeopleSelects();
-  document.getElementById('scheduleForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  const scheduleForm = document.getElementById('scheduleForm');
+  scheduleForm.querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  scheduleForm.elements.assignment_id.disabled = false;
+  document.getElementById('scheduleCancelEdit').disabled = false;
   try {
     timeSchedule = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`);
-    document.getElementById('scheduleList').innerHTML = timeSchedule.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Starts</th><th>Ends</th><th>Person</th><th>Assignment</th><th>Notes</th><th></th></tr></thead><tbody>${timeSchedule.map(item => `<tr><td>${escapeHtml(new Date(item.starts_at).toLocaleString())}</td><td>${escapeHtml(new Date(item.ends_at).toLocaleString())}</td><td>${escapeHtml(item.person_name)}</td><td>${escapeHtml(item.task_title || item.title || 'Scheduled')}</td><td>${escapeHtml(item.notes)}</td><td>${hasProjectEditAccess() ? `<button class="btn-secondary" data-delete-schedule="${escapeHtml(item.id)}">Delete</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p>No scheduled assignments yet.</p>';
+    document.getElementById('scheduleList').innerHTML = timeSchedule.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Starts</th><th>Ends</th><th>Person</th><th>Assignment</th><th>Status</th><th>Actions</th></tr></thead><tbody>${timeSchedule.map(item => {
+      const assignedToViewer = item.user_id === currentUser?.id;
+      const assignment = item.task_title || item.folder_name || item.title || 'Scheduled';
+      const repeatLabel = item.series_id ? `<small>Repeats ${escapeHtml(item.repeat_frequency)} through ${escapeHtml(item.repeat_until || '')}</small>` : '';
+      return `<tr><td>${escapeHtml(new Date(item.starts_at).toLocaleString())}</td><td>${escapeHtml(new Date(item.ends_at).toLocaleString())}</td><td>${escapeHtml(item.person_name)}</td><td>${escapeHtml(assignment)}${repeatLabel}</td><td>${item.completed_at ? 'Completed' : 'Planned'}</td><td>${item.completed_at
+        ? `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-edit-scheduled-entry="${escapeHtml(item.time_entry_id)}">Edit time entry</button>` : ''}`
+        : `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-complete-schedule="${escapeHtml(item.id)}">Complete & add time</button>` : ''}${hasProjectEditAccess() ? ` <button class="btn-secondary" data-edit-schedule="${escapeHtml(item.id)}">Edit</button> <button class="btn-secondary" data-delete-schedule="${escapeHtml(item.id)}">Delete</button>` : ''}`}</td></tr>`;
+    }).join('')}</tbody></table></div>` : '<p>No scheduled assignments yet.</p>';
   } catch (error) { document.getElementById('scheduleList').textContent = `Could not load schedule: ${error.message}`; }
+}
+
+function renderScheduleRepeatFields() {
+  const form = document.getElementById('scheduleForm'), repeating = Boolean(form.elements.repeat_frequency.value) && !form.elements.assignment_id.value;
+  document.querySelectorAll('.schedule-repeat-detail').forEach(element => { element.hidden = !repeating; element.querySelector('input').disabled = !repeating; });
+  form.elements.repeat_until.required = repeating;
+  form.elements.repeat_frequency.disabled = Boolean(form.elements.assignment_id.value);
+}
+
+function resetScheduleForm() {
+  const form = document.getElementById('scheduleForm');
+  form.reset();
+  form.elements.assignment_id.value = '';
+  form.elements.repeat_interval.value = '1';
+  form.querySelector('button[type="submit"]').textContent = 'Add assignment';
+  document.getElementById('scheduleCancelEdit').hidden = true;
+  renderFolderTaskSelect(form.elements.task_folder_ref, '');
+  renderScheduleRepeatFields();
+  form.querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  document.getElementById('scheduleCancelEdit').disabled = false;
+}
+
+function editScheduleAssignment(id) {
+  const item = timeSchedule.find(assignment => assignment.id === id);
+  if (!item) return;
+  const form = document.getElementById('scheduleForm');
+  form.elements.assignment_id.value = item.id;
+  form.elements.user_id.value = item.user_id;
+  const assignmentRef = item.task_id ? `task:${item.task_id}` : item.folder_id ? `folder:${item.folder_id}` : '';
+  renderFolderTaskSelect(form.elements.task_folder_ref, assignmentRef);
+  form.elements.title.value = item.title || '';
+  form.elements.starts_at.value = toLocalDateTimeInput(item.starts_at);
+  form.elements.ends_at.value = toLocalDateTimeInput(item.ends_at);
+  form.elements.notes.value = item.notes || '';
+  form.elements.repeat_frequency.value = '';
+  form.querySelector('button[type="submit"]').textContent = 'Save assignment';
+  document.getElementById('scheduleCancelEdit').hidden = false;
+  renderScheduleRepeatFields();
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function addScheduleAssignment(event) {
   event.preventDefault(); const form = event.currentTarget, body = Object.fromEntries(new FormData(form));
+  const assignmentId = body.assignment_id;
+  delete body.assignment_id;
+  const assignmentRef = body.task_folder_ref || '';
+  body.task_id = assignmentRef.startsWith('task:') ? assignmentRef.slice(5) : '';
+  body.folder_id = assignmentRef.startsWith('folder:') ? assignmentRef.slice(7) : '';
+  delete body.task_folder_ref;
   body.starts_at = new Date(body.starts_at).toISOString(); body.ends_at = new Date(body.ends_at).toISOString();
-  try { await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`, { method: 'POST', body: JSON.stringify(body) }); form.reset(); await loadSchedule(); }
+  if (assignmentId) { delete body.repeat_frequency; delete body.repeat_interval; delete body.repeat_until; }
+  try {
+    if (assignmentId) await api(`/api/schedule/${encodeURIComponent(assignmentId)}`, { method: 'PUT', body: JSON.stringify(body) });
+    else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`, { method: 'POST', body: JSON.stringify(body) });
+    resetScheduleForm(); await loadSchedule();
+  }
   catch (error) { alert(`Could not add schedule assignment: ${error.message}`); }
 }
 
-async function deleteScheduleAssignment(event) {
-  const button = event.target.closest('[data-delete-schedule]'); if (!button) return;
-  try { await api(`/api/schedule/${encodeURIComponent(button.dataset.deleteSchedule)}`, { method: 'DELETE' }); await loadSchedule(); }
+async function handleScheduleListAction(event) {
+  const edit = event.target.closest('[data-edit-schedule]');
+  if (edit) { editScheduleAssignment(edit.dataset.editSchedule); return; }
+  const complete = event.target.closest('[data-complete-schedule]');
+  if (complete) {
+    try {
+      const result = await api(`/api/schedule/${encodeURIComponent(complete.dataset.completeSchedule)}/complete`, { method: 'POST' });
+      await loadTimeEntries(); await loadSchedule();
+      const entry = timeEntries.find(item => item.id === result.time_entry_id);
+      if (entry) openTimeEntryForm(entry);
+    } catch (error) { alert(`Could not complete scheduled time: ${error.message}`); }
+    return;
+  }
+  const editEntry = event.target.closest('[data-edit-scheduled-entry]');
+  if (editEntry) {
+    try { await loadTimeEntries(); const entry = timeEntries.find(item => item.id === editEntry.dataset.editScheduledEntry); if (entry) openTimeEntryForm(entry); }
+    catch (error) { alert(`Could not open the time entry: ${error.message}`); }
+    return;
+  }
+  const remove = event.target.closest('[data-delete-schedule]'); if (!remove) return;
+  try { await api(`/api/schedule/${encodeURIComponent(remove.dataset.deleteSchedule)}`, { method: 'DELETE' }); await loadSchedule(); }
   catch (error) { alert(`Could not delete assignment: ${error.message}`); }
 }
 
@@ -2648,7 +2685,7 @@ async function updatePushNotificationControls() {
   if (!registration) { status.textContent = 'Could not register the notification worker.'; return; }
   const subscription = await registration.pushManager.getSubscription();
   enable.classList.toggle('hidden', Boolean(subscription)); disable.classList.toggle('hidden', !subscription);
-  status.textContent = subscription ? 'Push is enabled here. The Worker needs a VAPID sender to deliver background alerts.' : 'Push can be enabled when the Worker public key is configured.';
+  status.textContent = subscription ? 'This device is subscribed for project alerts. The Worker must have both VAPID keys configured to deliver them.' : 'Enable push after the Worker public key is configured.';
 }
 
 async function enablePushNotifications() {
@@ -2662,7 +2699,7 @@ async function enablePushNotifications() {
     if (!registration) throw new Error('Could not register the notification worker.');
     const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodePushKey(publicKey) });
     await api('/api/push/subscriptions', { method: 'POST', body: JSON.stringify(subscription.toJSON()) });
-    status.textContent = 'Push subscription saved. The Worker still needs a VAPID sender to deliver background alerts.';
+    status.textContent = 'Push subscription saved. The Worker must have both VAPID keys configured to deliver alerts.';
     await updatePushNotificationControls();
     await showDeviceNotification('Push notifications enabled', 'This device is ready to receive MyPlan notifications.');
   } catch (error) { status.textContent = error.message; }
@@ -3722,9 +3759,6 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   node.innerHTML = `
     <div class="folder-header-row">
       <div class="folder-title-left">
-        <button class="btn-icon-subtle folder-collapse-toggle" type="button" aria-expanded="true" aria-controls="content-${escapeHtml(folder.id)}" aria-label="Collapse ${escapeHtml(folder.name)}" title="Collapse folder">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
-        </button>
         <span class="folder-icon">${folderIcon}</span>
         <strong>${escapeHtml(folder.name)}</strong>
         ${weightBadge}
@@ -3754,23 +3788,6 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   installFolderReorderHandlers(node.querySelector('.folder-header-row'), folder);
   const contentArea = node.querySelector('.folder-content-area');
   installTaskFolderDropTarget(contentArea, folder.id);
-  const collapseButton = node.querySelector('.folder-collapse-toggle');
-  const initiallyCollapsed = collapsedFolderIds.has(folder.id);
-  node.classList.toggle('collapsed', initiallyCollapsed);
-  collapseButton.setAttribute('aria-expanded', String(!initiallyCollapsed));
-  collapseButton.setAttribute('aria-label', `${initiallyCollapsed ? 'Expand' : 'Collapse'} ${folder.name}`);
-  collapseButton.title = `${initiallyCollapsed ? 'Expand' : 'Collapse'} folder`;
-  collapseButton.addEventListener('click', event => {
-    event.stopPropagation();
-    const collapsed = node.classList.toggle('collapsed');
-    if (collapsed) collapsedFolderIds.add(folder.id);
-    else collapsedFolderIds.delete(folder.id);
-    saveCollapsedFolders();
-    collapseButton.setAttribute('aria-expanded', String(!collapsed));
-    collapseButton.setAttribute('aria-label', `${collapsed ? 'Expand' : 'Collapse'} ${folder.name}`);
-    collapseButton.title = `${collapsed ? 'Expand' : 'Collapse'} folder`;
-  });
-
   // Render direct tasks inside this folder
   folderTasks.forEach(task => {
     const taskRow = createTaskTreeRow(task);
@@ -4524,17 +4541,7 @@ function renderGanttView() {
     })
     : ganttTasks;
   const storedGanttRows = buildGanttRows(visibleGanttTasks, folders);
-  const collapsedFolders = new Set(preferences.collapsedFolders);
-  const ganttRows = [];
-  let collapsedDepth = null;
-  for (const row of storedGanttRows) {
-    if (collapsedDepth !== null) {
-      if (row.type !== 'folder' || row.depth > collapsedDepth) continue;
-      collapsedDepth = null;
-    }
-    ganttRows.push(row);
-    if (row.type === 'folder' && collapsedFolders.has(row.folder.id)) collapsedDepth = row.depth;
-  }
+  const ganttRows = storedGanttRows;
   document.getElementById('excludeDoneTasksGantt').checked = excludeDoneFromList;
 
   sidebar.style.width = `${preferences.sidebarWidth}px`;
@@ -4620,10 +4627,6 @@ function renderGanttView() {
       const sideCell = document.createElement('div');
       sideCell.className = 'gantt-folder-sidebar-cell';
       sideCell.dataset.folderId = folder.id;
-      sideCell.tabIndex = 0;
-      sideCell.setAttribute('role', 'button');
-      sideCell.setAttribute('aria-expanded', String(!collapsedFolders.has(folder.id)));
-      sideCell.classList.toggle('collapsed', collapsedFolders.has(folder.id));
       sideCell.style.paddingLeft = `${Math.max(1, (12 + entry.depth * 12) * yScale)}px`;
       sideCell.style.height = `${rowHeight(entry)}px`;
       sideCell.style.flexBasis = `${rowHeight(entry)}px`;
@@ -4882,9 +4885,17 @@ function openTaskModal(task = null, presetFolderId = '') {
   document.getElementById('taskPriority').value = task ? task.priority : 'medium';
   document.getElementById('taskStartDate').value = task?.start_date || '';
   document.getElementById('taskDueDate').value = task?.due_date || '';
+  for (const inputId of ['taskStartDate', 'taskDueDate', 'taskRepeatUntil']) {
+    const input = document.getElementById(inputId);
+    if (currentProject?.start_date) input.min = currentProject.start_date; else input.removeAttribute('min');
+    if (currentProject?.end_date) input.max = currentProject.end_date; else input.removeAttribute('max');
+  }
   document.getElementById('taskStartTime').value = task?.start_time || '';
   document.getElementById('taskDueTime').value = task?.due_time || '';
   document.getElementById('taskOpenAt').value = task?.open_at || '';
+  const openAt = document.getElementById('taskOpenAt');
+  if (currentProject?.start_date) openAt.min = `${currentProject.start_date}T00:00`; else openAt.removeAttribute('min');
+  if (currentProject?.end_date) openAt.max = `${currentProject.end_date}T23:59`; else openAt.removeAttribute('max');
   document.getElementById('taskProgress').value = task?.progress || 0;
   document.getElementById('progressLabel').textContent = task?.progress || 0;
 
@@ -5496,6 +5507,8 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('editProjId').value = projectToEdit.id;
     document.getElementById('projName').value = projectToEdit.name;
     document.getElementById('projDesc').value = projectToEdit.description || '';
+    document.getElementById('projStartDate').value = projectToEdit.start_date || '';
+    document.getElementById('projEndDate').value = projectToEdit.end_date || '';
     document.getElementById('projColor').value = projectToEdit.color || '#38d8aa';
     document.getElementById('projDefaultView').value = projectToEdit.default_view || 'folder';
     document.getElementById('projGraded').checked = Boolean(projectToEdit.graded);
@@ -5507,6 +5520,8 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('editProjId').value = '';
     document.getElementById('projName').value = '';
     document.getElementById('projDesc').value = '';
+    document.getElementById('projStartDate').value = '';
+    document.getElementById('projEndDate').value = '';
     document.getElementById('projColor').value = '#38d8aa';
     document.getElementById('projDefaultView').value = 'folder';
     document.getElementById('projGraded').checked = false;
@@ -5535,6 +5550,9 @@ async function handleSaveProject(e) {
   const default_view = document.getElementById('projDefaultView').value;
   const graded = document.getElementById('projGraded').checked;
   const billing_enabled = document.getElementById('projBillingEnabled').checked;
+  const start_date = document.getElementById('projStartDate').value || null;
+  const end_date = document.getElementById('projEndDate').value || null;
+  if (start_date && end_date && end_date < start_date) { alert('Project end date must be on or after its start date.'); return; }
   const non_working_days = Array.from(document.querySelectorAll('.project-day-checkbox:checked')).map(input => Number(input.value));
   const holidays = [...projectHolidayDraft];
   const status_options = {
@@ -5547,7 +5565,7 @@ async function handleSaveProject(e) {
     if (id) {
       await api(`/api/projects/${id}`, {
         method: 'PUT',
-        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, non_working_days, holidays, status_options })
+        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, start_date, end_date, non_working_days, holidays, status_options })
       });
       if (makeDefault) await saveDefaultProjectPreference(id);
       else if (previousDefaultProjectId === id) await saveDefaultProjectPreference('');
@@ -5557,7 +5575,7 @@ async function handleSaveProject(e) {
     } else {
       const newProj = await api('/api/projects', {
         method: 'POST',
-        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, non_working_days, holidays, status_options })
+        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, start_date, end_date, non_working_days, holidays, status_options })
       });
       if (makeDefault) await saveDefaultProjectPreference(newProj.id);
       projectModal.classList.add('hidden');

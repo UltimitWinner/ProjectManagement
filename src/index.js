@@ -86,6 +86,121 @@ function sanitizeColor(input, fallback = '#38d8aa') {
   return typeof input === 'string' && /^#[\da-f]{3,8}$/i.test(input) ? input : fallback;
 }
 
+function normalizeProjectDateRange(startValue, endValue) {
+  const normalize = value => {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : undefined;
+  };
+  const startDate = normalize(startValue), endDate = normalize(endValue);
+  if (startDate === undefined || endDate === undefined) return { valid: false, error: 'Enter valid project start and end dates.' };
+  if (startDate && endDate && endDate < startDate) return { valid: false, error: 'Project end date must be on or after its start date.' };
+  return { valid: true, startDate, endDate };
+}
+
+function taskDateRangeError(task, project) {
+  const startDate = project?.start_date || null, endDate = project?.end_date || null;
+  if (!startDate && !endDate) return '';
+  for (const [label, value] of [['Start date', task.start_date], ['Due date', task.due_date], ['Repeat end date', task.repeat_until]]) {
+    if (!value) continue;
+    if ((startDate && value < startDate) || (endDate && value > endDate)) {
+      return `${label} must fall within the project date range${startDate ? ` starting ${startDate}` : ''}${endDate ? ` through ${endDate}` : ''}.`;
+    }
+  }
+  if (task.open_at) {
+    const date = String(task.open_at).slice(0, 10);
+    if ((startDate && date < startDate) || (endDate && date > endDate)) return 'Task open date must fall within the project date range.';
+  }
+  return '';
+}
+
+const encodeBase64Url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+const decodeBase64Url = value => {
+  const normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(normalized + '='.repeat((4 - normalized.length % 4) % 4)), char => char.charCodeAt(0));
+};
+const joinBytes = (...parts) => {
+  const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
+  let offset = 0;
+  for (const part of parts) { result.set(part, offset); offset += part.length; }
+  return result;
+};
+
+async function hmacSha256(keyBytes, value) {
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, value));
+}
+
+async function sendWebPush(env, subscription, payload) {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return false;
+  const publicKey = decodeBase64Url(env.VAPID_PUBLIC_KEY);
+  const privateD = decodeBase64Url(env.VAPID_PRIVATE_KEY);
+  const clientKey = decodeBase64Url(subscription.p256dh), authSecret = decodeBase64Url(subscription.auth);
+  if (publicKey.length !== 65 || privateD.length !== 32 || clientKey.length !== 65 || authSecret.length !== 16) return false;
+
+  const endpoint = new URL(subscription.endpoint);
+  const jwtHeader = encodeBase64Url(new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const jwtPayload = encodeBase64Url(new TextEncoder().encode(JSON.stringify({ aud: endpoint.origin, exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60, sub: env.VAPID_SUBJECT || 'mailto:admin@myplan.app' })));
+  const unsignedJwt = `${jwtHeader}.${jwtPayload}`;
+  const vapidKey = await crypto.subtle.importKey('jwk', {
+    kty: 'EC', crv: 'P-256', x: encodeBase64Url(publicKey.slice(1, 33)), y: encodeBase64Url(publicKey.slice(33, 65)), d: encodeBase64Url(privateD),
+    ext: true, key_ops: ['sign']
+  }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, vapidKey, new TextEncoder().encode(unsignedJwt));
+  const token = `${unsignedJwt}.${encodeBase64Url(signature)}`;
+
+  // Web Push encrypts each message with a fresh ECDH key and the subscription's auth secret.
+  const clientPublicKey = await crypto.subtle.importKey('raw', clientKey, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const serverKeyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const serverPublicKey = new Uint8Array(await crypto.subtle.exportKey('raw', serverKeyPair.publicKey));
+  const sharedSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: clientPublicKey }, serverKeyPair.privateKey, 256));
+  const authPrk = await hmacSha256(authSecret, sharedSecret);
+  const info = joinBytes(new TextEncoder().encode('WebPush: info\0'), clientKey, serverPublicKey);
+  const inputKeyMaterial = await hmacSha256(authPrk, joinBytes(info, Uint8Array.of(1)));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const contentPrk = await hmacSha256(salt, inputKeyMaterial);
+  const contentKey = (await hmacSha256(contentPrk, joinBytes(new TextEncoder().encode('Content-Encoding: aes128gcm\0'), Uint8Array.of(1)))).slice(0, 16);
+  const nonce = (await hmacSha256(contentPrk, joinBytes(new TextEncoder().encode('Content-Encoding: nonce\0'), Uint8Array.of(1)))).slice(0, 12);
+  const aesKey = await crypto.subtle.importKey('raw', contentKey, 'AES-GCM', false, ['encrypt']);
+  const plaintext = joinBytes(new TextEncoder().encode(JSON.stringify(payload)), Uint8Array.of(2));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, plaintext));
+  const recordHeader = new Uint8Array(86);
+  recordHeader.set(salt, 0);
+  new DataView(recordHeader.buffer).setUint32(16, 4096, false);
+  recordHeader[20] = serverPublicKey.length;
+  recordHeader.set(serverPublicKey, 21);
+  const response = await fetch(subscription.endpoint, {
+    method: 'POST', headers: {
+      Authorization: `vapid t=${token}, k=${env.VAPID_PUBLIC_KEY}`,
+      'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '86400'
+    }, body: joinBytes(recordHeader, ciphertext)
+  });
+  if ([404, 410].includes(response.status)) {
+    const error = new Error('Push subscription expired'); error.status = response.status; throw error;
+  }
+  return response.status === 201 || response.ok;
+}
+
+async function notifyUserByPush(env, db, userId, payload) {
+  const { results = [] } = await db.prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 20').bind(userId).all();
+  const stale = [];
+  let delivered = 0;
+  await Promise.all(results.map(async subscription => {
+    try {
+      if (await sendWebPush(env, subscription, payload)) delivered += 1;
+    } catch (error) {
+      if ([404, 410].includes(error?.status)) stale.push(subscription.id);
+    }
+  }));
+  if (stale.length) {
+    const placeholders = stale.map(() => '?').join(',');
+    await db.prepare(`DELETE FROM push_subscriptions WHERE id IN (${placeholders})`).bind(...stale).run();
+  }
+  return delivered;
+}
+
 function normalizeCalendarDays(value, fallback = [0, 6]) {
   if (!Array.isArray(value)) return fallback;
   return [...new Set(value.map(Number).filter(day => Number.isInteger(day) && day >= 0 && day <= 6))];
@@ -1035,6 +1150,8 @@ async function initializeTables(db) {
     ['projects', 'status_options_json', `TEXT NOT NULL DEFAULT '{"todo":["To do"],"in_progress":["Doing"],"done":["Finished"]}'`],
     ['projects', 'graded', 'INTEGER NOT NULL DEFAULT 0'],
     ['projects', 'billing_enabled', 'INTEGER NOT NULL DEFAULT 0'],
+    ['projects', 'start_date', 'TEXT DEFAULT NULL'],
+    ['projects', 'end_date', 'TEXT DEFAULT NULL'],
     ['folders', 'drop_lowest_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'drop_highest_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'grade_enabled', 'INTEGER NOT NULL DEFAULT 0'],
@@ -2117,6 +2234,8 @@ app.post('/api/projects', async (c) => {
   const default_view = ['board', 'list', 'gantt', 'folder'].includes(body.default_view) ? body.default_view : 'folder';
   const nonWorkingDays = normalizeCalendarDays(body.non_working_days, [0, 6]);
   const holidays = normalizeHolidayDates(body.holidays, []);
+  const projectDates = normalizeProjectDateRange(body.start_date, body.end_date);
+  if (!projectDates.valid) return c.json({ error: projectDates.error }, 400);
   const statusOptions = body.status_options === undefined
     ? { todo: ['To do'], in_progress: ['Doing'], done: ['Finished'] }
     : normalizeStatusOptions(body.status_options);
@@ -2125,12 +2244,12 @@ app.post('/api/projects', async (c) => {
   const billingEnabled = body.billing_enabled === true || body.billing_enabled === 1 || body.billing_enabled === '1' || body.billing_enabled === 'true' ? 1 : 0;
 
   await db.batch([
-    db.prepare('INSERT INTO projects (id, name, description, color, default_view, non_working_days_json, holidays_json, status_options_json, graded, billing_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(id, name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(statusOptions), graded, billingEnabled),
+    db.prepare('INSERT INTO projects (id, name, description, color, default_view, non_working_days_json, holidays_json, status_options_json, graded, billing_enabled, start_date, end_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(statusOptions), graded, billingEnabled, projectDates.startDate, projectDates.endDate),
     db.prepare('INSERT INTO project_members (project_id, user_id, access_level) VALUES (?, ?, ?)').bind(id, user.id, 'creator')
   ]);
 
-  return c.json({ id, name, description, color, default_view, graded, billing_enabled: billingEnabled, non_working_days_json: JSON.stringify(nonWorkingDays), holidays_json: JSON.stringify(holidays), status_options_json: JSON.stringify(statusOptions), user_access_level: 'creator' }, 201);
+  return c.json({ id, name, description, color, default_view, graded, billing_enabled: billingEnabled, start_date: projectDates.startDate, end_date: projectDates.endDate, non_working_days_json: JSON.stringify(nonWorkingDays), holidays_json: JSON.stringify(holidays), status_options_json: JSON.stringify(statusOptions), user_access_level: 'creator' }, 201);
 });
 
 app.get('/api/projects/:id', async (c) => {
@@ -2228,7 +2347,7 @@ app.put('/api/projects/:id', async (c) => {
   const description = sanitizeString(body.description || '', 500);
   const color = sanitizeColor(body.color);
   const default_view = ['board', 'list', 'gantt', 'folder'].includes(body.default_view) ? body.default_view : 'folder';
-  const existingProject = await db.prepare('SELECT non_working_days_json, holidays_json, status_options_json, graded, billing_enabled FROM projects WHERE id = ?').bind(id).first();
+  const existingProject = await db.prepare('SELECT non_working_days_json, holidays_json, status_options_json, graded, billing_enabled, start_date, end_date FROM projects WHERE id = ?').bind(id).first();
   if (!existingProject) return c.json({ error: 'Project not found' }, 404);
   let existingDays = [0, 6];
   let existingHolidays = [];
@@ -2236,6 +2355,15 @@ app.put('/api/projects/:id', async (c) => {
   try { existingHolidays = JSON.parse(existingProject.holidays_json || '[]'); } catch { }
   const nonWorkingDays = normalizeCalendarDays(body.non_working_days, existingDays);
   const holidays = normalizeHolidayDates(body.holidays, existingHolidays);
+  const projectDates = normalizeProjectDateRange(body.start_date === undefined ? existingProject.start_date : body.start_date, body.end_date === undefined ? existingProject.end_date : body.end_date);
+  if (!projectDates.valid) return c.json({ error: projectDates.error }, 400);
+  const outOfRangeTask = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND (
+    (? IS NOT NULL AND (start_date < ? OR due_date < ? OR repeat_until < ? OR substr(open_at, 1, 10) < ?)) OR
+    (? IS NOT NULL AND (start_date > ? OR due_date > ? OR repeat_until > ? OR substr(open_at, 1, 10) > ?))
+  ) LIMIT 1`).bind(id,
+    projectDates.startDate, projectDates.startDate, projectDates.startDate, projectDates.startDate, projectDates.startDate,
+    projectDates.endDate, projectDates.endDate, projectDates.endDate, projectDates.endDate, projectDates.endDate).first();
+  if (outOfRangeTask) return c.json({ error: 'Adjust or clear task dates outside the new project date range before saving it.' }, 400);
   let existingStatusOptions;
   try { existingStatusOptions = JSON.parse(existingProject.status_options_json || '{"todo":[],"in_progress":[],"done":[]}'); } catch { existingStatusOptions = { todo: [], in_progress: [], done: [] }; }
   const cleanedStatusOptions = normalizeStatusOptions(body.status_options === undefined ? existingStatusOptions : body.status_options);
@@ -2250,9 +2378,9 @@ app.put('/api/projects/:id', async (c) => {
     : body.billing_enabled === true || body.billing_enabled === 1 || body.billing_enabled === '1' || body.billing_enabled === 'true' ? 1 : 0;
 
   await db.prepare(`UPDATE projects
-    SET name = ?, description = ?, color = ?, default_view = ?, non_working_days_json = ?, holidays_json = ?, status_options_json = ?, graded = ?, billing_enabled = ?
+    SET name = ?, description = ?, color = ?, default_view = ?, non_working_days_json = ?, holidays_json = ?, status_options_json = ?, graded = ?, billing_enabled = ?, start_date = ?, end_date = ?
     WHERE id = ?`).bind(
-    name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(cleanedStatusOptions), graded, billingEnabled, id
+    name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(cleanedStatusOptions), graded, billingEnabled, projectDates.startDate, projectDates.endDate, id
   ).run();
   return c.json({ success: true });
 });
@@ -2775,12 +2903,14 @@ app.put('/api/time-entries/:id', async (c) => {
   const entry = await db.prepare('SELECT * FROM time_entries WHERE id = ?').bind(id).first();
   if (!entry) return c.json({ error: 'Time entry not found' }, 404);
   const access = await getProjectAccessLevel(db, entry.project_id, user);
-  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  const canEditAnyEntry = verifyProjectPermission(access, 'edit');
+  if (!canEditAnyEntry && (entry.user_id !== user.id || !verifyProjectPermission(access, 'view'))) return c.json({ error: 'You can only edit your own time entries.' }, 403);
   const body = await c.req.json().catch(() => null);
   const startedAt = Date.parse(body?.started_at || entry.started_at);
   const endedAt = body?.ended_at == null ? null : Date.parse(body.ended_at);
   if (!Number.isFinite(startedAt) || (endedAt !== null && (!Number.isFinite(endedAt) || endedAt < startedAt))) return c.json({ error: 'Valid start and end times are required' }, 400);
   const userId = body.user_id || entry.user_id;
+  if (!canEditAnyEntry && userId !== user.id) return c.json({ error: 'You can only assign your own time entries.' }, 403);
   if (!await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(entry.project_id, userId).first()) return c.json({ error: 'User is not a project member' }, 400);
   if (endedAt === null && await db.prepare('SELECT 1 FROM time_entries WHERE project_id = ? AND user_id = ? AND ended_at IS NULL AND id != ? LIMIT 1').bind(entry.project_id, userId, id).first()) {
     return c.json({ error: 'This person already has a running timer in this project' }, 409);
@@ -3015,13 +3145,30 @@ app.put('/api/timesheets/:id/review', async c => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const db = c.env.DB, id = c.req.param('id'), body = await c.req.json().catch(() => null);
-  const sheet = await db.prepare('SELECT project_id FROM project_timesheets WHERE id = ?').bind(id).first();
+  const sheet = await db.prepare('SELECT project_id, user_id, week_start FROM project_timesheets WHERE id = ?').bind(id).first();
   if (!sheet) return c.json({ error: 'Timesheet not found' }, 404);
   const access = await getProjectAccessLevel(db, sheet.project_id, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
   if (!['approved', 'rejected'].includes(body?.status)) return c.json({ error: 'Choose approved or rejected.' }, 400);
   await db.prepare(`UPDATE project_timesheets SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP, reviewer_note = ? WHERE id = ?`)
     .bind(body.status, user.id, sanitizeString(body.note || '', 1000), id).run();
+  const note = sanitizeString(body.note || '', 400);
+  const notified = body.status === 'rejected' ? await notifyUserByPush(c.env, db, sheet.user_id, {
+    title: 'Timesheet returned', body: `Your week starting ${sheet.week_start} needs changes.${note ? ` ${note}` : ''}`,
+    url: '/', tag: `timesheet-${id}`
+  }) : 0;
+  return c.json({ success: true, notified });
+});
+
+app.delete('/api/timesheets/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, id = c.req.param('id');
+  const sheet = await db.prepare('SELECT project_id FROM project_timesheets WHERE id = ?').bind(id).first();
+  if (!sheet) return c.json({ error: 'Timesheet not found' }, 404);
+  const access = await getProjectAccessLevel(db, sheet.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires editor or owner access to remove timesheets.' }, 403);
+  await db.prepare('DELETE FROM project_timesheets WHERE id = ?').bind(id).run();
   return c.json({ success: true });
 });
 
@@ -3030,8 +3177,8 @@ app.get('/api/projects/:id/schedule', async c => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const projectId = c.req.param('id'), access = await getProjectAccessLevel(c.env.DB, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
-  const { results } = await c.env.DB.prepare(`SELECT a.*, u.name AS person_name, t.title AS task_title
-    FROM project_schedule_assignments a JOIN users u ON u.id = a.user_id LEFT JOIN tasks t ON t.id = a.task_id
+  const { results } = await c.env.DB.prepare(`SELECT a.*, u.name AS person_name, t.title AS task_title, f.name AS folder_name
+    FROM project_schedule_assignments a JOIN users u ON u.id = a.user_id LEFT JOIN tasks t ON t.id = a.task_id LEFT JOIN folders f ON f.id = a.folder_id
     WHERE a.project_id = ? ORDER BY a.starts_at LIMIT 2000`).bind(projectId).all();
   return c.json(results || []);
 });
@@ -3044,12 +3191,109 @@ app.post('/api/projects/:id/schedule', async c => {
   const body = await c.req.json().catch(() => null), start = Date.parse(body?.starts_at), end = Date.parse(body?.ends_at);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return c.json({ error: 'Schedule needs a valid start and end time.' }, 400);
   if (!await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(projectId, body.user_id).first()) return c.json({ error: 'Person must be a project member.' }, 400);
-  if (body.task_id && !await db.prepare('SELECT 1 FROM tasks WHERE id = ? AND project_id = ?').bind(body.task_id, projectId).first()) return c.json({ error: 'Task must belong to this project.' }, 400);
-  const id = crypto.randomUUID();
-  await db.prepare(`INSERT INTO project_schedule_assignments (id, project_id, user_id, task_id, title, starts_at, ends_at, notes, created_by, updated_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .bind(id, projectId, body.user_id, body.task_id || null, sanitizeString(body.title || '', 200), new Date(start).toISOString(), new Date(end).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id).run();
-  return c.json({ id }, 201);
+  const taskId = body.task_id || null;
+  let folderId = body.folder_id || null;
+  if (taskId) {
+    const task = await db.prepare('SELECT folder_id FROM tasks WHERE id = ? AND project_id = ?').bind(taskId, projectId).first();
+    if (!task) return c.json({ error: 'Task must belong to this project.' }, 400);
+    if (folderId && folderId !== task.folder_id) return c.json({ error: 'Choose either a task or one of its folders.' }, 400);
+    folderId = task.folder_id || null;
+  }
+  if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, projectId).first()) return c.json({ error: 'Folder must belong to this project.' }, 400);
+  const project = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+  const firstDay = new Date(start).toISOString().slice(0, 10), lastDay = new Date(end).toISOString().slice(0, 10);
+  if ((project.start_date && firstDay < project.start_date) || (project.end_date && lastDay > project.end_date)) return c.json({ error: 'Schedule dates must fall within the project date range.' }, 400);
+  const frequency = body.repeat_frequency || '';
+  const interval = Number(body.repeat_interval || 1);
+  const until = body.repeat_until || '';
+  const repeatEndDate = normalizeProjectDateRange(until, until);
+  if (frequency && !['daily', 'weekly', 'monthly', 'yearly'].includes(frequency)) return c.json({ error: 'Choose a valid repeat frequency.' }, 400);
+  if (frequency && (!Number.isInteger(interval) || interval < 1 || interval > 999 || !repeatEndDate.valid || !until || until < firstDay
+    || (project.start_date && until < project.start_date) || (project.end_date && until > project.end_date))) return c.json({ error: 'Choose a valid repeat interval and an end date within the project range.' }, 400);
+  const occurrences = [start];
+  if (frequency) {
+    const base = new Date(start);
+    // Materialize each occurrence as its own editable row; only completion creates billable/reportable time.
+    for (let index = 1; index <= 500; index += 1) {
+      const next = new Date(base);
+      if (frequency === 'daily') next.setUTCDate(next.getUTCDate() + index * interval);
+      if (frequency === 'weekly') next.setUTCDate(next.getUTCDate() + index * interval * 7);
+      if (frequency === 'monthly' || frequency === 'yearly') {
+        const targetMonth = base.getUTCMonth() + (frequency === 'monthly' ? index * interval : 0);
+        const targetYear = base.getUTCFullYear() + (frequency === 'yearly' ? index * interval : Math.floor(targetMonth / 12));
+        const month = ((targetMonth % 12) + 12) % 12;
+        const lastDay = new Date(Date.UTC(targetYear, month + 1, 0)).getUTCDate();
+        next.setUTCFullYear(targetYear, month, Math.min(base.getUTCDate(), lastDay));
+      }
+      if (next.toISOString().slice(0, 10) > until) break;
+      if (project.end_date && new Date(next.getTime() + (end - start)).toISOString().slice(0, 10) > project.end_date) return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
+      occurrences.push(next.getTime());
+      if (index === 500 && next.toISOString().slice(0, 10) <= until) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+    }
+  }
+  const duration = end - start, seriesId = frequency ? crypto.randomUUID() : null;
+  const statements = occurrences.map(occurrenceStart => {
+    const id = crypto.randomUUID();
+    return db.prepare(`INSERT INTO project_schedule_assignments (id, project_id, user_id, task_id, folder_id, title, starts_at, ends_at, notes, created_by, updated_by, series_id, repeat_frequency, repeat_interval, repeat_until)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, projectId, body.user_id, taskId, folderId, sanitizeString(body.title || '', 200), new Date(occurrenceStart).toISOString(), new Date(occurrenceStart + duration).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id, seriesId, frequency, frequency ? interval : 1, frequency ? until : null);
+  });
+  for (let index = 0; index < statements.length; index += 50) await db.batch(statements.slice(index, index + 50));
+  return c.json({ created: occurrences.length, series_id: seriesId }, 201);
+});
+
+app.put('/api/schedule/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, id = c.req.param('id');
+  const assignment = await db.prepare('SELECT * FROM project_schedule_assignments WHERE id = ?').bind(id).first();
+  if (!assignment) return c.json({ error: 'Assignment not found' }, 404);
+  if (assignment.completed_at) return c.json({ error: 'This occurrence is already completed; edit its time entry instead.' }, 409);
+  const access = await getProjectAccessLevel(db, assignment.project_id, user);
+  if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
+  const body = await c.req.json().catch(() => null), start = Date.parse(body?.starts_at), end = Date.parse(body?.ends_at);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return c.json({ error: 'Schedule needs a valid start and end time.' }, 400);
+  const userId = body.user_id || assignment.user_id;
+  if (!await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(assignment.project_id, userId).first()) return c.json({ error: 'Person must be a project member.' }, 400);
+  const taskId = body.task_id || null;
+  let folderId = body.folder_id || null;
+  if (taskId) {
+    const task = await db.prepare('SELECT folder_id FROM tasks WHERE id = ? AND project_id = ?').bind(taskId, assignment.project_id).first();
+    if (!task) return c.json({ error: 'Task must belong to this project.' }, 400);
+    folderId = task.folder_id || null;
+  }
+  if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, assignment.project_id).first()) return c.json({ error: 'Folder must belong to this project.' }, 400);
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(assignment.project_id).first();
+  const startDay = new Date(start).toISOString().slice(0, 10), endDay = new Date(end).toISOString().slice(0, 10);
+  if ((projectDates.start_date && startDay < projectDates.start_date) || (projectDates.end_date && endDay > projectDates.end_date)) return c.json({ error: 'Schedule dates must fall within the project date range.' }, 400);
+  await db.prepare(`UPDATE project_schedule_assignments SET user_id = ?, task_id = ?, folder_id = ?, title = ?, starts_at = ?, ends_at = ?, notes = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+    .bind(userId, taskId, folderId, sanitizeString(body.title || '', 200), new Date(start).toISOString(), new Date(end).toISOString(), sanitizeString(body.notes || '', 1000), user.id, id).run();
+  return c.json({ success: true });
+});
+
+app.post('/api/schedule/:id/complete', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB, id = c.req.param('id');
+  const assignment = await db.prepare('SELECT * FROM project_schedule_assignments WHERE id = ?').bind(id).first();
+  if (!assignment) return c.json({ error: 'Assignment not found' }, 404);
+  const access = await getProjectAccessLevel(db, assignment.project_id, user);
+  if (assignment.user_id !== user.id && !verifyProjectPermission(access, 'edit')) return c.json({ error: 'Only the assigned person or a project editor can complete this schedule.' }, 403);
+  if (assignment.time_entry_id) return c.json({ success: true, time_entry_id: assignment.time_entry_id });
+  const title = sanitizeString(assignment.title || '', 200) || (assignment.task_id
+    ? (await db.prepare('SELECT title FROM tasks WHERE id = ?').bind(assignment.task_id).first())?.title || 'Scheduled work'
+    : assignment.folder_id ? (await db.prepare('SELECT name FROM folders WHERE id = ?').bind(assignment.folder_id).first())?.name || 'Scheduled work' : 'Scheduled work');
+  const entryId = crypto.randomUUID();
+  // The unique schedule_assignment_id makes repeated clicks idempotent before marking the assignment done.
+  await db.batch([
+    db.prepare(`INSERT OR IGNORE INTO time_entries (id, project_id, user_id, task_id, folder_id, title, notes, tags, started_at, ended_at, billable, created_by, edited_by, schedule_assignment_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?, ?)`)
+      .bind(entryId, assignment.project_id, assignment.user_id, assignment.task_id, assignment.folder_id, title, assignment.notes || '', assignment.starts_at, assignment.ends_at, user.id, user.id, id),
+    db.prepare(`UPDATE project_schedule_assignments SET time_entry_id = COALESCE(time_entry_id, (SELECT id FROM time_entries WHERE schedule_assignment_id = ?)), completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP), updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .bind(id, user.id, id)
+  ]);
+  const saved = await db.prepare('SELECT time_entry_id FROM project_schedule_assignments WHERE id = ?').bind(id).first();
+  return c.json({ success: true, time_entry_id: saved?.time_entry_id || entryId }, 201);
 });
 
 app.delete('/api/schedule/:id', async c => {
@@ -3286,10 +3530,13 @@ app.post('/api/projects/:id/tasks/bulk-create', async (c) => {
   }
 
   const tasks = [];
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
   // Keep batches bounded for D1; task rows go first so related writes can reference them.
   const taskStatements = [];
   const relatedStatements = [];
   for (const taskBody of taskBodies) {
+    const dateError = taskDateRangeError(taskBody, projectDates);
+    if (dateError) return c.json({ error: dateError }, 400);
     const id = 'task-' + generateSalt().substring(0, 8);
     const prepared = prepareTaskInsert(db, projectId, taskBody, id, user.id);
     if (prepared.error) return c.json({ error: prepared.error }, 400);
@@ -3361,6 +3608,9 @@ app.post('/api/projects/:id/tasks', async (c) => {
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
 
   const body = await c.req.json();
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+  const dateError = taskDateRangeError(body, projectDates);
+  if (dateError) return c.json({ error: dateError }, 400);
   const statusGroup = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
   const statusLabel = await resolveProjectTaskStatus(db, projectId, statusGroup, sanitizeString(body.status_label || '', 60));
   if (!statusLabel) return c.json({ error: 'Choose a status configured for this project.' }, 400);
@@ -3382,13 +3632,16 @@ app.put('/api/tasks/:id', async (c) => {
 
   const db = c.env.DB;
   const id = c.req.param('id');
-  const task = await db.prepare('SELECT project_id, start_date, due_date, repeat_frequency, repeat_interval, repeat_until FROM tasks WHERE id = ?').bind(id).first();
+  const task = await db.prepare('SELECT project_id, start_date, due_date, open_at, repeat_frequency, repeat_interval, repeat_until FROM tasks WHERE id = ?').bind(id).first();
   if (!task) return c.json({ error: 'Task not found' }, 404);
 
   const access = await getProjectAccessLevel(db, task.project_id, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
 
   const body = await c.req.json();
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
+  const dateError = taskDateRangeError({ ...task, ...body }, projectDates);
+  if (dateError) return c.json({ error: dateError }, 400);
   const statusGroup = ['todo', 'in_progress', 'done'].includes(body.status) ? body.status : 'todo';
   const statusLabel = await resolveProjectTaskStatus(db, task.project_id, statusGroup, sanitizeString(body.status_label || '', 60));
   if (!statusLabel) return c.json({ error: 'Choose a status configured for this project.' }, 400);
@@ -3478,7 +3731,7 @@ app.patch('/api/tasks/:id/field', async (c) => {
 
   const db = c.env.DB;
   const id = c.req.param('id');
-  const task = await db.prepare('SELECT project_id FROM tasks WHERE id = ?').bind(id).first();
+  const task = await db.prepare('SELECT project_id, start_date, due_date, open_at, repeat_until FROM tasks WHERE id = ?').bind(id).first();
   if (!task) return c.json({ error: 'Task not found' }, 404);
   const access = await getProjectAccessLevel(db, task.project_id, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
@@ -3569,6 +3822,9 @@ app.patch('/api/tasks/:id/field', async (c) => {
         return c.json({ error: 'Enter a valid calendar date.' }, 400);
       }
     }
+    const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
+    const dateError = taskDateRangeError({ ...task, [field]: cleanValue }, projectDates);
+    if (dateError) return c.json({ error: dateError }, 400);
   } else if (field === 'progress') {
     const number = Number(value);
     if (!Number.isFinite(number)) return c.json({ error: 'Completion must be a number from 0 to 100.' }, 400);

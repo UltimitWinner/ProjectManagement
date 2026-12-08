@@ -58,6 +58,10 @@ Project and task data are stored in Cloudflare D1. Schema changes are in `migrat
 
 Do not use `.dev.vars` for production secrets.
 
+## Browser push alerts
+
+Timesheet return alerts use Web Push. Set `VAPID_PUBLIC_KEY` to the base64url P-256 public key and `VAPID_PRIVATE_KEY` to its matching base64url 32-byte private scalar; keep the private key in Worker secrets, never in source control. `VAPID_SUBJECT` can optionally identify a contact such as a `mailto:` address. Users must enable push notifications on each browser/device that should receive alerts.
+
 ## Email digests
 
 Daily digests use a Cloudflare Cron Trigger and Gmail SMTP over STARTTLS. For local development, put `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and `APP_URL` in `.dev.vars`. The Gmail App Password is used only by the Worker and should not be committed or shared.
