@@ -17,6 +17,7 @@ let customFields = [];
 let tasks = [];
 let currentView = 'folder';
 let timeEntries = [];
+let timeEntryVisibleCount = 50;
 let timeEntryLoadVersion = 0;
 let timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
 let timeBusinessMembers = [];
@@ -28,6 +29,8 @@ let ganttNowRefresh = null;
 let runningTaskTimers = [];
 let taskActualsLoadedAt = Date.now();
 let pomodoroAudioContext = null;
+let pomodoroTitleTimer = null;
+let pomodoroOriginalTitle = '';
 const timePieCalloutsVisible = new Set();
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
@@ -161,6 +164,10 @@ function setupEventListeners() {
   document.getElementById('timeEntryClose').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
   document.getElementById('timeDeleteEntry').addEventListener('click', deleteTimeEntryFromForm);
+  document.getElementById('timeEntryLoadMore').addEventListener('click', () => { timeEntryVisibleCount += 50; renderTimeEntries(); });
+  document.getElementById('pomodoroAlertDismiss').addEventListener('click', dismissPomodoroAlert);
+  document.getElementById('pomodoroAlert').addEventListener('click', event => { if (event.target.id === 'pomodoroAlert') dismissPomodoroAlert(); });
+  window.addEventListener('focus', stopPomodoroTitleAttention);
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
   document.getElementById('timePdfExport').addEventListener('click', exportTimeReportPdf);
@@ -185,7 +192,7 @@ function setupEventListeners() {
     window.myPlanReminderInterval = setInterval(checkDeviceReminders, 60000);
   }
   document.getElementById('timeImportFile').addEventListener('change', importTimeEntries);
-  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', () => { renderTimeEntries(); renderBilling(); }));
+  ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', () => { timeEntryVisibleCount = 50; renderTimeEntries(); renderBilling(); }));
   ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking', 'timeShowTaskSchedule', 'timeShowScheduledAssignments'].forEach(id => document.getElementById(id).addEventListener('change', () => {
     if (id === 'timeShowTaskSchedule') localStorage.setItem('myplan_show_task_schedule', document.getElementById(id).checked ? 'true' : 'false');
     if (id === 'timeShowScheduledAssignments') localStorage.setItem('myplan_show_scheduled_assignments', document.getElementById(id).checked ? 'true' : 'false');
@@ -1759,6 +1766,7 @@ async function selectProject(id) {
     folders = [];
     customFields = [];
     timeEntries = [];
+    timeEntryVisibleCount = 50;
     timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
     timeBusinessMembers = [];
     timeBudgets = { project_budget: 0, folders: [] };
@@ -2044,6 +2052,11 @@ function renderTimeEntries() {
   const total = filtered.reduce((sum, entry) => sum + Math.max(0, (entry.ended_at ? Date.parse(entry.ended_at) : Date.now()) - Date.parse(entry.started_at)), 0);
   const hours = (total / 3600000).toFixed(2);
   document.getElementById('timeSummary').textContent = `${hours} hours across ${filtered.length} entries`;
+  const visibleEntries = filtered.slice(0, timeEntryVisibleCount);
+  document.getElementById('timeEntryPaginationStatus').textContent = `Showing ${visibleEntries.length} of ${filtered.length} entries`;
+  const loadMoreEntries = document.getElementById('timeEntryLoadMore');
+  loadMoreEntries.hidden = visibleEntries.length >= filtered.length;
+  loadMoreEntries.disabled = visibleEntries.length >= filtered.length;
   document.getElementById('timeStartStop').textContent = timeEntries.some(entry => !entry.ended_at && entry.user_id === currentUser?.id) ? 'Stop timer' : 'Start timer';
   const canEditTimes = hasProjectEditAccess();
   ['timeStartStop', 'timeAddEntry', 'timeExport', 'timePdfExport', 'pomodoroStart', 'timeImportFile'].forEach(id => { document.getElementById(id).disabled = !canEditTimes; });
@@ -2056,12 +2069,12 @@ function renderTimeEntries() {
     return `<tr data-time-entry-id="${escapeHtml(entry.id)}"><td>${escapeHtml(started.toLocaleDateString())}</td><td>${escapeHtml(entry.user_name)}</td><td title="Created by ${escapeHtml(entry.created_by_name || 'deleted user')}; last edited by ${escapeHtml(entry.edited_by_name || 'deleted user')}">${escapeHtml(entry.title || 'Untitled')}${entry.tags ? `<small>Tags: ${escapeHtml(entry.tags)}</small>` : ''}${entry.notes ? `<small>${escapeHtml(entry.notes)}</small>` : ''}</td><td>${escapeHtml(subject)}</td><td><span class="time-entry-duration" data-duration-id="${escapeHtml(entry.id)}">${duration}${entry.ended_at ? '' : ' · running'}</span></td><td>${entry.billable === 0 ? 'Non-billable' : 'Billable'}</td><td>${actions}</td></tr>`;
   };
   const groupBy = document.getElementById('timeGroupBy').value;
-  if (!groupBy) document.getElementById('timeEntriesBody').innerHTML = filtered.map(renderEntryRow).join('');
+  if (!groupBy) document.getElementById('timeEntriesBody').innerHTML = visibleEntries.map(renderEntryRow).join('');
   else {
     const getGroup = entry => groupBy === 'task' ? (entry.task_title || 'No task')
       : groupBy === 'folder' ? (entry.folder_name || 'Unfiled') : entry.user_name;
     const groups = new Map();
-    filtered.forEach(entry => { const key = getGroup(entry); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(entry); });
+    visibleEntries.forEach(entry => { const key = getGroup(entry); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(entry); });
     document.getElementById('timeEntriesBody').innerHTML = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
       .map(([label, entries]) => `<tr class="time-group-row"><th colspan="7">${escapeHtml(label)} · ${pluralize(entries.length, 'entry')}</th></tr>${entries.map(renderEntryRow).join('')}`).join('');
   }
@@ -2102,7 +2115,7 @@ function renderTimeDashboard(entries) {
     const name = entries.find(entry => entry.user_id === id)?.user_name || 'Unknown';
     return `<span class="badge">${escapeHtml(name)} · ${(ms / 3600000).toFixed(1)} h</span>`;
   }).join(' ');
-  const weekly = new Map(), directFolderTime = new Map(), directTaskTime = new Map();
+  const weekly = new Map(), directFolderTime = new Map(), folderOnlyTime = new Map(), directTaskTime = new Map();
   const folderById = new Map(folders.map(folder => [folder.id, folder]));
   const taskById = new Map(tasks.map(task => [task.id, task]));
   entries.forEach(entry => {
@@ -2119,7 +2132,7 @@ function renderTimeDashboard(entries) {
         if (!directTaskTime.has(folderId)) directTaskTime.set(folderId, new Map());
         const taskTimes = directTaskTime.get(folderId);
         taskTimes.set(task.id, (taskTimes.get(task.id) || 0) + duration);
-      }
+      } else folderOnlyTime.set(folderId, (folderOnlyTime.get(folderId) || 0) + duration);
     } else {
       directFolderTime.set('__unfiled__', (directFolderTime.get('__unfiled__') || 0) + duration);
     }
@@ -2157,35 +2170,66 @@ function renderTimeDashboard(entries) {
       : renderFolderTree(folderById.get(item.id))).join('')
     : 'No tracked time';
 
+  const pieSlices = [];
+  const addFolderSlices = (folder, rootColor, depth = 0) => {
+    const path = getFolderPath(folder.id, folders);
+    const tint = depth === 0 ? rootColor : `color-mix(in srgb, ${rootColor} ${Math.max(40, 88 - depth * 12)}%, white)`;
+    const folderMs = folderOnlyTime.get(folder.id) || 0;
+    if (folderMs > 0) pieSlices.push({ id: `folder:${folder.id}:time`, label: `${path} · Folder time`, ms: folderMs, color: tint });
+    const tasksHere = [...(directTaskTime.get(folder.id) || new Map()).entries()].sort((a, b) => b[1] - a[1]);
+    tasksHere.forEach(([taskId, ms]) => {
+      const task = taskById.get(taskId);
+      pieSlices.push({ id: `task:${taskId}`, label: `${path} / ${task?.title || 'Deleted task'}`, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
+    });
+    const children = folders.filter(child => child.parent_id === folder.id && folderTotals.has(child.id))
+      .sort((a, b) => (folderTotals.get(b.id) || 0) - (folderTotals.get(a.id) || 0));
+    children.forEach(child => addFolderSlices(child, rootColor, depth + 1));
+  };
+  topLevel.forEach(item => {
+    if (item.id === '__unfiled__') pieSlices.push({ ...item, label: 'Unfiled' });
+    else {
+      const folder = folderById.get(item.id);
+      if (folder) addFolderSlices(folder, item.color);
+    }
+  });
+  const pieTotal = pieSlices.reduce((sum, item) => sum + item.ms, 0);
   const svgParts = [];
-  const centerX = 112, centerY = 120, radius = 78;
+  const centerX = 145, centerY = 150, radius = 112;
   let angle = -Math.PI / 2;
-  topLevel.forEach((item, index) => {
-    const slice = total ? item.ms / total * Math.PI * 2 : 0;
+  pieSlices.forEach(item => {
+    const slice = pieTotal ? item.ms / pieTotal * Math.PI * 2 : 0;
     if (!slice) return;
-    const endAngle = angle + slice;
+    const endAngle = angle + slice, percent = item.ms / pieTotal * 100;
     const x1 = centerX + radius * Math.cos(angle), y1 = centerY + radius * Math.sin(angle);
     const x2 = centerX + radius * Math.cos(endAngle), y2 = centerY + radius * Math.sin(endAngle);
     const largeArc = slice > Math.PI ? 1 : 0;
-    const label = `${item.label}: ${hours(item.ms)}`;
-    const sector = topLevel.length === 1
-      ? `<circle cx="${centerX}" cy="${centerY}" r="${radius}" fill="${item.color}"/>`
-      : `<path d="M ${centerX} ${centerY} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${item.color}"/>`;
+    const label = `${item.label}: ${hours(item.ms)} (${percent.toFixed(1)}%)`;
+    const sector = pieSlices.length === 1
+      ? `<circle cx="${centerX}" cy="${centerY}" r="${radius}" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2"/>`
+      : `<path d="M ${centerX} ${centerY} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2" stroke-linejoin="round"/>`;
     svgParts.push(`<g role="img" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title>${sector}</g>`);
+    if (percent >= 5) {
+      const mid = angle + slice / 2, labelRadius = radius * 0.64;
+      const labelX = centerX + Math.cos(mid) * labelRadius, labelY = centerY + Math.sin(mid) * labelRadius;
+      svgParts.push(`<text class="time-pie-slice-percent" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" dominant-baseline="middle">${percent.toFixed(0)}%</text>`);
+    }
     if (timePieCalloutsVisible.has(item.id)) {
       const mid = angle + slice / 2, cos = Math.cos(mid), sin = Math.sin(mid);
       const startX = centerX + cos * radius, startY = centerY + sin * radius;
       const elbowX = centerX + cos * (radius + 16), elbowY = centerY + sin * (radius + 16);
-      const endX = 218, textX = 222;
-      svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${elbowY.toFixed(1)}" stroke="${item.color}"/><text class="time-pie-callout-label" x="${textX}" y="${(elbowY - 3).toFixed(1)}" text-anchor="start">${escapeHtml(item.label)} ${hours(item.ms)}</text>`);
+      const rightSide = cos >= 0, endX = rightSide ? 278 : 12, textX = rightSide ? 283 : 7;
+      svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${elbowY.toFixed(1)}" stroke="${escapeHtml(item.color)}"/><text class="time-pie-callout-label" x="${textX}" y="${(elbowY - 3).toFixed(1)}" text-anchor="${rightSide ? 'start' : 'end'}">${escapeHtml(item.label)} ${percent.toFixed(1)}%</text>`);
     }
     angle = endAngle;
   });
   const pie = document.getElementById('timePieChart');
-  pie.innerHTML = total
-    ? `<svg viewBox="0 0 340 240" role="img" aria-label="Time spent by top-level folder">${svgParts.join('')}</svg>`
+  pie.innerHTML = pieTotal
+    ? `<svg viewBox="0 0 460 300" role="img" aria-label="Time distribution by folder, subfolder, and task">${svgParts.join('')}</svg>`
     : '<span class="time-pie-empty">No tracked time</span>';
-  document.getElementById('timePieLegend').innerHTML = topLevel.map(item => `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)}</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Show chart callout for ${escapeHtml(item.label)}" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`).join('');
+  document.getElementById('timePieLegend').innerHTML = pieSlices.map(item => {
+    const percent = pieTotal ? item.ms / pieTotal * 100 : 0;
+    return `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)} (${percent.toFixed(1)}%)</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Call out ${escapeHtml(item.label)} slice" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`;
+  }).join('');
 }
 
 function isDateWithinProjectBounds(dateValue) {
@@ -2524,7 +2568,7 @@ async function startPomodoro() {
       title: taskName, started_at: new Date().toISOString(), user_id: currentUser.id, tags: 'pomodoro'
     }) });
     const status = document.getElementById('pomodoroStatus');
-    const alarm = message => showDeviceNotification('Pomodoro', message);
+    const alarm = (title, message) => notifyPomodoroCompletion(title, message);
     const runPhase = (phase, duration, after) => {
       const endsAt = Date.now() + duration * 60000;
       const update = () => {
@@ -2532,7 +2576,7 @@ async function startPomodoro() {
         status.textContent = `${phase}: ${Math.ceil(remaining / 60000)} min remaining`;
         if (remaining > 0) return;
         clearInterval(window.myPlanPomodoroInterval);
-        alarm(phase === 'Focus' ? `Focus time is up. Start your ${breakMinutes}-minute break.` : 'Break time is up. Return to your focus session.');
+        alarm(phase === 'Focus' ? 'Focus time is up' : 'Break time is up', phase === 'Focus' ? `Your ${breakMinutes}-minute break has started.` : 'Your break is complete. Return to your focus session.');
         after();
       };
       clearInterval(window.myPlanPomodoroInterval);
@@ -2545,6 +2589,37 @@ async function startPomodoro() {
     });
     await loadTimeEntries();
   } catch (error) { alert(`Could not start Pomodoro: ${error.message}`); }
+}
+
+function notifyPomodoroCompletion(title, message) {
+  document.getElementById('pomodoroAlertTitle').textContent = title;
+  document.getElementById('pomodoroAlertMessage').textContent = message;
+  document.getElementById('pomodoroAlert').classList.remove('hidden');
+  if (document.hasFocus()) document.getElementById('pomodoroAlertDismiss').focus();
+  if (!pomodoroOriginalTitle) pomodoroOriginalTitle = document.title;
+  clearInterval(pomodoroTitleTimer);
+  let showingAlertTitle = true;
+  const alertTitle = `⏰ ${title}`;
+  document.title = alertTitle;
+  pomodoroTitleTimer = setInterval(() => {
+    showingAlertTitle = !showingAlertTitle;
+    document.title = showingAlertTitle ? alertTitle : pomodoroOriginalTitle;
+  }, 800);
+  if ('Notification' in window && Notification.permission === 'granted') showDeviceNotification(title, message);
+  else playNotificationSound();
+}
+
+function stopPomodoroTitleAttention() {
+  if (!pomodoroTitleTimer) return;
+  clearInterval(pomodoroTitleTimer);
+  pomodoroTitleTimer = null;
+  if (pomodoroOriginalTitle) document.title = pomodoroOriginalTitle;
+  pomodoroOriginalTitle = '';
+}
+
+function dismissPomodoroAlert() {
+  document.getElementById('pomodoroAlert').classList.add('hidden');
+  stopPomodoroTitleAttention();
 }
 
 async function importTimeEntries(event) {
