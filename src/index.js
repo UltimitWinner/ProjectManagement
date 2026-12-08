@@ -2951,11 +2951,17 @@ app.put('/api/time-entries/:id', async (c) => {
 app.delete('/api/time-entries/:id', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
-  const entry = await c.env.DB.prepare('SELECT project_id FROM time_entries WHERE id = ?').bind(c.req.param('id')).first();
+  const entry = await c.env.DB.prepare('SELECT project_id, schedule_assignment_id FROM time_entries WHERE id = ?').bind(c.req.param('id')).first();
   if (!entry) return c.json({ error: 'Time entry not found' }, 404);
   const access = await getProjectAccessLevel(c.env.DB, entry.project_id, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
-  await c.env.DB.prepare('DELETE FROM time_entries WHERE id = ?').bind(c.req.param('id')).run();
+  if (entry.schedule_assignment_id) {
+    await c.env.DB.batch([
+      c.env.DB.prepare('DELETE FROM time_entries WHERE id = ?').bind(c.req.param('id')),
+      c.env.DB.prepare(`UPDATE project_schedule_assignments SET time_entry_id = NULL, completed_at = NULL, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+        .bind(user.id, entry.schedule_assignment_id)
+    ]);
+  } else await c.env.DB.prepare('DELETE FROM time_entries WHERE id = ?').bind(c.req.param('id')).run();
   return c.json({ success: true });
 });
 
@@ -3219,7 +3225,7 @@ app.post('/api/projects/:id/schedule', async c => {
     folderId = task.folder_id || null;
   }
   if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, projectId).first()) return c.json({ error: 'Folder must belong to this project.' }, 400);
-  const project = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+  const project = await db.prepare('SELECT start_date, end_date, holidays_json, non_working_days_json FROM projects WHERE id = ?').bind(projectId).first();
   const firstDay = new Date(start).toISOString().slice(0, 10), lastDay = new Date(end).toISOString().slice(0, 10);
   if ((project.start_date && firstDay < project.start_date) || (project.end_date && lastDay > project.end_date)) return c.json({ error: 'Schedule dates must fall within the project date range.' }, 400);
   const frequency = body.repeat_frequency || '';
@@ -3229,33 +3235,78 @@ app.post('/api/projects/:id/schedule', async c => {
   if (frequency && !['daily', 'weekly', 'monthly', 'yearly'].includes(frequency)) return c.json({ error: 'Choose a valid repeat frequency.' }, 400);
   if (frequency && (!Number.isInteger(interval) || interval < 1 || interval > 999 || !repeatEndDate.valid || !until || until < firstDay
     || (project.start_date && until < project.start_date) || (project.end_date && until > project.end_date))) return c.json({ error: 'Choose a valid repeat interval and an end date within the project range.' }, 400);
-  const occurrences = [start];
+  let repeatDays = [];
+  if (frequency === 'weekly') {
+    if (body.repeat_days === undefined) repeatDays = [new Date(start).getUTCDay()];
+    else if (!Array.isArray(body.repeat_days)) return c.json({ error: 'Choose one or more weekdays for the weekly schedule.' }, 400);
+    else repeatDays = normalizeCalendarDays(body.repeat_days, []);
+    if (!repeatDays.length) return c.json({ error: 'Choose one or more weekdays for the weekly schedule.' }, 400);
+    repeatDays.sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7));
+  }
+  const occurrences = frequency ? [] : [start];
   if (frequency) {
+    let holidays = [], nonWorkingDays = [0, 6];
+    try { holidays = JSON.parse(project.holidays_json || '[]'); } catch { }
+    try { nonWorkingDays = normalizeCalendarDays(JSON.parse(project.non_working_days_json || '[0,6]'), [0, 6]); } catch { }
+    const holidaySet = new Set(holidays);
     const base = new Date(start);
-    // Materialize each occurrence as its own editable row; only completion creates billable/reportable time.
-    for (let index = 1; index <= 500; index += 1) {
-      const next = new Date(base);
-      if (frequency === 'daily') next.setUTCDate(next.getUTCDate() + index * interval);
-      if (frequency === 'weekly') next.setUTCDate(next.getUTCDate() + index * interval * 7);
-      if (frequency === 'monthly' || frequency === 'yearly') {
-        const targetMonth = base.getUTCMonth() + (frequency === 'monthly' ? index * interval : 0);
-        const targetYear = base.getUTCFullYear() + (frequency === 'yearly' ? index * interval : Math.floor(targetMonth / 12));
-        const month = ((targetMonth % 12) + 12) % 12;
-        const lastDay = new Date(Date.UTC(targetYear, month + 1, 0)).getUTCDate();
-        next.setUTCFullYear(targetYear, month, Math.min(base.getUTCDate(), lastDay));
-      }
-      if (next.toISOString().slice(0, 10) > until) break;
-      if (project.end_date && new Date(next.getTime() + (end - start)).toISOString().slice(0, 10) > project.end_date) return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
+    const addOccurrence = next => {
+      const occurrenceDate = next.toISOString().slice(0, 10);
+      if (holidaySet.has(occurrenceDate) || nonWorkingDays.includes(next.getUTCDay())) return null;
+      if (project.end_date && new Date(next.getTime() + (end - start)).toISOString().slice(0, 10) > project.end_date) return 'outside-project';
       occurrences.push(next.getTime());
-      if (index === 500 && next.toISOString().slice(0, 10) <= until) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+      return occurrences.length > 500 ? 'too-many' : null;
+    };
+    // Materialize each occurrence as its own editable row; only completion creates tracked time.
+    if (frequency === 'weekly') {
+      const baseDay = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate()));
+      const firstWeek = new Date(baseDay);
+      firstWeek.setUTCDate(firstWeek.getUTCDate() - ((firstWeek.getUTCDay() + 6) % 7));
+      const weekEnd = new Date(`${until}T00:00:00Z`);
+      const maxCycle = Math.min(5200, Math.floor((weekEnd.getTime() - firstWeek.getTime()) / (interval * 7 * 86400000)));
+      for (let cycle = 0; cycle <= maxCycle; cycle += 1) {
+        const weekIndex = cycle * interval;
+        const weekStart = new Date(firstWeek);
+        weekStart.setUTCDate(weekStart.getUTCDate() + weekIndex * 7);
+        if (weekStart > weekEnd) break;
+        for (const weekday of repeatDays) {
+          const day = new Date(weekStart);
+          day.setUTCDate(day.getUTCDate() + ((weekday + 6) % 7));
+          if (day < baseDay) continue;
+          if (day.toISOString().slice(0, 10) > until) break;
+          day.setUTCHours(base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(), base.getUTCMilliseconds());
+          const result = addOccurrence(day);
+          if (result === 'outside-project') return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
+          if (result === 'too-many') return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+        }
+      }
+      if (maxCycle === 5200 && firstWeek.getTime() + (maxCycle + 1) * interval * 7 * 86400000 <= weekEnd.getTime()) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+    } else {
+      for (let index = 0; index <= 500; index += 1) {
+        const next = new Date(base);
+        if (frequency === 'daily') next.setUTCDate(next.getUTCDate() + index * interval);
+        if (frequency === 'monthly' || frequency === 'yearly') {
+          const targetMonth = base.getUTCMonth() + (frequency === 'monthly' ? index * interval : 0);
+          const targetYear = base.getUTCFullYear() + (frequency === 'yearly' ? index * interval : Math.floor(targetMonth / 12));
+          const month = ((targetMonth % 12) + 12) % 12;
+          const lastDay = new Date(Date.UTC(targetYear, month + 1, 0)).getUTCDate();
+          next.setUTCFullYear(targetYear, month, Math.min(base.getUTCDate(), lastDay));
+        }
+        if (next.toISOString().slice(0, 10) > until) break;
+        const result = addOccurrence(next);
+        if (result === 'outside-project') return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
+        if (result === 'too-many') return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+        if (index === 500 && next.toISOString().slice(0, 10) <= until) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+      }
     }
   }
+  if (!occurrences.length) return c.json({ error: 'No schedule occurrences fall on a working day before the repeat end date.' }, 400);
   const duration = end - start, seriesId = frequency ? crypto.randomUUID() : null;
   const statements = occurrences.map(occurrenceStart => {
     const id = crypto.randomUUID();
-    return db.prepare(`INSERT INTO project_schedule_assignments (id, project_id, user_id, task_id, folder_id, title, starts_at, ends_at, notes, created_by, updated_by, series_id, repeat_frequency, repeat_interval, repeat_until)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, projectId, body.user_id, taskId, folderId, sanitizeString(body.title || '', 200), new Date(occurrenceStart).toISOString(), new Date(occurrenceStart + duration).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id, seriesId, frequency, frequency ? interval : 1, frequency ? until : null);
+    return db.prepare(`INSERT INTO project_schedule_assignments (id, project_id, user_id, task_id, folder_id, title, starts_at, ends_at, notes, created_by, updated_by, series_id, repeat_frequency, repeat_interval, repeat_until, billable, repeat_days_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, projectId, body.user_id, taskId, folderId, sanitizeString(body.title || '', 200), new Date(occurrenceStart).toISOString(), new Date(occurrenceStart + duration).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id, seriesId, frequency, frequency ? interval : 1, frequency ? until : null, body.billable === false || body.billable === 0 ? 0 : 1, JSON.stringify(repeatDays));
   });
   for (let index = 0; index < statements.length; index += 50) await db.batch(statements.slice(index, index + 50));
   return c.json({ created: occurrences.length, series_id: seriesId }, 201);
@@ -3285,8 +3336,8 @@ app.put('/api/schedule/:id', async c => {
   const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(assignment.project_id).first();
   const startDay = new Date(start).toISOString().slice(0, 10), endDay = new Date(end).toISOString().slice(0, 10);
   if ((projectDates.start_date && startDay < projectDates.start_date) || (projectDates.end_date && endDay > projectDates.end_date)) return c.json({ error: 'Schedule dates must fall within the project date range.' }, 400);
-  await db.prepare(`UPDATE project_schedule_assignments SET user_id = ?, task_id = ?, folder_id = ?, title = ?, starts_at = ?, ends_at = ?, notes = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-    .bind(userId, taskId, folderId, sanitizeString(body.title || '', 200), new Date(start).toISOString(), new Date(end).toISOString(), sanitizeString(body.notes || '', 1000), user.id, id).run();
+  await db.prepare(`UPDATE project_schedule_assignments SET user_id = ?, task_id = ?, folder_id = ?, title = ?, starts_at = ?, ends_at = ?, notes = ?, billable = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+    .bind(userId, taskId, folderId, sanitizeString(body.title || '', 200), new Date(start).toISOString(), new Date(end).toISOString(), sanitizeString(body.notes || '', 1000), body.billable === undefined ? (assignment.billable ?? 1) : body.billable === false || body.billable === 0 ? 0 : 1, user.id, id).run();
   return c.json({ success: true });
 });
 
@@ -3306,8 +3357,8 @@ app.post('/api/schedule/:id/complete', async c => {
   // The unique schedule_assignment_id makes repeated clicks idempotent before marking the assignment done.
   await db.batch([
     db.prepare(`INSERT OR IGNORE INTO time_entries (id, project_id, user_id, task_id, folder_id, title, notes, tags, started_at, ended_at, billable, created_by, edited_by, schedule_assignment_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?, ?)`)
-      .bind(entryId, assignment.project_id, assignment.user_id, assignment.task_id, assignment.folder_id, title, assignment.notes || '', assignment.starts_at, assignment.ends_at, user.id, user.id, id),
+      VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)`)
+      .bind(entryId, assignment.project_id, assignment.user_id, assignment.task_id, assignment.folder_id, title, assignment.notes || '', assignment.starts_at, assignment.ends_at, assignment.billable === 0 ? 0 : 1, user.id, user.id, id),
     db.prepare(`UPDATE project_schedule_assignments SET time_entry_id = COALESCE(time_entry_id, (SELECT id FROM time_entries WHERE schedule_assignment_id = ?)), completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP), updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .bind(id, user.id, id)
   ]);

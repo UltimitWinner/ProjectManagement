@@ -1142,6 +1142,12 @@ body {
 .time-timeline-task { z-index: 2; border-left-style: dashed; opacity: 0.85; }
 .time-month-timeline { position: relative; height: 7px; width: 100%; margin: 0.1rem 0 0.3rem; background: color-mix(in srgb, var(--border-color) 45%, transparent); }
 .time-month-bar { position: absolute; top: 1px; left: var(--bar-start); width: var(--bar-width); height: 5px; padding: 0; border: 0; border-radius: 4px; background: var(--folder-color); cursor: pointer; }
+.time-month-schedule { display: grid; gap: 0.12rem; max-width: 100%; margin: 0.15rem 0; padding: 0.2rem; border-left: 3px solid var(--folder-color); border-radius: 3px; background: color-mix(in srgb, var(--folder-color) 14%, var(--bg-primary)); font-size: 0.62rem; overflow: hidden; }
+.time-month-schedule strong, .time-month-schedule small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.time-calendar-complete { align-self: flex-start; max-width: 100%; padding: 0.12rem 0.25rem; border: 1px solid var(--border-color); border-radius: 3px; background: var(--bg-primary); color: var(--text-primary); font-size: 0.62rem; line-height: 1.2; cursor: pointer; }
+.time-calendar-complete:hover { border-color: var(--accent); }
+.time-timeline-schedule { z-index: 3; height: max(32px, var(--event-height)); background: color-mix(in srgb, var(--folder-color) 22%, var(--bg-primary)); }
+.time-timeline-schedule .time-calendar-complete { font-size: 0.66rem; }
 .device-notification-settings { margin: 0 0 1.2rem; padding: 1rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); }
 .device-notification-settings h3 { margin-top: 0; }
 @media (max-width: 700px) { .time-entry-form .time-notes { grid-column: auto; } .time-calendar-day { min-height: 64px; padding: 0.25rem; font-size: 0.78rem; } }
@@ -2981,6 +2987,10 @@ textarea:focus {
 .time-tools-nav button.active{background:var(--primary,#315efb);color:#fff}
 .time-business-form{display:flex;flex-wrap:wrap;align-items:end;gap:.75rem;margin:1rem 0;padding:1rem;border:1px solid var(--border-color,#ddd);border-radius:8px}
 .time-business-form label,.billing-rate-list label{display:flex;flex-direction:column;gap:.3rem}
+.time-business-form .schedule-repeat-weekdays{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .8rem;margin:0;padding:.5rem .7rem;border:1px solid var(--border-color);border-radius:6px}
+.time-business-form .schedule-repeat-weekdays[hidden]{display:none}
+.time-business-form .schedule-repeat-weekdays legend{padding:0 .25rem}
+.time-business-form .schedule-repeat-weekdays label{display:flex;flex-direction:row;align-items:center;gap:.25rem}
 .billing-rate-list{display:grid;grid-template-columns:minmax(0,1fr);gap:.75rem;width:100%}
 .billing-rate-list>label{width:100%;min-width:0;align-items:stretch;overflow-wrap:anywhere}
 .billing-rate-list input{width:100%;max-width:24rem}

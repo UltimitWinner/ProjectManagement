@@ -160,6 +160,7 @@ function setupEventListeners() {
   document.getElementById('timeCancelEntry').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryClose').addEventListener('click', closeTimeEntry);
   document.getElementById('timeEntryForm').addEventListener('submit', saveTimeEntryForm);
+  document.getElementById('timeDeleteEntry').addEventListener('click', deleteTimeEntryFromForm);
   document.getElementById('timeStartStop').addEventListener('click', toggleTimeTimer);
   document.getElementById('timeExport').addEventListener('click', exportTimeEntries);
   document.getElementById('timePdfExport').addEventListener('click', exportTimeReportPdf);
@@ -173,7 +174,9 @@ function setupEventListeners() {
   document.getElementById('timesheetsList').addEventListener('click', reviewTimesheet);
   document.getElementById('scheduleForm').addEventListener('submit', addScheduleAssignment);
   document.getElementById('scheduleForm').elements.repeat_frequency.addEventListener('change', renderScheduleRepeatFields);
+  document.getElementById('scheduleForm').elements.starts_at.addEventListener('change', defaultScheduleRepeatDay);
   document.getElementById('scheduleCancelEdit').addEventListener('click', resetScheduleForm);
+  document.getElementById('scheduleDeleteEdit').addEventListener('click', deleteEditedScheduleAssignment);
   document.getElementById('scheduleList').addEventListener('click', handleScheduleListAction);
   document.getElementById('pomodoroStart').addEventListener('click', startPomodoro);
   document.getElementById('enableMobileReminders').addEventListener('click', enableDeviceReminders);
@@ -183,8 +186,13 @@ function setupEventListeners() {
   }
   document.getElementById('timeImportFile').addEventListener('change', importTimeEntries);
   ['timeFrom', 'timeTo', 'timeUserFilter', 'timeTaskFilter', 'timeTagFilter', 'timeGroupBy'].forEach(id => document.getElementById(id).addEventListener('change', () => { renderTimeEntries(); renderBilling(); }));
-  ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking', 'timeShowTaskSchedule'].forEach(id => document.getElementById(id).addEventListener('change', () => { if (id === 'timeShowTaskSchedule') localStorage.setItem('myplan_show_task_schedule', document.getElementById(id).checked ? 'true' : 'false'); renderTimeCalendar(); }));
+  ['timeCalendarDate', 'timeCalendarMode', 'timeHideNonWorking', 'timeShowTaskSchedule', 'timeShowScheduledAssignments'].forEach(id => document.getElementById(id).addEventListener('change', () => {
+    if (id === 'timeShowTaskSchedule') localStorage.setItem('myplan_show_task_schedule', document.getElementById(id).checked ? 'true' : 'false');
+    if (id === 'timeShowScheduledAssignments') localStorage.setItem('myplan_show_scheduled_assignments', document.getElementById(id).checked ? 'true' : 'false');
+    renderTimeCalendar();
+  }));
   document.getElementById('timeShowTaskSchedule').checked = localStorage.getItem('myplan_show_task_schedule') === 'true';
+  document.getElementById('timeShowScheduledAssignments').checked = localStorage.getItem('myplan_show_scheduled_assignments') !== 'false';
   [['timeDashboardDetails', 'myplan_time_dashboard_open'], ['timeCalendarDetails', 'myplan_time_calendar_open'], ['timeEntriesDetails', 'myplan_time_entries_open']].forEach(([id, key]) => {
     const details = document.getElementById(id), saved = localStorage.getItem(key);
     if (saved !== null) details.open = saved === 'true';
@@ -215,6 +223,8 @@ function setupEventListeners() {
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
   document.querySelector('[data-time-panel="overview"]').classList.add('active');
   document.getElementById('timeCalendarGrid').addEventListener('click', event => {
+    const completeSchedule = event.target.closest('[data-complete-calendar-schedule]');
+    if (completeSchedule) { completeScheduleAssignment(completeSchedule.dataset.completeCalendarSchedule); return; }
     const button = event.target.closest('[data-time-calendar-entry]');
     if (button) { const entry = timeEntries.find(item => item.id === button.dataset.timeCalendarEntry); if (entry) openTimeEntryForm(entry); }
     const taskButton = event.target.closest('[data-calendar-task]');
@@ -2006,6 +2016,7 @@ async function loadTimeEntries() {
     ganttTimeDataLoaded = true;
     renderTimeEntries();
     loadTimeBusinessData();
+    loadSchedule();
   } catch (error) { document.getElementById('timeSummary').textContent = `Could not load time entries: ${error.message}`; }
 }
 
@@ -2267,6 +2278,15 @@ function renderTimeCalendar() {
     if (date) { if (!tasksByDay.has(date)) tasksByDay.set(date, []); tasksByDay.get(date).push(task); }
   });
   const dayTasks = date => tasksByDay.get(localDateString(date)) || [];
+  const scheduledForDay = date => {
+    if (!document.getElementById('timeShowScheduledAssignments').checked) return [];
+    const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+    return timeSchedule.filter(item => !item.completed_at && new Date(item.starts_at) < dayEnd && new Date(item.ends_at) > dayStart);
+  };
+  const scheduleTitle = item => item.title || item.task_title || item.folder_name || 'Scheduled time';
+  const canCompleteSchedule = item => item.user_id === currentUser?.id || hasProjectEditAccess();
+  const monthScheduleCard = item => `<div class="time-month-schedule" style="--folder-color:${escapeHtml(currentProject?.color || '#25c2fd')}"><strong title="${escapeHtml(scheduleTitle(item))}">${escapeHtml(scheduleTitle(item))}</strong><small>${escapeHtml(new Date(item.starts_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))} · ${escapeHtml(item.person_name)}${item.billable === 0 ? ' · Non-billable' : ''}</small>${canCompleteSchedule(item) ? `<button type="button" class="time-calendar-complete" data-complete-calendar-schedule="${escapeHtml(item.id)}">Complete &amp; add time</button>` : ''}</div>`;
   if (mode === 'month') {
     grid.className = 'time-calendar-grid month';
     grid.innerHTML = days.map(date => {
@@ -2281,7 +2301,10 @@ function renderTimeCalendar() {
         return `<button class="time-month-bar" title="${escapeHtml(entry.title || 'Tracked time')} - ${escapeHtml(entry.user_name)}" style="--bar-start:${begins / 1440 * 100}%;--bar-width:${Math.max(0.8, (ends - begins) / 1440 * 100)}%;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"></button>`;
       }).join('');
       const scheduled = isHiddenDay(date) ? [] : dayTasks(date);
-      return `<article class="time-calendar-day ${!inBounds ? 'calendar-out-of-bounds' : ''} ${isHiddenDay(date) && inBounds ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : !inBounds ? 'Outside project' : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
+      const scheduledAssignments = isHiddenDay(date) ? [] : scheduledForDay(date);
+      const scheduleCards = scheduledAssignments.slice(0, 2).map(monthScheduleCard).join('');
+      const moreSchedules = scheduledAssignments.length > 2 ? `<small>+${scheduledAssignments.length - 2} more scheduled</small>` : '';
+      return `<article class="time-calendar-day ${!inBounds ? 'calendar-out-of-bounds' : ''} ${isHiddenDay(date) && inBounds ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : !inBounds ? 'Outside project' : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}${scheduleCards}${moreSchedules}</article>`;
     }).join('');
     days.forEach((date, index) => {
       const day = grid.children[index];
@@ -2329,7 +2352,13 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
       const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
       return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
     }).join('');
-    return `<div class="time-timeline-day ${dayClass}" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}${nowLine}</div>`;
+    const scheduledAssignments = scheduledForDay(date).map(item => {
+      const startsAt = new Date(Math.max(new Date(item.starts_at).getTime(), dayStart.getTime()));
+      const endsAt = new Date(Math.min(new Date(item.ends_at).getTime(), dayEnd.getTime()));
+      const top = (startsAt - dayStart) / 60000, duration = Math.max(24, (endsAt - startsAt) / 60000);
+      return `<div class="time-timeline-event time-timeline-schedule" style="--event-top:${top}px;--event-height:${duration}px;--folder-color:${escapeHtml(currentProject?.color || '#25c2fd')}"><strong>${escapeHtml(scheduleTitle(item))}</strong><small>${escapeHtml(item.person_name)} · ${startsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}–${endsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${item.billable === 0 ? ' · Non-billable' : ''}</small>${canCompleteSchedule(item) ? `<button type="button" class="time-calendar-complete" data-complete-calendar-schedule="${escapeHtml(item.id)}">Complete &amp; add time</button>` : ''}</div>`;
+    }).join('');
+    return `<div class="time-timeline-day ${dayClass}" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}${scheduledAssignments}${nowLine}</div>`;
   }).join('');
   const hours = Array.from({ length: 24 }, (_, hour) => `<span style="top:${hour * 60}px">${String(hour).padStart(2, '0')}:00</span>`).join('');
   const headers = days.map((date, index) => {
@@ -2346,6 +2375,7 @@ async function openTimeEntryForm(entry = null) {
   const form = document.getElementById('timeEntryForm');
   const title = form.elements.title;
   form.dataset.entryId = entry?.id || '';
+  document.getElementById('timeDeleteEntry').hidden = !entry || !hasProjectEditAccess();
   form.elements.started_at.value = toLocalDateTimeInput(entry?.started_at || new Date());
   form.elements.ended_at.value = entry?.ended_at ? toLocalDateTimeInput(entry.ended_at) : '';
   title.value = entry?.title || '';
@@ -2414,6 +2444,19 @@ async function saveTimeEntryForm(event) {
     await loadProjectWorkspace(currentProjectId, projectSelectionVersion, false);
     await loadTimeEntries();
   } catch (error) { alert(`Could not save entry: ${error.message}`); }
+}
+
+async function deleteTimeEntryFromForm() {
+  const form = document.getElementById('timeEntryForm'), id = form.dataset.entryId;
+  if (!id || !hasProjectEditAccess() || !confirm('Delete this time entry?')) return;
+  try {
+    await api(`/api/time-entries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    document.getElementById('timeEntryModal').classList.add('hidden');
+    form.reset();
+    form.dataset.entryId = '';
+    await loadTimeEntries();
+    await loadSchedule();
+  } catch (error) { alert(`Could not delete entry: ${error.message}`); }
 }
 
 async function toggleTimeTimer() {
@@ -2591,6 +2634,7 @@ function renderPeopleSelects() {
   document.querySelectorAll('#expenseForm select[name="user_id"], #scheduleForm select[name="user_id"]').forEach(select => { const previous = select.value; select.innerHTML = options; if (previous) select.value = previous; });
   const scheduleAssignment = document.querySelector('#scheduleForm select[name="task_folder_ref"]');
   if (scheduleAssignment) renderFolderTaskSelect(scheduleAssignment, scheduleAssignment.value);
+  document.getElementById('scheduleBillableLabel').hidden = !currentProject?.billing_enabled;
 }
 
 function renderBilling() {
@@ -2741,10 +2785,17 @@ async function loadSchedule() {
     const assignments = await api(`/api/projects/${encodeURIComponent(projectId)}/schedule`);
     if (projectId !== currentProjectId || selectionVersion !== projectSelectionVersion) return;
     timeSchedule = assignments;
+    if (currentView === 'time') renderTimeCalendar();
     document.getElementById('scheduleList').innerHTML = timeSchedule.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Starts</th><th>Ends</th><th>Person</th><th>Assignment</th><th>Status</th><th>Actions</th></tr></thead><tbody>${timeSchedule.map(item => {
       const assignedToViewer = item.user_id === currentUser?.id;
       const assignment = item.task_title || item.folder_name || item.title || 'Scheduled';
-      const repeatLabel = item.series_id ? `<small>Repeats ${escapeHtml(item.repeat_frequency)} through ${escapeHtml(item.repeat_until || '')}</small>` : '';
+      let repeatDays = [];
+      try { repeatDays = JSON.parse(item.repeat_days_json || '[]'); } catch { }
+      const repeatDayLabels = repeatDays.map(day => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][Number(day)]).filter(Boolean);
+      const repeatText = item.repeat_frequency === 'weekly' && repeatDayLabels.length
+        ? `every ${Number(item.repeat_interval) > 1 ? `${item.repeat_interval} weeks on ` : 'week on '}${repeatDayLabels.join(', ')}`
+        : `${item.repeat_frequency}${Number(item.repeat_interval) > 1 ? ` every ${item.repeat_interval}` : ''}`;
+      const repeatLabel = item.series_id ? `<small>Repeats ${escapeHtml(repeatText)} through ${escapeHtml(item.repeat_until || '')}</small>` : '';
       return `<tr><td>${escapeHtml(new Date(item.starts_at).toLocaleString())}</td><td>${escapeHtml(new Date(item.ends_at).toLocaleString())}</td><td>${escapeHtml(item.person_name)}</td><td>${escapeHtml(assignment)}${repeatLabel}</td><td>${item.completed_at ? 'Completed' : 'Planned'}</td><td>${item.completed_at
         ? `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-edit-scheduled-entry="${escapeHtml(item.time_entry_id)}">Edit time entry</button>` : ''}`
         : `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-complete-schedule="${escapeHtml(item.id)}">Complete & add time</button>` : ''}${hasProjectEditAccess() ? ` <button class="btn-secondary" data-edit-schedule="${escapeHtml(item.id)}">Edit</button> <button class="btn-secondary" data-delete-schedule="${escapeHtml(item.id)}">Delete</button>` : ''}`}</td></tr>`;
@@ -2758,9 +2809,25 @@ async function loadSchedule() {
 
 function renderScheduleRepeatFields() {
   const form = document.getElementById('scheduleForm'), repeating = Boolean(form.elements.repeat_frequency.value) && !form.elements.assignment_id.value;
-  document.querySelectorAll('.schedule-repeat-detail').forEach(element => { element.hidden = !repeating; element.querySelector('input').disabled = !repeating; });
+  const weekly = repeating && form.elements.repeat_frequency.value === 'weekly';
+  document.querySelectorAll('.schedule-repeat-detail').forEach(element => {
+    const visible = element.classList.contains('schedule-repeat-weekdays') ? weekly : repeating;
+    element.hidden = !visible;
+    element.querySelectorAll('input').forEach(input => { input.disabled = !visible; });
+  });
   form.elements.repeat_until.required = repeating;
   form.elements.repeat_frequency.disabled = Boolean(form.elements.assignment_id.value);
+  if (weekly) defaultScheduleRepeatDay();
+}
+
+function defaultScheduleRepeatDay() {
+  const form = document.getElementById('scheduleForm');
+  if (form.elements.repeat_frequency.value !== 'weekly') return;
+  const days = [...form.querySelectorAll('input[name="repeat_days"]')];
+  if (days.some(input => input.checked) || !form.elements.starts_at.value) return;
+  const day = new Date(form.elements.starts_at.value).getDay();
+  const selected = days.find(input => Number(input.value) === day);
+  if (selected) selected.checked = true;
 }
 
 function resetScheduleForm() {
@@ -2768,8 +2835,10 @@ function resetScheduleForm() {
   form.reset();
   form.elements.assignment_id.value = '';
   form.elements.repeat_interval.value = '1';
+  form.elements.billable.checked = true;
   form.querySelector('button[type="submit"]').textContent = 'Add assignment';
   document.getElementById('scheduleCancelEdit').hidden = true;
+  document.getElementById('scheduleDeleteEdit').hidden = true;
   renderFolderTaskSelect(form.elements.task_folder_ref, '');
   renderScheduleRepeatFields();
   form.querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
@@ -2788,15 +2857,17 @@ function editScheduleAssignment(id) {
   form.elements.starts_at.value = toLocalDateTimeInput(item.starts_at);
   form.elements.ends_at.value = toLocalDateTimeInput(item.ends_at);
   form.elements.notes.value = item.notes || '';
+  form.elements.billable.checked = item.billable !== 0;
   form.elements.repeat_frequency.value = '';
   form.querySelector('button[type="submit"]').textContent = 'Save assignment';
   document.getElementById('scheduleCancelEdit').hidden = false;
+  document.getElementById('scheduleDeleteEdit').hidden = false;
   renderScheduleRepeatFields();
   form.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function addScheduleAssignment(event) {
-  event.preventDefault(); const form = event.currentTarget, body = Object.fromEntries(new FormData(form));
+  event.preventDefault(); const form = event.currentTarget, formData = new FormData(form), body = Object.fromEntries(formData);
   const assignmentId = body.assignment_id;
   delete body.assignment_id;
   if (assignmentId && !timeSchedule.some(item => item.id === assignmentId)) {
@@ -2805,11 +2876,13 @@ async function addScheduleAssignment(event) {
     return;
   }
   const assignmentRef = body.task_folder_ref || '';
+  body.billable = form.elements.billable.checked;
+  body.repeat_days = formData.getAll('repeat_days').map(Number);
   body.task_id = assignmentRef.startsWith('task:') ? assignmentRef.slice(5) : '';
   body.folder_id = assignmentRef.startsWith('folder:') ? assignmentRef.slice(7) : '';
   delete body.task_folder_ref;
   body.starts_at = new Date(body.starts_at).toISOString(); body.ends_at = new Date(body.ends_at).toISOString();
-  if (assignmentId) { delete body.repeat_frequency; delete body.repeat_interval; delete body.repeat_until; }
+  if (assignmentId) { delete body.repeat_frequency; delete body.repeat_interval; delete body.repeat_until; delete body.repeat_days; }
   try {
     if (assignmentId) await api(`/api/schedule/${encodeURIComponent(assignmentId)}`, { method: 'PUT', body: JSON.stringify(body) });
     else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`, { method: 'POST', body: JSON.stringify(body) });
@@ -2826,15 +2899,7 @@ async function handleScheduleListAction(event) {
   if (edit) { editScheduleAssignment(edit.dataset.editSchedule); return; }
   const complete = event.target.closest('[data-complete-schedule]');
   if (complete) {
-    try {
-      const result = await api(`/api/schedule/${encodeURIComponent(complete.dataset.completeSchedule)}/complete`, { method: 'POST' });
-      await loadTimeEntries(); await loadSchedule();
-      const entry = timeEntries.find(item => item.id === result.time_entry_id);
-      if (entry) openTimeEntryForm(entry);
-    } catch (error) {
-      if (error.message === 'Assignment not found') await loadSchedule();
-      alert(`Could not complete scheduled time: ${error.message}`);
-    }
+    await completeScheduleAssignment(complete.dataset.completeSchedule);
     return;
   }
   const editEntry = event.target.closest('[data-edit-scheduled-entry]');
@@ -2848,6 +2913,30 @@ async function handleScheduleListAction(event) {
   catch (error) {
     if (error.message === 'Assignment not found') await loadSchedule();
     alert(`Could not delete assignment: ${error.message}`);
+  }
+}
+
+async function completeScheduleAssignment(id) {
+  try {
+    await api(`/api/schedule/${encodeURIComponent(id)}/complete`, { method: 'POST' });
+    await loadTimeEntries();
+    await loadSchedule();
+  } catch (error) {
+    if (error.message === 'Assignment not found') await loadSchedule();
+    alert(`Could not complete scheduled time: ${error.message}`);
+  }
+}
+
+async function deleteEditedScheduleAssignment() {
+  const id = document.getElementById('scheduleForm').elements.assignment_id.value;
+  if (!id) return;
+  try {
+    await api(`/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    resetScheduleForm();
+    await loadSchedule();
+  } catch (error) {
+    if (error.message === 'Assignment not found') await loadSchedule();
+    alert(`Could not delete schedule: ${error.message}`);
   }
 }
 
