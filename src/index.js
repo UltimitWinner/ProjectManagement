@@ -2380,13 +2380,6 @@ app.put('/api/projects/:id', async (c) => {
   const holidays = normalizeHolidayDates(body.holidays, existingHolidays);
   const projectDates = normalizeProjectDateRange(body.start_date === undefined ? existingProject.start_date : body.start_date, body.end_date === undefined ? existingProject.end_date : body.end_date);
   if (!projectDates.valid) return c.json({ error: projectDates.error }, 400);
-  const outOfRangeTask = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND (
-    (? IS NOT NULL AND (start_date < ? OR due_date < ? OR repeat_until < ? OR substr(open_at, 1, 10) < ?)) OR
-    (? IS NOT NULL AND (start_date > ? OR due_date > ? OR repeat_until > ? OR substr(open_at, 1, 10) > ?))
-  ) LIMIT 1`).bind(id,
-    projectDates.startDate, projectDates.startDate, projectDates.startDate, projectDates.startDate, projectDates.startDate,
-    projectDates.endDate, projectDates.endDate, projectDates.endDate, projectDates.endDate, projectDates.endDate).first();
-  if (outOfRangeTask) return c.json({ error: 'Adjust or clear task dates outside the new project date range before saving it.' }, 400);
   let existingStatusOptions;
   try { existingStatusOptions = JSON.parse(existingProject.status_options_json || '{"todo":[],"in_progress":[],"done":[]}'); } catch { existingStatusOptions = { todo: [], in_progress: [], done: [] }; }
   const cleanedStatusOptions = normalizeStatusOptions(body.status_options === undefined ? existingStatusOptions : body.status_options);
@@ -3368,7 +3361,7 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
     return c.json({ error: 'task_ids must be an array of unique task IDs.' }, 400);
   }
 
-  const { results: projectTasks } = await db.prepare('SELECT id, sort_order, status, status_label FROM tasks WHERE project_id = ?').bind(projectId).all();
+  const { results: projectTasks } = await db.prepare('SELECT id, sort_order, status, status_label, start_date, due_date, open_at, repeat_until FROM tasks WHERE project_id = ?').bind(projectId).all();
   const projectStatusRow = await db.prepare('SELECT status_options_json FROM projects WHERE id = ?').bind(projectId).first();
   let configuredStatuses = {};
   try { configuredStatuses = JSON.parse(projectStatusRow?.status_options_json || '{}'); } catch { }
@@ -3384,6 +3377,14 @@ app.patch('/api/projects/:id/tasks/order', async (c) => {
   if (!statusLabels || typeof statusLabels !== 'object' || Array.isArray(statusLabels)
     || Object.entries(statusLabels).some(([id, label]) => !existingIds.has(id) || typeof label !== 'string' || label.trim().length > 60)) {
     return c.json({ error: 'status_labels must map project task IDs to labels of 60 characters or fewer.' }, 400);
+  }
+  const phaseChangedIds = new Set([...Object.keys(statuses), ...Object.keys(statusLabels)]);
+  if (phaseChangedIds.size) {
+    const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+    for (const taskId of phaseChangedIds) {
+      const dateError = taskDateRangeError(existingTasks.get(taskId), projectDates);
+      if (dateError) return c.json({ error: dateError }, 400);
+    }
   }
 
   const editedTaskIds = new Set(taskIds.filter((id, index) => {
@@ -3419,7 +3420,7 @@ app.patch('/api/tasks/:id/folder', async (c) => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const db = c.env.DB;
   const taskId = c.req.param('id');
-  const task = await db.prepare('SELECT id, project_id FROM tasks WHERE id = ?').bind(taskId).first();
+  const task = await db.prepare('SELECT id, project_id, start_date, due_date, open_at, repeat_until FROM tasks WHERE id = ?').bind(taskId).first();
   if (!task) return c.json({ error: 'Task not found' }, 404);
   const access = await getProjectAccessLevel(db, task.project_id, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit permission on project' }, 403);
@@ -3427,6 +3428,9 @@ app.patch('/api/tasks/:id/folder', async (c) => {
   let body;
   try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
   const folderId = sanitizeString(body?.folder_id || '', 50);
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
+  const dateError = taskDateRangeError(task, projectDates);
+  if (dateError) return c.json({ error: dateError }, 400);
   if (folderId) {
     const folder = await db.prepare('SELECT id FROM folders WHERE id = ? AND project_id = ?').bind(folderId, task.project_id).first();
     if (!folder) return c.json({ error: 'The destination folder must belong to this project.' }, 400);
@@ -3605,6 +3609,14 @@ app.patch('/api/projects/:id/tasks/bulk-dependencies', async (c) => {
     .bind(projectId, ...taskIds).all();
   const existingIds = new Set((results || []).map(task => task.id));
   if (existingIds.size !== taskIds.length) return c.json({ error: 'Every task and dependency must belong to this project.' }, 400);
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+  const editableTasks = new Set(updates.map(item => item.task_id));
+  const { results: datedTasks } = await db.prepare(`SELECT id, start_date, due_date, open_at, repeat_until FROM tasks
+    WHERE project_id = ? AND id IN (${[...editableTasks].map(() => '?').join(',')})`).bind(projectId, ...editableTasks).all();
+  for (const task of datedTasks || []) {
+    const dateError = taskDateRangeError(task, projectDates);
+    if (dateError) return c.json({ error: dateError }, 400);
+  }
 
   const statements = [];
   for (const item of updates) {
@@ -3766,6 +3778,11 @@ app.patch('/api/tasks/:id/field', async (c) => {
   try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
   const field = body?.field;
   const value = body?.value;
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
+  if (field !== 'start_date' && field !== 'due_date') {
+    const dateError = taskDateRangeError(task, projectDates);
+    if (dateError) return c.json({ error: dateError }, 400);
+  }
 
   // Inline edits are restricted to one validated field so a stale list row cannot overwrite other task changes.
   if (field === 'custom_value') {
@@ -3848,7 +3865,6 @@ app.patch('/api/tasks/:id/field', async (c) => {
         return c.json({ error: 'Enter a valid calendar date.' }, 400);
       }
     }
-    const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
     const dateError = taskDateRangeError({ ...task, [field]: cleanValue }, projectDates);
     if (dateError) return c.json({ error: dateError }, 400);
   } else if (field === 'progress') {
@@ -3872,7 +3888,7 @@ app.patch('/api/tasks/:id/status', async (c) => {
 
   const db = c.env.DB;
   const id = c.req.param('id');
-  const task = await db.prepare('SELECT project_id FROM tasks WHERE id = ?').bind(id).first();
+  const task = await db.prepare('SELECT project_id, start_date, due_date, open_at, repeat_until FROM tasks WHERE id = ?').bind(id).first();
   if (!task) return c.json({ error: 'Task not found' }, 404);
 
   const access = await getProjectAccessLevel(db, task.project_id, user);
@@ -3882,6 +3898,9 @@ app.patch('/api/tasks/:id/status', async (c) => {
   if (!['todo', 'in_progress', 'done'].includes(status)) {
     return c.json({ error: 'Invalid task status' }, 400);
   }
+  const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(task.project_id).first();
+  const dateError = taskDateRangeError(task, projectDates);
+  if (dateError) return c.json({ error: dateError }, 400);
 
   await db.prepare('UPDATE tasks SET status = ?, last_edited_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(status, user.id, id).run();
   return c.json({ success: true, status });

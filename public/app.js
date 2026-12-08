@@ -192,7 +192,7 @@ function setupEventListeners() {
   });
   document.getElementById('timeCalendarPrev').addEventListener('click', () => shiftTimeCalendar(-1));
   document.getElementById('timeCalendarNext').addEventListener('click', () => shiftTimeCalendar(1));
-  document.getElementById('timeCalendarToday').addEventListener('click', () => { document.getElementById('timeCalendarDate').value = new Date().toISOString().slice(0, 10); renderTimeCalendar(); });
+  document.getElementById('timeCalendarToday').addEventListener('click', () => { document.getElementById('timeCalendarDate').value = localDateString(new Date()); renderTimeCalendar(); });
   document.getElementById('enablePushNotifications').addEventListener('click', enablePushNotifications);
   document.getElementById('disablePushNotifications').addEventListener('click', disablePushNotifications);
   document.getElementById('timeEntriesBody').addEventListener('click', handleTimeEntryAction);
@@ -1222,6 +1222,11 @@ function applyGanttDateRange() {
     alert('Choose a start date and an end date on or after the start date.');
     return;
   }
+  if ((currentProject?.start_date && rangeStart < currentProject.start_date)
+    || (currentProject?.end_date && rangeEnd > currentProject.end_date)) {
+    alert('Choose dates within the project date range.');
+    return;
+  }
   const preferences = getGanttPreferences();
   preferences.rangeStart = rangeStart;
   preferences.rangeEnd = rangeEnd;
@@ -1747,6 +1752,9 @@ async function selectProject(id) {
     timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
     timeBusinessMembers = [];
     timeBudgets = { project_budget: 0, folders: [] };
+    timeSchedule = [];
+    timeSheets = [];
+    document.getElementById('scheduleList').textContent = 'Loading schedule…';
     runningTaskTimers = [];
     taskActualsLoadedAt = Date.now();
     ganttTimeDataLoaded = false;
@@ -1755,6 +1763,7 @@ async function selectProject(id) {
   currentProject = projects.find(p => p.id === id);
   if (!currentProject) return;
   currentProjectAccess = currentProject.user_access_level || 'none';
+  if (projectChanged) resetScheduleForm();
   loadListPreferences();
 
   if (projectChanged) renderCurrentView();
@@ -2168,13 +2177,32 @@ function renderTimeDashboard(entries) {
   document.getElementById('timePieLegend').innerHTML = topLevel.map(item => `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)}</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Show chart callout for ${escapeHtml(item.label)}" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`).join('');
 }
 
+function isDateWithinProjectBounds(dateValue) {
+  const dateKey = typeof dateValue === 'string' ? dateValue : localDateString(dateValue);
+  return (!currentProject?.start_date || dateKey >= currentProject.start_date)
+    && (!currentProject?.end_date || dateKey <= currentProject.end_date);
+}
+
 function shiftTimeCalendar(delta) {
   const input = document.getElementById('timeCalendarDate');
-  const date = new Date(`${input.value || new Date().toISOString().slice(0, 10)}T12:00:00`);
+  const date = new Date(`${input.value || localDateString(new Date())}T12:00:00`);
   const mode = document.getElementById('timeCalendarMode').value;
-  if (mode === 'month') date.setMonth(date.getMonth() + delta);
+  if (mode === 'month') {
+    const dayOfMonth = date.getDate();
+    date.setDate(1);
+    date.setMonth(date.getMonth() + delta);
+    date.setDate(Math.min(dayOfMonth, new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()));
+  }
   else date.setDate(date.getDate() + delta * (mode === 'week' ? 7 : 1));
-  input.value = date.toISOString().slice(0, 10);
+  if (mode === 'month') {
+    const monthStart = new Date(date.getFullYear(), date.getMonth(), 1);
+    const monthEnd = new Date(date.getFullYear(), date.getMonth() + 1, 0);
+    if ((currentProject?.start_date && localDateString(monthEnd) < currentProject.start_date)
+      || (currentProject?.end_date && localDateString(monthStart) > currentProject.end_date)) return;
+    if (currentProject?.start_date && localDateString(date) < currentProject.start_date) date.setTime(new Date(`${currentProject.start_date}T12:00:00`).getTime());
+    if (currentProject?.end_date && localDateString(date) > currentProject.end_date) date.setTime(new Date(`${currentProject.end_date}T12:00:00`).getTime());
+  } else if (!isDateWithinProjectBounds(date)) return;
+  input.value = localDateString(date);
   renderTimeCalendar();
 }
 
@@ -2182,7 +2210,11 @@ function renderTimeCalendar() {
   const grid = document.getElementById('timeCalendarGrid');
   if (!grid) return;
   const input = document.getElementById('timeCalendarDate');
-  if (!input.value) input.value = new Date().toISOString().slice(0, 10);
+  if (!input.value) input.value = localDateString(new Date());
+  input.min = currentProject?.start_date || '';
+  input.max = currentProject?.end_date || '';
+  if (!isDateWithinProjectBounds(input.value)) input.value = input.value < (currentProject?.start_date || '')
+    ? currentProject.start_date : currentProject.end_date;
   const selected = new Date(`${input.value}T12:00:00`), mode = document.getElementById('timeCalendarMode').value;
   const hideNonWorking = document.getElementById('timeHideNonWorking').checked;
   let nonWorkingDays = currentProject?.non_working_days || currentProject?.non_working_days_json || [0, 6];
@@ -2195,6 +2227,26 @@ function renderTimeCalendar() {
   if (mode === 'month') { start.setDate(1); start.setDate(start.getDate() - start.getDay()); }
   const count = mode === 'month' ? 42 : mode === 'week' ? 7 : 1;
   const days = Array.from({ length: count }, (_, index) => { const date = new Date(start); date.setDate(date.getDate() + index); return date; });
+  const previousDate = new Date(selected), nextDate = new Date(selected);
+  if (mode === 'month') {
+    const dayOfMonth = selected.getDate();
+    previousDate.setDate(1); previousDate.setMonth(previousDate.getMonth() - 1);
+    previousDate.setDate(Math.min(dayOfMonth, new Date(previousDate.getFullYear(), previousDate.getMonth() + 1, 0).getDate()));
+    nextDate.setDate(1); nextDate.setMonth(nextDate.getMonth() + 1);
+    nextDate.setDate(Math.min(dayOfMonth, new Date(nextDate.getFullYear(), nextDate.getMonth() + 1, 0).getDate()));
+  } else {
+    previousDate.setDate(previousDate.getDate() - (mode === 'week' ? 7 : 1));
+    nextDate.setDate(nextDate.getDate() + (mode === 'week' ? 7 : 1));
+  }
+  const previousAllowed = mode === 'month'
+    ? (!currentProject?.start_date || localDateString(new Date(previousDate.getFullYear(), previousDate.getMonth() + 1, 0)) >= currentProject.start_date)
+    : isDateWithinProjectBounds(previousDate);
+  const nextAllowed = mode === 'month'
+    ? (!currentProject?.end_date || localDateString(new Date(nextDate.getFullYear(), nextDate.getMonth(), 1)) <= currentProject.end_date)
+    : isDateWithinProjectBounds(nextDate);
+  document.getElementById('timeCalendarPrev').disabled = !previousAllowed;
+  document.getElementById('timeCalendarNext').disabled = !nextAllowed;
+  document.getElementById('timeCalendarToday').disabled = !isDateWithinProjectBounds(new Date());
   const startLabel = days[0], endLabel = days.at(-1);
   document.getElementById('timeCalendarRange').textContent = mode === 'day'
     ? selected.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
@@ -2202,7 +2254,8 @@ function renderTimeCalendar() {
   const dayKey = date => localDateString(date);
   const isHoliday = date => holidays.has(dayKey(date));
   const isNonWorking = date => nonWorking.has(date.getDay());
-  const isHiddenDay = date => hideNonWorking && (isNonWorking(date) || isHoliday(date));
+  const isInBounds = date => isDateWithinProjectBounds(date);
+  const isHiddenDay = date => !isInBounds(date) || (hideNonWorking && (isNonWorking(date) || isHoliday(date)));
   const dayEntries = date => {
     const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
     const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
@@ -2213,10 +2266,11 @@ function renderTimeCalendar() {
     const date = task.due_date || task.start_date;
     if (date) { if (!tasksByDay.has(date)) tasksByDay.set(date, []); tasksByDay.get(date).push(task); }
   });
-  const dayTasks = date => tasksByDay.get(date.toISOString().slice(0, 10)) || [];
+  const dayTasks = date => tasksByDay.get(localDateString(date)) || [];
   if (mode === 'month') {
     grid.className = 'time-calendar-grid month';
     grid.innerHTML = days.map(date => {
+      const inBounds = isInBounds(date);
       const entries = isHiddenDay(date) ? [] : dayEntries(date);
       const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
       const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
@@ -2227,7 +2281,7 @@ function renderTimeCalendar() {
         return `<button class="time-month-bar" title="${escapeHtml(entry.title || 'Tracked time')} - ${escapeHtml(entry.user_name)}" style="--bar-start:${begins / 1440 * 100}%;--bar-width:${Math.max(0.8, (ends - begins) / 1440 * 100)}%;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"></button>`;
       }).join('');
       const scheduled = isHiddenDay(date) ? [] : dayTasks(date);
-      return `<article class="time-calendar-day ${isHiddenDay(date) ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
+      return `<article class="time-calendar-day ${!inBounds ? 'calendar-out-of-bounds' : ''} ${isHiddenDay(date) && inBounds ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : !inBounds ? 'Outside project' : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
     }).join('');
     days.forEach((date, index) => {
       const day = grid.children[index];
@@ -2235,6 +2289,7 @@ function renderTimeCalendar() {
       day.classList.toggle('calendar-holiday', holiday);
       day.classList.toggle('calendar-non-working', offDay && !holiday);
       day.classList.toggle('calendar-today', dayKey(date) === todayKey);
+      day.classList.toggle('calendar-out-of-bounds', !isInBounds(date));
       if (holiday) {
         const marker = document.createElement('small'); marker.className = 'calendar-day-marker'; marker.textContent = 'Holiday';
         day.insertBefore(marker, day.firstChild);
@@ -2245,7 +2300,7 @@ function renderTimeCalendar() {
     });
   } else {
     grid.className = `time-calendar-grid timeline ${mode}`;
-    grid.innerHTML = renderTimeTimeline(days, isHiddenDay, { holidays, nonWorking, todayKey });
+    grid.innerHTML = renderTimeTimeline(days, isHiddenDay, { holidays, nonWorking, todayKey, isInBounds });
   }
 }
 
@@ -2256,9 +2311,11 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
   const color = currentProject?.color || '#38d8aa';
   const dayColumns = days.map((date, index) => {
     const key = localDateString(date), holiday = calendar.holidays.has(key), offDay = calendar.nonWorking.has(date.getDay());
-    const dayClass = holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : '';
-    const current = key === nowKey;
+    const inBounds = calendar.isInBounds(date);
+    const dayClass = `${!inBounds ? 'calendar-out-of-bounds' : ''} ${holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : ''}`;
+    const current = inBounds && key === nowKey;
     const nowLine = current ? `<div class="time-now-line" style="top:${nowMinute}px;--now-color:${escapeHtml(color)}"><i></i></div>` : '';
+    if (!inBounds) return `<div class="time-timeline-day ${dayClass}" style="grid-column:${index + 2};grid-row:1"></div>`;
     if (isHiddenDay(date)) return `<div class="time-timeline-day non-working-hidden ${dayClass}" style="grid-column:${index + 2};grid-row:1">${nowLine}</div>`;
     const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
     const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
@@ -2268,7 +2325,7 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
       const top = (startAt - dayStart) / 60000, duration = Math.max(12, (endAt - startAt) / 60000);
       return `<button class="time-timeline-event" style="--event-top:${top}px;--event-height:${duration}px;--folder-color:${escapeHtml(entry.folder_color || '#25c2fd')}" data-time-calendar-entry="${escapeHtml(entry.id)}"><strong>${escapeHtml(entry.title || 'Tracked time')}</strong><small>${escapeHtml(entry.user_name)} - ${startAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} to ${endAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</small></button>`;
     }).join('');
-    const scheduled = (document.getElementById('timeShowTaskSchedule').checked ? sortedTasks() : []).filter(task => (task.due_date || task.start_date) === date.toISOString().slice(0, 10)).map(task => {
+    const scheduled = (document.getElementById('timeShowTaskSchedule').checked ? sortedTasks() : []).filter(task => (task.due_date || task.start_date) === localDateString(date)).map(task => {
       const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
       return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
     }).join('');
@@ -2277,8 +2334,9 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
   const hours = Array.from({ length: 24 }, (_, hour) => `<span style="top:${hour * 60}px">${String(hour).padStart(2, '0')}:00</span>`).join('');
   const headers = days.map((date, index) => {
     const key = localDateString(date), holiday = calendar.holidays.has(key), offDay = calendar.nonWorking.has(date.getDay());
-    const dayClass = `${isHiddenDay(date) ? 'non-working-hidden' : ''} ${holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : ''} ${key === nowKey ? 'calendar-today' : ''}`;
-    const marker = holiday ? '<small>Holiday</small>' : offDay ? '<small>Non-working</small>' : '';
+    const inBounds = calendar.isInBounds(date);
+    const dayClass = `${!inBounds ? 'calendar-out-of-bounds' : isHiddenDay(date) ? 'non-working-hidden' : ''} ${holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : ''} ${inBounds && key === nowKey ? 'calendar-today' : ''}`;
+    const marker = !inBounds ? '<small>Outside project</small>' : holiday ? '<small>Holiday</small>' : offDay ? '<small>Non-working</small>' : '';
     return `<span class="${dayClass}" style="grid-column:${index + 2};grid-row:1">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}${marker}</span>`;
   }).join('');
   return `<div class="time-timeline-header" style="grid-template-columns:55px ${columns}"><span style="grid-column:1">Time</span>${headers}</div><div class="time-timeline-body" style="grid-template-columns:55px ${columns}"><div class="time-timeline-hours">${hours}</div>${dayColumns}</div>`;
@@ -2672,14 +2730,17 @@ async function reviewTimesheet(event) {
 }
 
 async function loadSchedule() {
-  if (!currentProjectId) return;
+  const projectId = currentProjectId, selectionVersion = projectSelectionVersion;
+  if (!projectId) return;
   renderPeopleSelects();
   const scheduleForm = document.getElementById('scheduleForm');
   scheduleForm.querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
   scheduleForm.elements.assignment_id.disabled = false;
   document.getElementById('scheduleCancelEdit').disabled = false;
   try {
-    timeSchedule = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`);
+    const assignments = await api(`/api/projects/${encodeURIComponent(projectId)}/schedule`);
+    if (projectId !== currentProjectId || selectionVersion !== projectSelectionVersion) return;
+    timeSchedule = assignments;
     document.getElementById('scheduleList').innerHTML = timeSchedule.length ? `<div class="time-table-wrap"><table class="data-table"><thead><tr><th>Starts</th><th>Ends</th><th>Person</th><th>Assignment</th><th>Status</th><th>Actions</th></tr></thead><tbody>${timeSchedule.map(item => {
       const assignedToViewer = item.user_id === currentUser?.id;
       const assignment = item.task_title || item.folder_name || item.title || 'Scheduled';
@@ -2688,7 +2749,11 @@ async function loadSchedule() {
         ? `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-edit-scheduled-entry="${escapeHtml(item.time_entry_id)}">Edit time entry</button>` : ''}`
         : `${(assignedToViewer || hasProjectEditAccess()) ? `<button class="btn-secondary" data-complete-schedule="${escapeHtml(item.id)}">Complete & add time</button>` : ''}${hasProjectEditAccess() ? ` <button class="btn-secondary" data-edit-schedule="${escapeHtml(item.id)}">Edit</button> <button class="btn-secondary" data-delete-schedule="${escapeHtml(item.id)}">Delete</button>` : ''}`}</td></tr>`;
     }).join('')}</tbody></table></div>` : '<p>No scheduled assignments yet.</p>';
-  } catch (error) { document.getElementById('scheduleList').textContent = `Could not load schedule: ${error.message}`; }
+  } catch (error) {
+    if (projectId === currentProjectId && selectionVersion === projectSelectionVersion) {
+      document.getElementById('scheduleList').textContent = `Could not load schedule: ${error.message}`;
+    }
+  }
 }
 
 function renderScheduleRepeatFields() {
@@ -2734,6 +2799,11 @@ async function addScheduleAssignment(event) {
   event.preventDefault(); const form = event.currentTarget, body = Object.fromEntries(new FormData(form));
   const assignmentId = body.assignment_id;
   delete body.assignment_id;
+  if (assignmentId && !timeSchedule.some(item => item.id === assignmentId)) {
+    await loadSchedule();
+    alert('This schedule assignment is no longer available. The schedule has been refreshed.');
+    return;
+  }
   const assignmentRef = body.task_folder_ref || '';
   body.task_id = assignmentRef.startsWith('task:') ? assignmentRef.slice(5) : '';
   body.folder_id = assignmentRef.startsWith('folder:') ? assignmentRef.slice(7) : '';
@@ -2745,7 +2815,10 @@ async function addScheduleAssignment(event) {
     else await api(`/api/projects/${encodeURIComponent(currentProjectId)}/schedule`, { method: 'POST', body: JSON.stringify(body) });
     resetScheduleForm(); await loadSchedule();
   }
-  catch (error) { alert(`Could not add schedule assignment: ${error.message}`); }
+  catch (error) {
+    if (error.message === 'Assignment not found') await loadSchedule();
+    alert(`Could not save schedule assignment: ${error.message}`);
+  }
 }
 
 async function handleScheduleListAction(event) {
@@ -2758,7 +2831,10 @@ async function handleScheduleListAction(event) {
       await loadTimeEntries(); await loadSchedule();
       const entry = timeEntries.find(item => item.id === result.time_entry_id);
       if (entry) openTimeEntryForm(entry);
-    } catch (error) { alert(`Could not complete scheduled time: ${error.message}`); }
+    } catch (error) {
+      if (error.message === 'Assignment not found') await loadSchedule();
+      alert(`Could not complete scheduled time: ${error.message}`);
+    }
     return;
   }
   const editEntry = event.target.closest('[data-edit-scheduled-entry]');
@@ -2769,7 +2845,10 @@ async function handleScheduleListAction(event) {
   }
   const remove = event.target.closest('[data-delete-schedule]'); if (!remove) return;
   try { await api(`/api/schedule/${encodeURIComponent(remove.dataset.deleteSchedule)}`, { method: 'DELETE' }); await loadSchedule(); }
-  catch (error) { alert(`Could not delete assignment: ${error.message}`); }
+  catch (error) {
+    if (error.message === 'Assignment not found') await loadSchedule();
+    alert(`Could not delete assignment: ${error.message}`);
+  }
 }
 
 function exportTimeReportPdf() {
@@ -4377,7 +4456,10 @@ function listEditSelect(field, options, value, label, multiple = false) {
 }
 
 function listEditInput(field, value, label, type = 'text', extraAttributes = '') {
-  return `<input class="list-edit-control" data-list-field="${escapeHtml(field)}" type="${type}" value="${escapeHtml(value ?? '')}" aria-label="${escapeHtml(label)}" ${extraAttributes}>`;
+  const dateBounds = type === 'date' && ['start_date', 'due_date'].includes(field)
+    ? `${currentProject?.start_date ? `min="${escapeHtml(currentProject.start_date)}"` : ''} ${currentProject?.end_date ? `max="${escapeHtml(currentProject.end_date)}"` : ''}`
+    : '';
+  return `<input class="list-edit-control" data-list-field="${escapeHtml(field)}" type="${type}" value="${escapeHtml(value ?? '')}" aria-label="${escapeHtml(label)}" ${dateBounds} ${extraAttributes}>`;
 }
 
 function listFolderOptions() {
@@ -4644,7 +4726,8 @@ function renderGanttView() {
     if (dueDate > maxDate) maxDate = new Date(dueDate);
   }
 
-  if (preferences.rangeStart && preferences.rangeEnd && preferences.rangeEnd >= preferences.rangeStart) {
+  const customRangeRequested = Boolean(preferences.rangeStart && preferences.rangeEnd && preferences.rangeEnd >= preferences.rangeStart);
+  if (customRangeRequested) {
     minDate = new Date(`${preferences.rangeStart}T00:00:00`);
     maxDate = new Date(`${preferences.rangeEnd}T00:00:00`);
     maxDate.setDate(maxDate.getDate() + 1);
@@ -4654,6 +4737,34 @@ function renderGanttView() {
     minDate.setDate(minDate.getDate() - 3);
     maxDate.setDate(maxDate.getDate() + 8);
   }
+  const projectStart = currentProject?.start_date ? new Date(`${currentProject.start_date}T00:00:00`) : null;
+  const projectEndExclusive = currentProject?.end_date ? new Date(`${currentProject.end_date}T00:00:00`) : null;
+  if (projectEndExclusive) projectEndExclusive.setDate(projectEndExclusive.getDate() + 1);
+  if (projectStart && minDate < projectStart) minDate = new Date(projectStart);
+  if (projectEndExclusive && maxDate > projectEndExclusive) maxDate = new Date(projectEndExclusive);
+  if (maxDate <= minDate) {
+    if (projectStart && projectEndExclusive) {
+      minDate = new Date(projectStart);
+      maxDate = new Date(projectEndExclusive);
+    } else if (projectStart) {
+      minDate = new Date(projectStart);
+      maxDate = new Date(projectStart); maxDate.setDate(maxDate.getDate() + 30);
+    } else if (projectEndExclusive) {
+      maxDate = new Date(projectEndExclusive);
+      minDate = new Date(projectEndExclusive); minDate.setDate(minDate.getDate() - 30);
+    } else {
+      maxDate = new Date(minDate); maxDate.setDate(maxDate.getDate() + 1);
+    }
+  }
+  if (customRangeRequested) {
+    const visibleEnd = new Date(maxDate); visibleEnd.setDate(visibleEnd.getDate() - 1);
+    const boundedStart = localDateString(minDate), boundedEnd = localDateString(visibleEnd);
+    if (preferences.rangeStart !== boundedStart || preferences.rangeEnd !== boundedEnd) {
+      preferences.rangeStart = boundedStart;
+      preferences.rangeEnd = boundedEnd;
+      saveGanttPreferences(preferences);
+    }
+  }
   const lastVisibleDate = new Date(maxDate);
   lastVisibleDate.setDate(lastVisibleDate.getDate() - 1);
   // Only materialize repetitions intersecting the visible chart range; later dates are generated on range changes.
@@ -4661,7 +4772,7 @@ function renderGanttView() {
     start: localDateString(minDate),
     end: localDateString(lastVisibleDate)
   });
-  const hasCustomRange = Boolean(preferences.rangeStart && preferences.rangeEnd && preferences.rangeEnd >= preferences.rangeStart);
+  const hasCustomRange = customRangeRequested;
   // A chosen date window controls which task rows exist in the chart, not only where their bars are clipped.
   const visibleGanttTasks = hasCustomRange
     ? ganttTasks.filter(task => {
@@ -4680,8 +4791,13 @@ function renderGanttView() {
   document.getElementById('ganttDayWidthValue').textContent = `${preferences.dayWidth} px`;
   document.getElementById('ganttRowHeight').value = String(preferences.rowHeight);
   document.getElementById('ganttRowHeightValue').textContent = `${preferences.rowHeight} px`;
-  document.getElementById('ganttRangeStart').value = preferences.rangeStart;
-  document.getElementById('ganttRangeEnd').value = preferences.rangeEnd;
+  const rangeStartInput = document.getElementById('ganttRangeStart'), rangeEndInput = document.getElementById('ganttRangeEnd');
+  rangeStartInput.min = currentProject?.start_date || '';
+  rangeStartInput.max = currentProject?.end_date || '';
+  rangeEndInput.min = currentProject?.start_date || '';
+  rangeEndInput.max = currentProject?.end_date || '';
+  rangeStartInput.value = customRangeRequested ? preferences.rangeStart : '';
+  rangeEndInput.value = customRangeRequested ? preferences.rangeEnd : '';
 
   sidebar.innerHTML = '';
   header.innerHTML = '';
