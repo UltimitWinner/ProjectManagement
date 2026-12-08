@@ -2969,3 +2969,11 @@ textarea:focus {
 .time-billable{align-self:end}
 .time-billable input{width:auto}
 [data-time-tools-panel][hidden]{display:none}
+@media (max-width: 600px) {
+  .time-calendar-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .time-calendar-toolbar > h3,
+  .time-calendar-nav { grid-column: 1 / -1; }
+  .time-calendar-nav { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px auto; gap: 0.25rem; width: 100%; min-width: 0; white-space: nowrap; }
+  .time-calendar-nav > button { min-width: 0; min-height: 42px; padding: 0.35rem 0.5rem; white-space: nowrap; }
+  .time-calendar-nav #timeCalendarDate { width: 100%; min-width: 0; }
+}

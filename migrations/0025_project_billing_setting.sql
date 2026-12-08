@@ -1,0 +1,1 @@
+ALTER TABLE projects ADD COLUMN billing_enabled INTEGER NOT NULL DEFAULT 0;

@@ -1982,6 +1982,7 @@ function renderCurrentView() {
     renderGanttView();
   } else if (currentView === 'time') {
     timeView.classList.add('active');
+    renderBilling();
     if (!timeDisplayRefresh) timeDisplayRefresh = setInterval(() => { if (currentView === 'time') renderTimeEntries(); }, 1000);
     loadTimeEntries();
   }
@@ -2196,6 +2197,7 @@ async function openTimeEntryForm(entry = null) {
   form.elements.notes.value = entry?.notes || '';
   form.elements.tags.value = entry?.tags || '';
   form.elements.billable.checked = entry?.billable !== 0;
+  form.elements.billable.closest('label').hidden = !currentProject?.billing_enabled;
   const audit = document.getElementById('timeEntryAudit');
   audit.hidden = !entry;
   audit.textContent = entry ? `Created by ${entry.created_by_name || 'deleted account'} · ${new Date(entry.created_at).toLocaleString()} · Last edited by ${entry.edited_by_name || 'deleted account'} · ${new Date(entry.updated_at).toLocaleString()}` : '';
@@ -2399,6 +2401,7 @@ function exportTimeEntries() {
 }
 
 function setTimePanel(name) {
+  if (name === 'billing' && !currentProject?.billing_enabled) name = 'overview';
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== name; });
   document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === name));
   if (name === 'timesheets') loadTimesheets();
@@ -2435,10 +2438,11 @@ function memberOptions(selected = '') {
 async function loadTimeBusinessData() {
   if (!currentProjectId || currentView !== 'time') return;
   const projectId = currentProjectId;
+  const billingEnabled = Boolean(currentProject?.billing_enabled);
   const requests = await Promise.allSettled([
     api(`/api/projects/${encodeURIComponent(projectId)}/billing`),
     api(`/api/projects/${encodeURIComponent(projectId)}/members`),
-    api(`/api/projects/${encodeURIComponent(projectId)}/budgets`)
+    billingEnabled ? api(`/api/projects/${encodeURIComponent(projectId)}/budgets`) : Promise.resolve({ project_budget: 0, folders: [] })
   ]);
   if (currentProjectId !== projectId || currentView !== 'time') return;
   if (requests[0].status === 'fulfilled') timeBusiness = requests[0].value;
@@ -2457,15 +2461,20 @@ function renderPeopleSelects() {
 
 function renderBilling() {
   const form = document.getElementById('billingSettingsForm');
-  form.hidden = !hasProjectEditAccess();
+  const billingEnabled = Boolean(currentProject?.billing_enabled);
+  const billingButton = document.querySelector('[data-time-panel="billing"]');
+  const billingPanel = document.getElementById('timeBillingPanel');
+  billingButton.hidden = !billingEnabled;
+  if (!billingEnabled && !billingPanel.hidden) setTimePanel('overview');
+  form.hidden = !billingEnabled || !hasProjectEditAccess();
   form.elements.currency.value = timeBusiness.currency || 'USD';
   const expenseCurrency = document.querySelector('#expenseForm [name="currency"]');
   expenseCurrency.value = timeBusiness.currency || 'USD'; expenseCurrency.readOnly = true;
   form.querySelector('button[type="submit"]').disabled = !hasProjectEditAccess();
-  document.getElementById('expenseForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !hasProjectEditAccess(); });
+  document.getElementById('expenseForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !billingEnabled || !hasProjectEditAccess(); });
   const billableMembers = timeMembers().filter(member => member.accessLevel !== 'view');
   const rateMap = new Map(timeBusiness.rates.map(rate => [rate.user_id, rate.hourly_rate]));
-  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${billableMembers.map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" max="1000000" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
+  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${billableMembers.map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
   renderBudgets();
   const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(Number(amount) || 0);
   const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
@@ -2485,7 +2494,7 @@ function renderBilling() {
 }
 
 function renderBudgets() {
-  const canEdit = hasProjectEditAccess(), currency = timeBusiness.currency || 'USD';
+  const canEdit = Boolean(currentProject?.billing_enabled) && hasProjectEditAccess(), currency = timeBusiness.currency || 'USD';
   const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(amount) || 0);
   const existing = new Map(timeBudgets.folders.map(item => [item.folder_id, item.budget_amount]));
   const foldersWithBudget = [...folders].sort((a, b) => getFolderPath(a.id, folders).localeCompare(getFolderPath(b.id, folders)));
@@ -2607,9 +2616,10 @@ function exportTimeReportPdf() {
     const day = entry.started_at.slice(0, 10);
     return (!from || day >= from) && (!to || day <= to) && (!user || entry.user_id === user) && (!task || entry.task_id === task) && (!tag || entry.tags?.toLocaleLowerCase().includes(tag));
   });
+  const billingEnabled = Boolean(currentProject?.billing_enabled);
   const hours = entries.reduce((sum, entry) => sum + entryDurationMs(entry), 0) / 3600000;
-  const billed = entries.filter(entry => entry.billable !== 0).reduce((sum, entry) => sum + entryDurationMs(entry) / 3600000 * Number(timeBusiness.rates.find(rate => rate.user_id === entry.user_id)?.hourly_rate || 0), 0);
-  const expenses = timeBusiness.expenses.filter(expense => (!from || expense.incurred_on >= from) && (!to || expense.incurred_on <= to) && (!user || expense.user_id === user));
+  const billed = billingEnabled ? entries.filter(entry => entry.billable !== 0).reduce((sum, entry) => sum + entryDurationMs(entry) / 3600000 * Number(timeBusiness.rates.find(rate => rate.user_id === entry.user_id)?.hourly_rate || 0), 0) : 0;
+  const expenses = billingEnabled ? timeBusiness.expenses.filter(expense => (!from || expense.incurred_on >= from) && (!to || expense.incurred_on <= to) && (!user || expense.user_id === user)) : [];
   const expensesTotal = expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0);
   const safe = escapeHtml;
   popup.document.write(`<!doctype html><html><head><title>Time report</title><style>body{font:14px Arial,sans-serif;color:#222;margin:32px}h1{font-size:22px}p{color:#555}.summary{display:flex;gap:28px;margin:24px 0}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{text-align:left;border-bottom:1px solid #ccc;padding:8px}th{background:#f2f2f2}@media print{button{display:none}}</style></head><body><h1>${safe(currentProject?.name || 'Project')} · Time report</h1><p>Period: ${safe(from || 'All dates')} to ${safe(to || 'Present')} · Generated ${safe(new Date().toLocaleString())}</p><div class="summary"><div><b>Total time</b><br>${hours.toFixed(2)} hours</div><div><b>Billable value</b><br>${new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(billed)}</div><div><b>Expenses</b><br>${new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(expensesTotal)}</div></div><h2>Time entries</h2><table><thead><tr><th>Date</th><th>Person</th><th>Entry</th><th>Task</th><th>Hours</th><th>Billable</th></tr></thead><tbody>${entries.map(entry => `<tr><td>${safe(new Date(entry.started_at).toLocaleDateString())}</td><td>${safe(entry.user_name)}</td><td>${safe(entry.title)}</td><td>${safe(entry.task_title || entry.folder_name || '')}</td><td>${(entryDurationMs(entry) / 3600000).toFixed(2)}</td><td>${entry.billable !== 0 ? 'Yes' : 'No'}</td></tr>`).join('')}</tbody></table><h2>Expenses</h2><table><thead><tr><th>Date</th><th>Person</th><th>Category</th><th>Description</th><th>Amount</th></tr></thead><tbody>${expenses.map(expense => `<tr><td>${safe(expense.incurred_on)}</td><td>${safe(expense.person_name)}</td><td>${safe(expense.category)}</td><td>${safe(expense.description)}</td><td>${safe(expense.amount)} ${safe(expense.currency)}</td></tr>`).join('')}</tbody></table><button onclick="window.print()">Print / Save as PDF</button><script>window.onload=()=>window.print()<\/script></body></html>`);
@@ -5489,6 +5499,7 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projColor').value = projectToEdit.color || '#38d8aa';
     document.getElementById('projDefaultView').value = projectToEdit.default_view || 'folder';
     document.getElementById('projGraded').checked = Boolean(projectToEdit.graded);
+    document.getElementById('projBillingEnabled').checked = Boolean(projectToEdit.billing_enabled);
     document.getElementById('projIsDefault').checked = localStorage.getItem(projectPreferenceKey('default')) === projectToEdit.id;
     document.getElementById('btnDeleteProject').classList.remove('hidden');
   } else {
@@ -5499,6 +5510,7 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projColor').value = '#38d8aa';
     document.getElementById('projDefaultView').value = 'folder';
     document.getElementById('projGraded').checked = false;
+    document.getElementById('projBillingEnabled').checked = false;
     document.getElementById('projIsDefault').checked = !localStorage.getItem(projectPreferenceKey('default'));
     document.getElementById('btnDeleteProject').classList.add('hidden');
   }
@@ -5522,6 +5534,7 @@ async function handleSaveProject(e) {
   const color = document.getElementById('projColor').value;
   const default_view = document.getElementById('projDefaultView').value;
   const graded = document.getElementById('projGraded').checked;
+  const billing_enabled = document.getElementById('projBillingEnabled').checked;
   const non_working_days = Array.from(document.querySelectorAll('.project-day-checkbox:checked')).map(input => Number(input.value));
   const holidays = [...projectHolidayDraft];
   const status_options = {
@@ -5534,7 +5547,7 @@ async function handleSaveProject(e) {
     if (id) {
       await api(`/api/projects/${id}`, {
         method: 'PUT',
-        body: JSON.stringify({ name, description, color, default_view, graded, non_working_days, holidays, status_options })
+        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, non_working_days, holidays, status_options })
       });
       if (makeDefault) await saveDefaultProjectPreference(id);
       else if (previousDefaultProjectId === id) await saveDefaultProjectPreference('');
@@ -5544,7 +5557,7 @@ async function handleSaveProject(e) {
     } else {
       const newProj = await api('/api/projects', {
         method: 'POST',
-        body: JSON.stringify({ name, description, color, default_view, graded, non_working_days, holidays, status_options })
+        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, non_working_days, holidays, status_options })
       });
       if (makeDefault) await saveDefaultProjectPreference(newProj.id);
       projectModal.classList.add('hidden');

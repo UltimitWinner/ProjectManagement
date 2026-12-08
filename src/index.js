@@ -826,6 +826,7 @@ async function initializeTables(db) {
       holidays_json TEXT NOT NULL DEFAULT '[]',
       status_options_json TEXT NOT NULL DEFAULT '{"todo":["To do"],"in_progress":["Doing"],"done":["Finished"]}',
       graded INTEGER NOT NULL DEFAULT 0,
+      billing_enabled INTEGER NOT NULL DEFAULT 0,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS users (
@@ -1033,6 +1034,7 @@ async function initializeTables(db) {
     ['projects', 'holidays_json', "TEXT NOT NULL DEFAULT '[]'"],
     ['projects', 'status_options_json', `TEXT NOT NULL DEFAULT '{"todo":["To do"],"in_progress":["Doing"],"done":["Finished"]}'`],
     ['projects', 'graded', 'INTEGER NOT NULL DEFAULT 0'],
+    ['projects', 'billing_enabled', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'drop_lowest_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'drop_highest_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['folders', 'grade_enabled', 'INTEGER NOT NULL DEFAULT 0'],
@@ -2120,14 +2122,15 @@ app.post('/api/projects', async (c) => {
     : normalizeStatusOptions(body.status_options);
   if (!statusOptions) return c.json({ error: 'Each status group must contain up to 20 non-empty labels of 60 characters or fewer.' }, 400);
   const graded = body.graded === true || body.graded === 1 || body.graded === '1' || body.graded === 'true' ? 1 : 0;
+  const billingEnabled = body.billing_enabled === true || body.billing_enabled === 1 || body.billing_enabled === '1' || body.billing_enabled === 'true' ? 1 : 0;
 
   await db.batch([
-    db.prepare('INSERT INTO projects (id, name, description, color, default_view, non_working_days_json, holidays_json, status_options_json, graded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(id, name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(statusOptions), graded),
+    db.prepare('INSERT INTO projects (id, name, description, color, default_view, non_working_days_json, holidays_json, status_options_json, graded, billing_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(statusOptions), graded, billingEnabled),
     db.prepare('INSERT INTO project_members (project_id, user_id, access_level) VALUES (?, ?, ?)').bind(id, user.id, 'creator')
   ]);
 
-  return c.json({ id, name, description, color, default_view, graded, non_working_days_json: JSON.stringify(nonWorkingDays), holidays_json: JSON.stringify(holidays), status_options_json: JSON.stringify(statusOptions), user_access_level: 'creator' }, 201);
+  return c.json({ id, name, description, color, default_view, graded, billing_enabled: billingEnabled, non_working_days_json: JSON.stringify(nonWorkingDays), holidays_json: JSON.stringify(holidays), status_options_json: JSON.stringify(statusOptions), user_access_level: 'creator' }, 201);
 });
 
 app.get('/api/projects/:id', async (c) => {
@@ -2225,7 +2228,7 @@ app.put('/api/projects/:id', async (c) => {
   const description = sanitizeString(body.description || '', 500);
   const color = sanitizeColor(body.color);
   const default_view = ['board', 'list', 'gantt', 'folder'].includes(body.default_view) ? body.default_view : 'folder';
-  const existingProject = await db.prepare('SELECT non_working_days_json, holidays_json, status_options_json, graded FROM projects WHERE id = ?').bind(id).first();
+  const existingProject = await db.prepare('SELECT non_working_days_json, holidays_json, status_options_json, graded, billing_enabled FROM projects WHERE id = ?').bind(id).first();
   if (!existingProject) return c.json({ error: 'Project not found' }, 404);
   let existingDays = [0, 6];
   let existingHolidays = [];
@@ -2242,11 +2245,14 @@ app.put('/api/projects/:id', async (c) => {
   const graded = body.graded === undefined
     ? Number(existingProject.graded) || 0
     : body.graded === true || body.graded === 1 || body.graded === '1' || body.graded === 'true' ? 1 : 0;
+  const billingEnabled = body.billing_enabled === undefined
+    ? Number(existingProject.billing_enabled) || 0
+    : body.billing_enabled === true || body.billing_enabled === 1 || body.billing_enabled === '1' || body.billing_enabled === 'true' ? 1 : 0;
 
   await db.prepare(`UPDATE projects
-    SET name = ?, description = ?, color = ?, default_view = ?, non_working_days_json = ?, holidays_json = ?, status_options_json = ?, graded = ?
+    SET name = ?, description = ?, color = ?, default_view = ?, non_working_days_json = ?, holidays_json = ?, status_options_json = ?, graded = ?, billing_enabled = ?
     WHERE id = ?`).bind(
-    name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(cleanedStatusOptions), graded, id
+    name, description, color, default_view, JSON.stringify(nonWorkingDays), JSON.stringify(holidays), JSON.stringify(cleanedStatusOptions), graded, billingEnabled, id
   ).run();
   return c.json({ success: true });
 });
@@ -2810,6 +2816,8 @@ app.get('/api/projects/:id/billing', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const projectSettings = await db.prepare('SELECT billing_enabled FROM projects WHERE id = ?').bind(projectId).first();
+  if (!Number(projectSettings?.billing_enabled)) return c.json({ enabled: false, currency: 'USD', rates: [], expenses: [], billedTime: [] });
   const canViewRates = ['edit', 'creator'].includes(access);
   const results = await db.batch([
     db.prepare('SELECT currency FROM project_billing_settings WHERE project_id = ?').bind(projectId),
@@ -2822,7 +2830,7 @@ app.get('/api/projects/:id/billing', async c => {
       LEFT JOIN project_member_rates pm ON pm.project_id = te.project_id AND pm.user_id = te.user_id AND pmem.access_level IN ('edit', 'creator')
       WHERE te.project_id = ?`).bind(projectId)
   ]);
-  return c.json({ currency: results[0]?.results?.[0]?.currency || 'USD', rates: canViewRates ? (results[1]?.results || []) : [], expenses: results[2]?.results || [], billedTime: results[3]?.results || [] });
+  return c.json({ enabled: true, currency: results[0]?.results?.[0]?.currency || 'USD', rates: canViewRates ? (results[1]?.results || []) : [], expenses: results[2]?.results || [], billedTime: results[3]?.results || [] });
 });
 
 app.put('/api/projects/:id/billing', async c => {
@@ -2831,6 +2839,8 @@ app.put('/api/projects/:id/billing', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
+  const projectSettings = await db.prepare('SELECT billing_enabled FROM projects WHERE id = ?').bind(projectId).first();
+  if (!Number(projectSettings?.billing_enabled)) return c.json({ error: 'Enable Billing in Project Settings first.' }, 400);
   const body = await c.req.json().catch(() => null);
   const currency = typeof body?.currency === 'string' && /^[A-Z]{3}$/.test(body.currency) ? body.currency : null;
   if (!currency || !Array.isArray(body.rates) || body.rates.length > 200) return c.json({ error: 'Provide a three-letter currency and a list of member rates.' }, 400);
@@ -2845,7 +2855,7 @@ app.put('/api/projects/:id/billing', async c => {
     ON CONFLICT(project_id) DO UPDATE SET currency = excluded.currency`).bind(projectId, currency)];
   for (const rate of body.rates) {
     const amount = Number(rate.hourly_rate);
-    if (!memberIds.has(rate.user_id) || !billableMemberIds.has(rate.user_id) || !Number.isFinite(amount) || amount < 0 || amount > 1000000) return c.json({ error: 'Rates may only be set for non-viewer project members and must be valid non-negative amounts.' }, 400);
+    if (!memberIds.has(rate.user_id) || !billableMemberIds.has(rate.user_id) || !Number.isFinite(amount) || amount < 0) return c.json({ error: 'Rates may only be set for non-viewer project members and must be valid non-negative amounts.' }, 400);
     statements.push(db.prepare(`INSERT INTO project_member_rates (project_id, user_id, hourly_rate, updated_by, updated_at)
       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(project_id, user_id) DO UPDATE SET hourly_rate = excluded.hourly_rate, updated_by = excluded.updated_by, updated_at = CURRENT_TIMESTAMP`)
       .bind(projectId, rate.user_id, amount, user.id));
@@ -2863,6 +2873,8 @@ app.get('/api/projects/:id/budgets', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
+  const projectSettings = await db.prepare('SELECT billing_enabled FROM projects WHERE id = ?').bind(projectId).first();
+  if (!Number(projectSettings?.billing_enabled)) return c.json({ error: 'Billing is not enabled for this project.' }, 403);
   const results = await db.batch([
     db.prepare('SELECT budget_amount FROM project_budget_settings WHERE project_id = ?').bind(projectId),
     db.prepare(`SELECT b.folder_id, b.budget_amount, f.name, f.parent_id FROM folder_budgets b
@@ -2877,6 +2889,8 @@ app.put('/api/projects/:id/budgets', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
+  const projectSettings = await db.prepare('SELECT billing_enabled FROM projects WHERE id = ?').bind(projectId).first();
+  if (!Number(projectSettings?.billing_enabled)) return c.json({ error: 'Enable Billing in Project Settings first.' }, 400);
   const body = await c.req.json().catch(() => null), projectBudget = Number(body?.project_budget);
   if (!Number.isFinite(projectBudget) || projectBudget < 0 || projectBudget > 1000000000 || !Array.isArray(body?.folders) || body.folders.length > 500) {
     return c.json({ error: 'Provide a non-negative project budget and up to 500 folder allocations.' }, 400);
@@ -2936,6 +2950,8 @@ app.post('/api/projects/:id/expenses', async c => {
   const projectId = c.req.param('id'), db = c.env.DB;
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
+  const projectSettings = await db.prepare('SELECT billing_enabled FROM projects WHERE id = ?').bind(projectId).first();
+  if (!Number(projectSettings?.billing_enabled)) return c.json({ error: 'Enable Billing in Project Settings first.' }, 400);
   const body = await c.req.json().catch(() => null), amount = Number(body?.amount);
   const date = typeof body?.incurred_on === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.incurred_on) ? body.incurred_on : null;
   const configuredCurrency = await db.prepare('SELECT currency FROM project_billing_settings WHERE project_id = ?').bind(projectId).first();
