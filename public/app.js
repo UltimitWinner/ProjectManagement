@@ -385,10 +385,14 @@ function setupEventListeners() {
   });
   document.getElementById('listTableBody').addEventListener('click', handleListAction);
   document.getElementById('listTableBody').addEventListener('dblclick', event => {
-    if (event.target.closest('button, input, select, textarea, a')) return;
+    if (event.target.closest('button, a')) return;
     const taskId = event.target.closest('tr[data-task-id]')?.dataset.taskId;
     const task = tasks.find(item => item.id === taskId);
-    if (task) { activeListEditor = null; openTaskModal(task); }
+    if (task) {
+      activeListEditor = null;
+      renderListView();
+      openTaskModal(task);
+    }
   });
   const listTableBody = document.getElementById('listTableBody');
   listTableBody.addEventListener('click', handleListFieldClick);
@@ -1390,7 +1394,7 @@ async function handleListAction(event) {
 
 function handleListEditorOutsidePointerDown(event) {
   const editor = activeListEditor;
-  if (!editor || (event.target instanceof Element && event.target.closest('.list-edit-control'))) return;
+  if (!editor || (event.target instanceof Element && event.target.closest('.list-edit-control, [data-action="save-list-edit"]'))) return;
 
   // Wait until the click handler can switch to a newly clicked field before closing the previous draft.
   setTimeout(() => {
@@ -2175,11 +2179,12 @@ function renderTimeDashboard(entries) {
     const path = getFolderPath(folder.id, folders);
     const tint = depth === 0 ? rootColor : `color-mix(in srgb, ${rootColor} ${Math.max(40, 88 - depth * 12)}%, white)`;
     const folderMs = folderOnlyTime.get(folder.id) || 0;
-    if (folderMs > 0) pieSlices.push({ id: `folder:${folder.id}:time`, rootId, label: `${path} · Folder time`, ms: folderMs, color: tint });
+    if (folderMs > 0) pieSlices.push({ id: `folder:${folder.id}:time`, rootId, label: `${path} · Folder time`, calloutLabel: folder.name, ms: folderMs, color: tint });
     const tasksHere = [...(directTaskTime.get(folder.id) || new Map()).entries()].sort((a, b) => b[1] - a[1]);
     tasksHere.forEach(([taskId, ms]) => {
       const task = taskById.get(taskId);
-      pieSlices.push({ id: `task:${taskId}`, rootId, label: `${path} / ${task?.title || 'Deleted task'}`, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
+      const taskTitle = task?.title || 'Deleted task';
+      pieSlices.push({ id: `task:${taskId}`, rootId, label: `${path} / ${taskTitle}`, calloutLabel: taskTitle, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
     });
     const children = folders.filter(child => child.parent_id === folder.id && folderTotals.has(child.id))
       .sort((a, b) => (folderTotals.get(b.id) || 0) - (folderTotals.get(a.id) || 0));
@@ -2236,7 +2241,8 @@ function renderTimeDashboard(entries) {
       const elbowX = centerX + cos * (radius + 16), elbowY = centerY + sin * (radius + 16);
       const endX = callout.side === 'right' ? centerX + radius + 28 : centerX - radius - 28;
       const textX = callout.side === 'right' ? endX + 5 : endX - 5;
-      const shortLabel = item.label.length > 17 ? `${item.label.slice(0, 16)}…` : item.label;
+      const baseLabel = item.calloutLabel || item.label;
+      const shortLabel = baseLabel.length > 17 ? `${baseLabel.slice(0, 16)}…` : baseLabel;
       svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${callout.labelY.toFixed(1)}" stroke="${escapeHtml(item.color)}"/><text class="time-pie-callout-label" x="${textX}" y="${callout.labelY.toFixed(1)}" text-anchor="${callout.side === 'right' ? 'start' : 'end'}" dominant-baseline="middle"><title>${escapeHtml(item.label)}</title>${escapeHtml(shortLabel)} ${percent.toFixed(1)}%</text>`);
     }
   });

@@ -960,6 +960,7 @@ async function recordLoginAttempt(db, key, limit, windowMs = 60000) {
 // Table schema initialization & migration
 const initializedDatabases = new WeakMap();
 async function initTables(db) {
+  if (initializedDatabases.has(db)) return;
   // D1 bindings can serve many requests in one isolate; share initialization work there.
   if (initializedDatabases.has(db)) return initializedDatabases.get(db);
   const initialization = initializeTables(db);
@@ -1232,9 +1233,12 @@ async function initializeTables(db) {
     db.prepare('CREATE INDEX IF NOT EXISTS idx_task_dependencies_depends_on ON task_dependencies(depends_on_task_id, task_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_task_custom_values_field_task ON task_custom_values(custom_field_id, task_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_time_entries_project_started ON time_entries(project_id, started_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_time_entries_project_user_ended ON time_entries(project_id, user_id, ended_at)'),
     // Keep username lookup and uniqueness consistent even when account names differ only by case.
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)')
   ]);
+  initializedDatabases.add(db);
 }
 
 // STRICT AUTHENTICATION: Returns user object or null
@@ -2871,7 +2875,7 @@ app.get('/api/projects/:id/time-entries', async (c) => {
     LEFT JOIN users creator ON creator.id = e.created_by LEFT JOIN users editor ON editor.id = e.edited_by
     LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN folders f ON f.id = e.folder_id
     LEFT JOIN folders tf ON tf.id = t.folder_id
-    WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 2000`).bind(projectId).all();
+    WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 500`).bind(projectId).all();
   return c.json(results || []);
 });
 
