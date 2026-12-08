@@ -2323,7 +2323,9 @@ function renderTimeCalendar() {
     });
   } else {
     grid.className = `time-calendar-grid timeline ${mode}`;
-    grid.innerHTML = renderTimeTimeline(days, isHiddenDay, { holidays, nonWorking, todayKey, isInBounds });
+    grid.innerHTML = renderTimeTimeline(days, isHiddenDay, {
+      holidays, nonWorking, todayKey, isInBounds, scheduledForDay, scheduleTitle, canCompleteSchedule
+    });
   }
 }
 
@@ -2352,11 +2354,11 @@ function renderTimeTimeline(days, isHiddenDay, calendar) {
       const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
       return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
     }).join('');
-    const scheduledAssignments = scheduledForDay(date).map(item => {
+    const scheduledAssignments = calendar.scheduledForDay(date).map(item => {
       const startsAt = new Date(Math.max(new Date(item.starts_at).getTime(), dayStart.getTime()));
       const endsAt = new Date(Math.min(new Date(item.ends_at).getTime(), dayEnd.getTime()));
       const top = (startsAt - dayStart) / 60000, duration = Math.max(24, (endsAt - startsAt) / 60000);
-      return `<div class="time-timeline-event time-timeline-schedule" style="--event-top:${top}px;--event-height:${duration}px;--folder-color:${escapeHtml(currentProject?.color || '#25c2fd')}"><strong>${escapeHtml(scheduleTitle(item))}</strong><small>${escapeHtml(item.person_name)} · ${startsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}–${endsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${item.billable === 0 ? ' · Non-billable' : ''}</small>${canCompleteSchedule(item) ? `<button type="button" class="time-calendar-complete" data-complete-calendar-schedule="${escapeHtml(item.id)}">Complete &amp; add time</button>` : ''}</div>`;
+      return `<div class="time-timeline-event time-timeline-schedule" style="--event-top:${top}px;--event-height:${duration}px;--folder-color:${escapeHtml(currentProject?.color || '#25c2fd')}"><strong>${escapeHtml(calendar.scheduleTitle(item))}</strong><small>${escapeHtml(item.person_name)} · ${startsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}–${endsAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${item.billable === 0 ? ' · Non-billable' : ''}</small>${calendar.canCompleteSchedule(item) ? `<button type="button" class="time-calendar-complete" data-complete-calendar-schedule="${escapeHtml(item.id)}">Complete &amp; add time</button>` : ''}</div>`;
     }).join('');
     return `<div class="time-timeline-day ${dayClass}" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}${scheduledAssignments}${nowLine}</div>`;
   }).join('');
