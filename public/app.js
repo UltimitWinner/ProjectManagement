@@ -17,6 +17,10 @@ let customFields = [];
 let tasks = [];
 let currentView = 'folder';
 let timeEntries = [];
+let timeLoadedProjectId = null;
+let lastTimeSyncAt = null;
+let lastTaskSyncAt = null;
+let lastBackgroundSyncAt = 0;
 let timeEntryVisibleCount = 50;
 let timeEntryLoadVersion = 0;
 let timeBusiness = { currency: 'USD', rates: [], expenses: [], billedTime: [] };
@@ -1917,6 +1921,7 @@ async function loadTasks(projectId = currentProjectId, selectionVersion = projec
   const result = await api(`/api/projects/${projectId}/tasks`);
   if (projectId !== currentProjectId || selectionVersion !== projectSelectionVersion) return;
   tasks = result;
+  lastTaskSyncAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
   renderCurrentView();
 }
 
@@ -2010,7 +2015,12 @@ function renderCurrentView() {
     timeView.classList.add('active');
     renderBilling();
     if (!timeDisplayRefresh) timeDisplayRefresh = setInterval(() => { if (currentView === 'time') renderTimeEntries(); }, 1000);
-    loadTimeEntries();
+    if (timeLoadedProjectId === currentProjectId && ganttTimeDataLoaded) {
+      renderTimeEntries();
+      if (Date.now() - lastBackgroundSyncAt > 60000) syncProjectDeltas();
+    } else {
+      loadTimeEntries();
+    }
   }
 }
 
@@ -2019,18 +2029,61 @@ function toLocalDateTimeInput(value = new Date()) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
 
-async function loadTimeEntries() {
+async function loadTimeEntries(forceFull = false) {
   const version = ++timeEntryLoadVersion;
   try {
-    const entries = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`);
+    const useDelta = !forceFull && timeLoadedProjectId === currentProjectId && lastTimeSyncAt;
+    const url = useDelta
+      ? `/api/projects/${encodeURIComponent(currentProjectId)}/time-entries?since=${encodeURIComponent(lastTimeSyncAt)}`
+      : `/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`;
+    const entries = await api(url);
     if (version !== timeEntryLoadVersion || currentView !== 'time') return;
-    timeEntries = entries;
+    if (useDelta) {
+      if (entries.length > 0) {
+        const byId = new Map(timeEntries.map(e => [e.id, e]));
+        entries.forEach(e => byId.set(e.id, e));
+        timeEntries = [...byId.values()].sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+      }
+    } else {
+      timeEntries = entries;
+      timeLoadedProjectId = currentProjectId;
+      loadTimeBusinessData();
+      loadSchedule();
+    }
+    lastTimeSyncAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
     ganttTimeDataLoaded = true;
     renderTimeEntries();
-    loadTimeBusinessData();
-    loadSchedule();
   } catch (error) { document.getElementById('timeSummary').textContent = `Could not load time entries: ${error.message}`; }
 }
+
+async function syncProjectDeltas() {
+  if (!currentProjectId || currentProjectAccess === 'none') return;
+  const now = Date.now();
+  if (now - lastBackgroundSyncAt < 30000) return;
+  lastBackgroundSyncAt = now;
+  try {
+    if (lastTaskSyncAt) {
+      const changedTasks = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/tasks?since=${encodeURIComponent(lastTaskSyncAt)}`);
+      lastTaskSyncAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      if (Array.isArray(changedTasks) && changedTasks.length > 0) {
+        const byId = new Map(tasks.map(t => [t.id, t]));
+        changedTasks.forEach(t => byId.set(t.id, t));
+        tasks = [...byId.values()];
+        renderCurrentView();
+      }
+    }
+    if (currentView === 'time' && timeLoadedProjectId === currentProjectId && lastTimeSyncAt) {
+      await loadTimeEntries();
+    }
+  } catch { /* ignore background sync errors */ }
+}
+
+setInterval(() => {
+  if (!document.hidden && currentProjectId) syncProjectDeltas();
+}, 90000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && currentProjectId) syncProjectDeltas();
+});
 
 function renderTimeEntries() {
   const from = document.getElementById('timeFrom').value;

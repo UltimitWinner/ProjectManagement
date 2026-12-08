@@ -707,6 +707,13 @@ function buildTaskAlertEmail(user, alerts, appUrl = '') {
 
 async function runTaskEmailAlertSchedule(env, now = new Date()) {
   if (!isEmailSenderConfigured(env)) return { users: 0, sent: 0, skipped: 0, failed: 0, configured: false };
+  const hasEnabledAlertUser = await env.DB.prepare(`
+    SELECT 1 FROM user_email_preferences
+    WHERE email_enabled = 1 AND (alert_due_soon = 1 OR alert_overdue = 1)
+      AND email IS NOT NULL AND email != ''
+    LIMIT 1
+  `).first();
+  if (!hasEnabledAlertUser) return { users: 0, sent: 0, skipped: 0, failed: 0, configured: true };
   const dayBefore = new Date(now);
   dayBefore.setUTCDate(dayBefore.getUTCDate() - 1);
   const dayAfter = new Date(now);
@@ -753,7 +760,7 @@ async function runTaskEmailAlertSchedule(env, now = new Date()) {
         ))
       )
     ORDER BY pref.updated_at ASC, t.due_date ASC, t.due_time ASC
-    LIMIT 5000
+    LIMIT 250
   `).bind(dayBefore.toISOString().slice(0, 10), dayAfter.toISOString().slice(0, 10)).all();
 
   const byUser = new Map();
@@ -1227,6 +1234,7 @@ async function initializeTables(db) {
   await db.batch([
     db.prepare('CREATE INDEX IF NOT EXISTS idx_tasks_due_alert_lookup ON tasks(due_date, status, project_id, due_time)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_tasks_project_order ON tasks(project_id, sort_order, start_date, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_tasks_project_updated ON tasks(project_id, updated_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_folders_project_parent_order ON folders(project_id, parent_id, sort_order, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_custom_fields_project_created ON custom_fields(project_id, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_project_members_user_project ON project_members(user_id, project_id, access_level)'),
@@ -1281,6 +1289,44 @@ function writeSessionCookie(c, token, maxAge) {
   c.header('Set-Cookie', `myplan_session=${token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${maxAge}${secure}`);
 }
 
+async function signStatelessToken(payload, secret) {
+  const enc = new TextEncoder();
+  const data = btoa(String.fromCharCode(...enc.encode(JSON.stringify(payload))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const key = await crypto.subtle.importKey('raw', enc.encode(`myplan-session:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
+  const sigStr = btoa(String.fromCharCode(...new Uint8Array(sig)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `st_${data}.${sigStr}`;
+}
+
+async function verifyStatelessToken(token, secret) {
+  if (!token || !token.startsWith('st_') || typeof secret !== 'string' || secret.length < 32) return null;
+  const parts = token.slice(3).split('.');
+  if (parts.length !== 2) return null;
+  const [data, sigStr] = parts;
+  try {
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', enc.encode(`myplan-session:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const sigBin = atob(sigStr.replace(/-/g, '+').replace(/_/g, '/'));
+    const sigBytes = Uint8Array.from(sigBin, ch => ch.charCodeAt(0));
+    const valid = await crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(data));
+    if (!valid) return null;
+    const jsonBin = atob(data.replace(/-/g, '+').replace(/_/g, '/'));
+    const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(jsonBin, ch => ch.charCodeAt(0))));
+    if (!payload || !payload.id || typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
+    return {
+      id: payload.id,
+      userId: payload.id,
+      username: payload.username,
+      name: payload.name,
+      systemRole: payload.systemRole || 'user'
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function getAuthenticatedUser(c) {
   const db = c.env.DB;
   await initTables(db);
@@ -1289,6 +1335,10 @@ async function getAuthenticatedUser(c) {
 
   if (!token) {
     return null;
+  }
+
+  if (token.startsWith('st_')) {
+    return verifyStatelessToken(token, c.env.APP_PEPPER);
   }
 
   const session = await db.prepare(`
@@ -2030,12 +2080,13 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Invalid username or password' }, 401);
   }
 
-  const tokenBytes = new Uint8Array(32);
-  crypto.getRandomValues(tokenBytes);
-  const token = 'sess_' + Array.from(tokenBytes).map(b => b.toString(16).padStart(2, '0')).join('');
-
-  const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
-  await db.prepare('INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)').bind(token, user.id, expiresAt).run();
+  const token = await signStatelessToken({
+    id: user.id,
+    username: user.username,
+    name: user.name,
+    systemRole: user.system_role || 'user',
+    exp: Date.now() + 7 * 86400000
+  }, c.env.APP_PEPPER);
 
   writeSessionCookie(c, token, 7 * 86400);
   return c.json({
@@ -2051,7 +2102,7 @@ app.post('/api/auth/login', async (c) => {
 app.post('/api/auth/logout', async (c) => {
   const db = c.env.DB;
   const token = readSessionCookie(c);
-  if (token) {
+  if (token && !token.startsWith('st_')) {
     await db.prepare('DELETE FROM sessions WHERE id = ?').bind(token).run();
   }
   writeSessionCookie(c, '', 0);
@@ -2867,7 +2918,9 @@ app.get('/api/projects/:id/time-entries', async (c) => {
   const projectId = c.req.param('id');
   const access = await getProjectAccessLevel(c.env.DB, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
-  const { results } = await c.env.DB.prepare(`SELECT e.*, COALESCE(e.folder_id, t.folder_id) AS resolved_folder_id,
+  const since = c.req.query('since');
+  const sinceClause = since ? ' AND COALESCE(e.updated_at, e.created_at, e.started_at) > ?' : '';
+  const stmt = c.env.DB.prepare(`SELECT e.*, COALESCE(e.folder_id, t.folder_id) AS resolved_folder_id,
     u.name AS user_name, creator.name AS created_by_name,
     editor.name AS edited_by_name, t.title AS task_title,
     COALESCE(f.name, tf.name) AS folder_name, COALESCE(f.color, tf.color) AS folder_color
@@ -2875,7 +2928,8 @@ app.get('/api/projects/:id/time-entries', async (c) => {
     LEFT JOIN users creator ON creator.id = e.created_by LEFT JOIN users editor ON editor.id = e.edited_by
     LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN folders f ON f.id = e.folder_id
     LEFT JOIN folders tf ON tf.id = t.folder_id
-    WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 500`).bind(projectId).all();
+    WHERE e.project_id = ?${sinceClause} ORDER BY e.started_at DESC LIMIT 500`);
+  const { results } = await (since ? stmt.bind(projectId, since) : stmt.bind(projectId)).all();
   return c.json(results || []);
 });
 
@@ -3440,6 +3494,18 @@ app.get('/api/projects/:id/tasks', async (c) => {
   const access = await getProjectAccessLevel(db, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Access denied' }, 403);
 
+  const since = c.req.query('since');
+  if (since) {
+    const { results } = await db.prepare(`
+      SELECT t.*,
+        (SELECT json_group_array(td.depends_on_task_id) FROM task_dependencies td WHERE td.task_id = t.id) AS dependencies_json,
+        (SELECT json_group_object(tcv.custom_field_id, tcv.value) FROM task_custom_values tcv WHERE tcv.task_id = t.id) AS custom_values_json
+      FROM tasks t
+      WHERE t.project_id = ? AND t.updated_at > ?
+      ORDER BY t.sort_order ASC, t.start_date ASC, t.created_at ASC
+    `).bind(projectId, since).all();
+    return c.json(mapProjectTaskRows(results || []));
+  }
   const { results } = await projectTasksStatement(db, projectId).all();
   return c.json(mapProjectTaskRows(results || []));
 });
