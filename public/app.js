@@ -2171,64 +2171,82 @@ function renderTimeDashboard(entries) {
     : 'No tracked time';
 
   const pieSlices = [];
-  const addFolderSlices = (folder, rootColor, depth = 0) => {
+  const addFolderSlices = (folder, rootColor, rootId, depth = 0) => {
     const path = getFolderPath(folder.id, folders);
     const tint = depth === 0 ? rootColor : `color-mix(in srgb, ${rootColor} ${Math.max(40, 88 - depth * 12)}%, white)`;
     const folderMs = folderOnlyTime.get(folder.id) || 0;
-    if (folderMs > 0) pieSlices.push({ id: `folder:${folder.id}:time`, label: `${path} · Folder time`, ms: folderMs, color: tint });
+    if (folderMs > 0) pieSlices.push({ id: `folder:${folder.id}:time`, rootId, label: `${path} · Folder time`, ms: folderMs, color: tint });
     const tasksHere = [...(directTaskTime.get(folder.id) || new Map()).entries()].sort((a, b) => b[1] - a[1]);
     tasksHere.forEach(([taskId, ms]) => {
       const task = taskById.get(taskId);
-      pieSlices.push({ id: `task:${taskId}`, label: `${path} / ${task?.title || 'Deleted task'}`, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
+      pieSlices.push({ id: `task:${taskId}`, rootId, label: `${path} / ${task?.title || 'Deleted task'}`, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
     });
     const children = folders.filter(child => child.parent_id === folder.id && folderTotals.has(child.id))
       .sort((a, b) => (folderTotals.get(b.id) || 0) - (folderTotals.get(a.id) || 0));
-    children.forEach(child => addFolderSlices(child, rootColor, depth + 1));
+    children.forEach(child => addFolderSlices(child, rootColor, rootId, depth + 1));
   };
   topLevel.forEach(item => {
-    if (item.id === '__unfiled__') pieSlices.push({ ...item, label: 'Unfiled' });
+    if (item.id === '__unfiled__') pieSlices.push({ ...item, rootId: item.id, label: 'Unfiled' });
     else {
       const folder = folderById.get(item.id);
-      if (folder) addFolderSlices(folder, item.color);
+      if (folder) addFolderSlices(folder, item.color, item.id);
     }
   });
   const pieTotal = pieSlices.reduce((sum, item) => sum + item.ms, 0);
-  const svgParts = [];
-  const centerX = 145, centerY = 150, radius = 112;
+  const centerX = 300, radius = 130;
   let angle = -Math.PI / 2;
-  pieSlices.forEach(item => {
+  const chartSlices = pieSlices.map(item => {
     const slice = pieTotal ? item.ms / pieTotal * Math.PI * 2 : 0;
+    const result = { ...item, startAngle: angle, endAngle: angle + slice, slice, percent: pieTotal ? item.ms / pieTotal * 100 : 0 };
+    angle += slice;
+    return result;
+  });
+  const visibleCallouts = chartSlices.filter(item => timePieCalloutsVisible.has(item.rootId)).map(item => ({ ...item, side: Math.cos(item.startAngle + item.slice / 2) >= 0 ? 'right' : 'left', anchorY: 0 }));
+  const rightCallouts = visibleCallouts.filter(item => item.side === 'right');
+  const leftCallouts = visibleCallouts.filter(item => item.side === 'left');
+  const chartHeight = Math.max(360, Math.max(rightCallouts.length, leftCallouts.length) * 20 + 36);
+  const centerY = chartHeight / 2;
+  const layoutSide = items => items.sort((a, b) => Math.sin(a.startAngle + a.slice / 2) - Math.sin(b.startAngle + b.slice / 2))
+    .forEach((item, index, ordered) => { item.labelY = 18 + (index + 0.5) * (chartHeight - 36) / ordered.length; });
+  layoutSide(leftCallouts);
+  layoutSide(rightCallouts);
+  const calloutsBySlice = new Map(visibleCallouts.map(item => [item.id, item]));
+  const svgParts = [];
+  chartSlices.forEach(item => {
+    const slice = item.slice;
     if (!slice) return;
-    const endAngle = angle + slice, percent = item.ms / pieTotal * 100;
-    const x1 = centerX + radius * Math.cos(angle), y1 = centerY + radius * Math.sin(angle);
+    const startAngle = item.startAngle, endAngle = item.endAngle, percent = item.percent;
+    const x1 = centerX + radius * Math.cos(startAngle), y1 = centerY + radius * Math.sin(startAngle);
     const x2 = centerX + radius * Math.cos(endAngle), y2 = centerY + radius * Math.sin(endAngle);
     const largeArc = slice > Math.PI ? 1 : 0;
     const label = `${item.label}: ${hours(item.ms)} (${percent.toFixed(1)}%)`;
-    const sector = pieSlices.length === 1
+    const sector = chartSlices.length === 1
       ? `<circle cx="${centerX}" cy="${centerY}" r="${radius}" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2"/>`
       : `<path d="M ${centerX} ${centerY} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2" stroke-linejoin="round"/>`;
     svgParts.push(`<g role="img" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title>${sector}</g>`);
     if (percent >= 5) {
-      const mid = angle + slice / 2, labelRadius = radius * 0.64;
+      const mid = startAngle + slice / 2, labelRadius = radius * 0.64;
       const labelX = centerX + Math.cos(mid) * labelRadius, labelY = centerY + Math.sin(mid) * labelRadius;
       svgParts.push(`<text class="time-pie-slice-percent" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" dominant-baseline="middle">${percent.toFixed(0)}%</text>`);
     }
-    if (timePieCalloutsVisible.has(item.id)) {
-      const mid = angle + slice / 2, cos = Math.cos(mid), sin = Math.sin(mid);
+    const callout = calloutsBySlice.get(item.id);
+    if (callout) {
+      const mid = startAngle + slice / 2, cos = Math.cos(mid), sin = Math.sin(mid);
       const startX = centerX + cos * radius, startY = centerY + sin * radius;
       const elbowX = centerX + cos * (radius + 16), elbowY = centerY + sin * (radius + 16);
-      const rightSide = cos >= 0, endX = rightSide ? 278 : 12, textX = rightSide ? 283 : 7;
-      svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${elbowY.toFixed(1)}" stroke="${escapeHtml(item.color)}"/><text class="time-pie-callout-label" x="${textX}" y="${(elbowY - 3).toFixed(1)}" text-anchor="${rightSide ? 'start' : 'end'}">${escapeHtml(item.label)} ${percent.toFixed(1)}%</text>`);
+      const endX = callout.side === 'right' ? centerX + radius + 28 : centerX - radius - 28;
+      const textX = callout.side === 'right' ? endX + 5 : endX - 5;
+      const shortLabel = item.label.length > 17 ? `${item.label.slice(0, 16)}…` : item.label;
+      svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${callout.labelY.toFixed(1)}" stroke="${escapeHtml(item.color)}"/><text class="time-pie-callout-label" x="${textX}" y="${callout.labelY.toFixed(1)}" text-anchor="${callout.side === 'right' ? 'start' : 'end'}" dominant-baseline="middle"><title>${escapeHtml(item.label)}</title>${escapeHtml(shortLabel)} ${percent.toFixed(1)}%</text>`);
     }
-    angle = endAngle;
   });
   const pie = document.getElementById('timePieChart');
   pie.innerHTML = pieTotal
-    ? `<svg viewBox="0 0 460 300" role="img" aria-label="Time distribution by folder, subfolder, and task">${svgParts.join('')}</svg>`
+    ? `<svg viewBox="0 0 600 ${chartHeight}" role="img" aria-label="Time distribution by folder, subfolder, and task">${svgParts.join('')}</svg>`
     : '<span class="time-pie-empty">No tracked time</span>';
-  document.getElementById('timePieLegend').innerHTML = pieSlices.map(item => {
+  document.getElementById('timePieLegend').innerHTML = topLevel.map(item => {
     const percent = pieTotal ? item.ms / pieTotal * 100 : 0;
-    return `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)} (${percent.toFixed(1)}%)</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Call out ${escapeHtml(item.label)} slice" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`;
+    return `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)} (${percent.toFixed(1)}%)</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Call out ${escapeHtml(item.label)} slices" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`;
   }).join('');
 }
 
@@ -2730,7 +2748,7 @@ function renderBilling() {
   document.getElementById('expenseForm').querySelectorAll('input,select,button').forEach(control => { control.disabled = !billingEnabled || !hasProjectEditAccess(); });
   const billableMembers = timeMembers().filter(member => member.accessLevel !== 'view');
   const rateMap = new Map(timeBusiness.rates.map(rate => [rate.user_id, rate.hourly_rate]));
-  document.getElementById('billingRates').innerHTML = `<div class="billing-rate-list">${billableMembers.map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div>`;
+  document.getElementById('billingRates').innerHTML = `<details class="time-rate-details"><summary>Hourly rates (${billableMembers.length})</summary><div class="billing-rate-list">${billableMembers.map(member => `<label>${escapeHtml(member.name)} hourly rate <input type="number" min="0" step="0.01" name="rate:${escapeHtml(member.userId)}" value="${escapeHtml(rateMap.get(member.userId) ?? 0)}" ${hasProjectEditAccess() ? '' : 'disabled'}></label>`).join('')}</div></details>`;
   renderBudgets();
   const money = amount => new Intl.NumberFormat(undefined, { style: 'currency', currency: timeBusiness.currency || 'USD' }).format(Number(amount) || 0);
   const from = document.getElementById('timeFrom').value, to = document.getElementById('timeTo').value;
