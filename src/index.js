@@ -211,6 +211,49 @@ function normalizeHolidayDates(value, fallback = []) {
   return [...new Set(value.filter(date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)))].sort();
 }
 
+function scheduleLocalParts(timestamp, timeZone) {
+  const values = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date(timestamp)).filter(part => part.type !== 'literal').map(part => [part.type, Number(part.value)]));
+  return { year: values.year, month: values.month, day: values.day, hour: values.hour, minute: values.minute, second: values.second, millisecond: new Date(timestamp).getUTCMilliseconds() };
+}
+
+function scheduleDateKey(parts) {
+  return `${String(parts.year).padStart(4, '0')}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+}
+
+function addScheduleCalendarDays(parts, amount) {
+  const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + amount));
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+}
+
+function scheduleLocalTimeToEpoch(parts, timeZone) {
+  const wallTime = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second, parts.millisecond || 0);
+  const offsets = new Set();
+  for (const hours of [-36, -12, 0, 12, 36]) {
+    const sample = wallTime + hours * 3600000;
+    const shown = scheduleLocalParts(sample, timeZone);
+    offsets.add(Date.UTC(shown.year, shown.month - 1, shown.day, shown.hour, shown.minute, shown.second) - Math.floor(sample / 1000) * 1000);
+  }
+  const candidates = [...offsets].map(offset => wallTime - offset);
+  const exact = candidates.filter(candidate => {
+    const shown = scheduleLocalParts(candidate, timeZone);
+    return shown.year === parts.year && shown.month === parts.month && shown.day === parts.day
+      && shown.hour === parts.hour && shown.minute === parts.minute && shown.second === parts.second;
+  });
+  if (exact.length) return Math.min(...exact);
+
+  // A local time inside the spring DST gap does not exist; use the closest later wall time.
+  const mapped = candidates.map(candidate => {
+    const shown = scheduleLocalParts(candidate, timeZone);
+    return { candidate, wall: Date.UTC(shown.year, shown.month - 1, shown.day, shown.hour, shown.minute, shown.second) };
+  });
+  const later = mapped.filter(item => item.wall >= wallTime).sort((a, b) => a.wall - b.wall || a.candidate - b.candidate)[0];
+  if (later) return later.candidate;
+  return mapped.sort((a, b) => b.wall - a.wall || a.candidate - b.candidate)[0]?.candidate ?? wallTime;
+}
+
 function normalizeStatusOptions(value) {
   const groups = ['todo', 'in_progress', 'done'];
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -3215,6 +3258,12 @@ app.post('/api/projects/:id/schedule', async c => {
   if (!verifyProjectPermission(access, 'edit')) return c.json({ error: 'Requires edit access on project' }, 403);
   const body = await c.req.json().catch(() => null), start = Date.parse(body?.starts_at), end = Date.parse(body?.ends_at);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return c.json({ error: 'Schedule needs a valid start and end time.' }, 400);
+  const timeZone = body.time_zone || 'UTC';
+  let baseLocal, endLocal;
+  try {
+    baseLocal = scheduleLocalParts(start, timeZone);
+    endLocal = scheduleLocalParts(end, timeZone);
+  } catch { return c.json({ error: 'Choose a valid time zone for the schedule.' }, 400); }
   if (!await db.prepare("SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND access_level != 'none'").bind(projectId, body.user_id).first()) return c.json({ error: 'Person must be a project member.' }, 400);
   const taskId = body.task_id || null;
   let folderId = body.folder_id || null;
@@ -3226,7 +3275,7 @@ app.post('/api/projects/:id/schedule', async c => {
   }
   if (folderId && !await db.prepare('SELECT 1 FROM folders WHERE id = ? AND project_id = ?').bind(folderId, projectId).first()) return c.json({ error: 'Folder must belong to this project.' }, 400);
   const project = await db.prepare('SELECT start_date, end_date, holidays_json, non_working_days_json FROM projects WHERE id = ?').bind(projectId).first();
-  const firstDay = new Date(start).toISOString().slice(0, 10), lastDay = new Date(end).toISOString().slice(0, 10);
+  const firstDay = scheduleDateKey(baseLocal), lastDay = scheduleDateKey(endLocal);
   if ((project.start_date && firstDay < project.start_date) || (project.end_date && lastDay > project.end_date)) return c.json({ error: 'Schedule dates must fall within the project date range.' }, 400);
   const frequency = body.repeat_frequency || '';
   const interval = Number(body.repeat_interval || 1);
@@ -3237,76 +3286,77 @@ app.post('/api/projects/:id/schedule', async c => {
     || (project.start_date && until < project.start_date) || (project.end_date && until > project.end_date))) return c.json({ error: 'Choose a valid repeat interval and an end date within the project range.' }, 400);
   let repeatDays = [];
   if (frequency === 'weekly') {
-    if (body.repeat_days === undefined) repeatDays = [new Date(start).getUTCDay()];
+    if (body.repeat_days === undefined) repeatDays = [new Date(Date.UTC(baseLocal.year, baseLocal.month - 1, baseLocal.day)).getUTCDay()];
     else if (!Array.isArray(body.repeat_days)) return c.json({ error: 'Choose one or more weekdays for the weekly schedule.' }, 400);
     else repeatDays = normalizeCalendarDays(body.repeat_days, []);
     if (!repeatDays.length) return c.json({ error: 'Choose one or more weekdays for the weekly schedule.' }, 400);
     repeatDays.sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7));
   }
-  const occurrences = frequency ? [] : [start];
+  const duration = end - start;
+  const occurrences = frequency ? [] : [{ start, end }];
   if (frequency) {
     let holidays = [], nonWorkingDays = [0, 6];
     try { holidays = JSON.parse(project.holidays_json || '[]'); } catch { }
     try { nonWorkingDays = normalizeCalendarDays(JSON.parse(project.non_working_days_json || '[0,6]'), [0, 6]); } catch { }
     const holidaySet = new Set(holidays);
-    const base = new Date(start);
-    const addOccurrence = next => {
-      const occurrenceDate = next.toISOString().slice(0, 10);
-      if (holidaySet.has(occurrenceDate) || nonWorkingDays.includes(next.getUTCDay())) return null;
-      if (project.end_date && new Date(next.getTime() + (end - start)).toISOString().slice(0, 10) > project.end_date) return 'outside-project';
-      occurrences.push(next.getTime());
+    const baseDate = { year: baseLocal.year, month: baseLocal.month, day: baseLocal.day };
+    const addOccurrence = date => {
+      const occurrenceDate = scheduleDateKey(date);
+      const weekday = new Date(Date.UTC(date.year, date.month - 1, date.day)).getUTCDay();
+      if (holidaySet.has(occurrenceDate) || nonWorkingDays.includes(weekday)) return null;
+      const occurrenceStart = scheduleLocalTimeToEpoch({ ...date, hour: baseLocal.hour, minute: baseLocal.minute, second: baseLocal.second, millisecond: baseLocal.millisecond }, timeZone);
+      const occurrenceEnd = occurrenceStart + duration;
+      if (project.end_date && scheduleDateKey(scheduleLocalParts(occurrenceEnd, timeZone)) > project.end_date) return 'outside-project';
+      occurrences.push({ start: occurrenceStart, end: occurrenceEnd });
       return occurrences.length > 500 ? 'too-many' : null;
     };
     // Materialize each occurrence as its own editable row; only completion creates tracked time.
     if (frequency === 'weekly') {
-      const baseDay = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate()));
-      const firstWeek = new Date(baseDay);
-      firstWeek.setUTCDate(firstWeek.getUTCDate() - ((firstWeek.getUTCDay() + 6) % 7));
-      const weekEnd = new Date(`${until}T00:00:00Z`);
-      const maxCycle = Math.min(5200, Math.floor((weekEnd.getTime() - firstWeek.getTime()) / (interval * 7 * 86400000)));
+      const baseWeekday = new Date(Date.UTC(baseDate.year, baseDate.month - 1, baseDate.day)).getUTCDay();
+      const firstWeek = addScheduleCalendarDays(baseDate, -((baseWeekday + 6) % 7));
+      const [untilYear, untilMonth, untilDay] = until.split('-').map(Number);
+      const untilDayUtc = Date.UTC(untilYear, untilMonth - 1, untilDay);
+      const firstWeekUtc = Date.UTC(firstWeek.year, firstWeek.month - 1, firstWeek.day);
+      const maxCycle = Math.min(5200, Math.floor((untilDayUtc - firstWeekUtc) / (interval * 7 * 86400000)));
       for (let cycle = 0; cycle <= maxCycle; cycle += 1) {
         const weekIndex = cycle * interval;
-        const weekStart = new Date(firstWeek);
-        weekStart.setUTCDate(weekStart.getUTCDate() + weekIndex * 7);
-        if (weekStart > weekEnd) break;
+        const weekStart = addScheduleCalendarDays(firstWeek, weekIndex * 7);
         for (const weekday of repeatDays) {
-          const day = new Date(weekStart);
-          day.setUTCDate(day.getUTCDate() + ((weekday + 6) % 7));
-          if (day < baseDay) continue;
-          if (day.toISOString().slice(0, 10) > until) break;
-          day.setUTCHours(base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(), base.getUTCMilliseconds());
+          const day = addScheduleCalendarDays(weekStart, (weekday + 6) % 7);
+          if (scheduleDateKey(day) < scheduleDateKey(baseDate)) continue;
+          if (scheduleDateKey(day) > until) break;
           const result = addOccurrence(day);
           if (result === 'outside-project') return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
           if (result === 'too-many') return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
         }
       }
-      if (maxCycle === 5200 && firstWeek.getTime() + (maxCycle + 1) * interval * 7 * 86400000 <= weekEnd.getTime()) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+      if (maxCycle === 5200 && firstWeekUtc + (maxCycle + 1) * interval * 7 * 86400000 <= untilDayUtc) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
     } else {
       for (let index = 0; index <= 500; index += 1) {
-        const next = new Date(base);
-        if (frequency === 'daily') next.setUTCDate(next.getUTCDate() + index * interval);
+        let next = { ...baseDate };
+        if (frequency === 'daily') next = addScheduleCalendarDays(baseDate, index * interval);
         if (frequency === 'monthly' || frequency === 'yearly') {
-          const targetMonth = base.getUTCMonth() + (frequency === 'monthly' ? index * interval : 0);
-          const targetYear = base.getUTCFullYear() + (frequency === 'yearly' ? index * interval : Math.floor(targetMonth / 12));
+          const targetMonth = baseDate.month - 1 + (frequency === 'monthly' ? index * interval : 0);
+          const targetYear = baseDate.year + (frequency === 'yearly' ? index * interval : Math.floor(targetMonth / 12));
           const month = ((targetMonth % 12) + 12) % 12;
           const lastDay = new Date(Date.UTC(targetYear, month + 1, 0)).getUTCDate();
-          next.setUTCFullYear(targetYear, month, Math.min(base.getUTCDate(), lastDay));
+          next = { year: targetYear, month: month + 1, day: Math.min(baseDate.day, lastDay) };
         }
-        if (next.toISOString().slice(0, 10) > until) break;
+        if (scheduleDateKey(next) > until) break;
         const result = addOccurrence(next);
         if (result === 'outside-project') return c.json({ error: 'A repeated schedule occurrence would end outside the project date range.' }, 400);
         if (result === 'too-many') return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
-        if (index === 500 && next.toISOString().slice(0, 10) <= until) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
+        if (index === 500 && scheduleDateKey(next) <= until) return c.json({ error: 'Repeating schedules are limited to 500 occurrences. Choose a nearer end date.' }, 400);
       }
     }
   }
   if (!occurrences.length) return c.json({ error: 'No schedule occurrences fall on a working day before the repeat end date.' }, 400);
-  const duration = end - start, seriesId = frequency ? crypto.randomUUID() : null;
-  const statements = occurrences.map(occurrenceStart => {
+  const seriesId = frequency ? crypto.randomUUID() : null;
+  const statements = occurrences.map(occurrence => {
     const id = crypto.randomUUID();
     return db.prepare(`INSERT INTO project_schedule_assignments (id, project_id, user_id, task_id, folder_id, title, starts_at, ends_at, notes, created_by, updated_by, series_id, repeat_frequency, repeat_interval, repeat_until, billable, repeat_days_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, projectId, body.user_id, taskId, folderId, sanitizeString(body.title || '', 200), new Date(occurrenceStart).toISOString(), new Date(occurrenceStart + duration).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id, seriesId, frequency, frequency ? interval : 1, frequency ? until : null, body.billable === false || body.billable === 0 ? 0 : 1, JSON.stringify(repeatDays));
+      .bind(id, projectId, body.user_id, taskId, folderId, sanitizeString(body.title || '', 200), new Date(occurrence.start).toISOString(), new Date(occurrence.end).toISOString(), sanitizeString(body.notes || '', 1000), user.id, user.id, seriesId, frequency, frequency ? interval : 1, frequency ? until : null, body.billable === false || body.billable === 0 ? 0 : 1, JSON.stringify(repeatDays));
   });
   for (let index = 0; index < statements.length; index += 50) await db.batch(statements.slice(index, index + 50));
   return c.json({ created: occurrences.length, series_id: seriesId }, 201);

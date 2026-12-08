@@ -2881,6 +2881,7 @@ async function addScheduleAssignment(event) {
   const assignmentRef = body.task_folder_ref || '';
   body.billable = form.elements.billable.checked;
   body.repeat_days = formData.getAll('repeat_days').map(Number);
+  body.time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   body.task_id = assignmentRef.startsWith('task:') ? assignmentRef.slice(5) : '';
   body.folder_id = assignmentRef.startsWith('folder:') ? assignmentRef.slice(7) : '';
   delete body.task_folder_ref;

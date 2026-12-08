@@ -1059,6 +1059,11 @@ body {
 #timesheetsList .data-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--bg-secondary) 48%, transparent); }
 #timesheetsList .data-table tbody tr:hover { background: var(--surface-highlight); }
 #timesheetsList .data-table tbody tr:last-child td { border-bottom: 0; }
+#scheduleList .data-table { width: 100%; border-collapse: collapse; }
+#scheduleList .data-table th, #scheduleList .data-table td { padding: 0.65rem 0.7rem; border: 1px solid var(--border-color); text-align: left; vertical-align: top; }
+#scheduleList .data-table thead th { background: var(--bg-secondary); }
+#scheduleList .data-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--bg-secondary) 48%, transparent); }
+#scheduleList .data-table tbody tr:hover { background: var(--surface-highlight); }
 .time-dashboard, .time-calendar { margin: 1.25rem 0; padding: 1rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .time-dashboard h3, .time-calendar h3 { margin: 0; }
 .time-dashboard-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; margin: 0.8rem 0; }
