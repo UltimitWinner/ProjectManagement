@@ -24,9 +24,11 @@ let timeBudgets = { project_budget: 0, folders: [] };
 let timeSchedule = [];
 let timeSheets = [];
 let timeDisplayRefresh = null;
+let ganttNowRefresh = null;
 let runningTaskTimers = [];
 let taskActualsLoadedAt = Date.now();
 let pomodoroAudioContext = null;
+const timePieCalloutsVisible = new Set();
 
 // Multi-column sort state for list view: array of { key, dir } — primary sort first
 // Sortable keys: 'status','title','folder','priority','start_date','due_date','grade','progress'
@@ -194,6 +196,13 @@ function setupEventListeners() {
   document.getElementById('enablePushNotifications').addEventListener('click', enablePushNotifications);
   document.getElementById('disablePushNotifications').addEventListener('click', disablePushNotifications);
   document.getElementById('timeEntriesBody').addEventListener('click', handleTimeEntryAction);
+  document.getElementById('timePieLegend').addEventListener('change', event => {
+    const checkbox = event.target.closest('[data-pie-callout]');
+    if (!checkbox) return;
+    if (checkbox.checked) timePieCalloutsVisible.add(checkbox.dataset.pieCallout);
+    else timePieCalloutsVisible.delete(checkbox.dataset.pieCallout);
+    renderTimeEntries();
+  });
   document.getElementById('timeEntriesBody').addEventListener('dblclick', event => {
     const row = event.target.closest('tr[data-time-entry-id]');
     const entry = timeEntries.find(item => item.id === row?.dataset.timeEntryId);
@@ -240,6 +249,8 @@ function setupEventListeners() {
   document.getElementById('btnCancelDeleteAccount').addEventListener('click', closeDeleteAccountModal);
   document.getElementById('deleteAccountForm').addEventListener('submit', handleDeleteOwnAccount);
   document.getElementById('btnEmailPreferences').addEventListener('click', openEmailPreferencesModal);
+  document.getElementById('notificationGreetingSettings').addEventListener('click', openEmailPreferencesModal);
+  document.getElementById('notificationGreetingDismiss').addEventListener('click', () => { document.getElementById('notificationGreeting').hidden = true; });
   document.getElementById('btnCloseEmailPreferences').addEventListener('click', closeEmailPreferencesModal);
   document.getElementById('btnCancelEmailPreferences').addEventListener('click', closeEmailPreferencesModal);
   document.getElementById('emailEnabled').addEventListener('change', updateEmailPreferenceVisibility);
@@ -1760,6 +1771,8 @@ async function selectProject(id) {
 
   currentProjectTitle.textContent = currentProject.name;
   currentProjectDesc.textContent = currentProject.description || 'No description provided';
+  if (currentProjectAccess !== 'none') loadNotificationGreeting(id, selectionVersion);
+  else document.getElementById('notificationGreeting').hidden = true;
 
   // Update Access Badge
   projectAccessBadge.textContent = currentProjectAccess.toUpperCase();
@@ -1819,6 +1832,33 @@ async function selectProject(id) {
 
   renderSidebarProjects();
   renderCurrentView();
+}
+
+async function loadNotificationGreeting(projectId, selectionVersion) {
+  const banner = document.getElementById('notificationGreeting');
+  banner.hidden = true;
+  try {
+    const status = await api('/api/notifications/status');
+    if (selectionVersion !== projectSelectionVersion || projectId !== currentProjectId) return;
+    const emailEnabled = status.email_enabled && (status.daily_digest_enabled || status.alert_due_soon || status.alert_overdue);
+    const deviceReminders = 'Notification' in window && Notification.permission === 'granted'
+      && localStorage.getItem('myplan_device_reminders_enabled') === 'true';
+    const pushEnabled = status.push_enabled || deviceReminders;
+    const failedCount = Number(status.failed_count || 0);
+    if (emailEnabled || pushEnabled) {
+      if (!failedCount) return;
+      document.getElementById('notificationGreetingTitle').textContent = `${currentProject?.name || 'Project'} notifications need attention`;
+      document.getElementById('notificationGreetingMessage').textContent = `${failedCount} email notification${failedCount === 1 ? '' : 's'} could not be delivered in the past 7 days. Check your notification settings.`;
+    } else {
+      document.getElementById('notificationGreetingTitle').textContent = `Welcome to ${currentProject?.name || 'your project'}`;
+      document.getElementById('notificationGreetingMessage').textContent = failedCount
+        ? `No notification methods are enabled, and ${failedCount} email notification${failedCount === 1 ? '' : 's'} could not be delivered in the past 7 days. Set up notifications to stay informed.`
+        : 'No notification methods are enabled yet. Set up email or browser notifications to stay informed about project activity.';
+    }
+    banner.hidden = false;
+  } catch {
+    // Notification status is supplemental; keep project loading independent of this check.
+  }
 }
 
 function updateProjectPermissionsButton() {
@@ -1901,6 +1941,8 @@ function projectPreferenceKey(name) {
 function renderCurrentView() {
   if (currentView === 'time' && !timeDisplayRefresh) timeDisplayRefresh = setInterval(() => { if (currentView === 'time') renderTimeEntries(); }, 1000);
   else if (currentView !== 'time' && timeDisplayRefresh) { clearInterval(timeDisplayRefresh); timeDisplayRefresh = null; }
+  if (currentView === 'gantt' && !ganttNowRefresh) ganttNowRefresh = setInterval(() => { if (currentView === 'gantt') renderGanttView(); }, 60000);
+  else if (currentView !== 'gantt' && ganttNowRefresh) { clearInterval(ganttNowRefresh); ganttNowRefresh = null; }
   if (currentProjectAccess === 'none') return;
   const hasGrades = hasGradedCategories();
   document.getElementById('folderViewTabLabel').textContent = hasGrades ? 'Folders & Grades' : 'Folders';
@@ -2003,6 +2045,11 @@ function renderTimeEntries() {
     document.getElementById('timeEntriesBody').innerHTML = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
       .map(([label, entries]) => `<tr class="time-group-row"><th colspan="7">${escapeHtml(label)} · ${pluralize(entries.length, 'entry')}</th></tr>${entries.map(renderEntryRow).join('')}`).join('');
   }
+  const entryById = new Map(timeEntries.map(entry => [entry.id, entry]));
+  document.querySelectorAll('#timeEntriesBody tr[data-time-entry-id]').forEach(row => {
+    const entry = entryById.get(row.dataset.timeEntryId);
+    row.style.setProperty('--folder-color', entry?.folder_color || '#64748b');
+  });
   renderTimeDashboard(filtered);
   renderTimeCalendar();
 }
@@ -2035,27 +2082,90 @@ function renderTimeDashboard(entries) {
     const name = entries.find(entry => entry.user_id === id)?.user_name || 'Unknown';
     return `<span class="badge">${escapeHtml(name)} · ${(ms / 3600000).toFixed(1)} h</span>`;
   }).join(' ');
-  const weekly = new Map(), byFolder = new Map();
+  const weekly = new Map(), directFolderTime = new Map(), directTaskTime = new Map();
+  const folderById = new Map(folders.map(folder => [folder.id, folder]));
+  const taskById = new Map(tasks.map(task => [task.id, task]));
   entries.forEach(entry => {
     const date = new Date(`${entry.started_at.slice(0, 10)}T12:00:00`);
     date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
     const week = date.toISOString().slice(0, 10);
     weekly.set(week, (weekly.get(week) || 0) + entryDurationMs(entry));
-    const folder = entry.folder_name || 'Unfiled';
-    byFolder.set(folder, (byFolder.get(folder) || 0) + entryDurationMs(entry));
+    const task = taskById.get(entry.task_id);
+    const folderId = entry.resolved_folder_id || entry.folder_id || task?.folder_id || null;
+    const duration = entryDurationMs(entry);
+    if (folderId && folderById.has(folderId)) {
+      directFolderTime.set(folderId, (directFolderTime.get(folderId) || 0) + duration);
+      if (task) {
+        if (!directTaskTime.has(folderId)) directTaskTime.set(folderId, new Map());
+        const taskTimes = directTaskTime.get(folderId);
+        taskTimes.set(task.id, (taskTimes.get(task.id) || 0) + duration);
+      }
+    } else {
+      directFolderTime.set('__unfiled__', (directFolderTime.get('__unfiled__') || 0) + duration);
+    }
   });
   document.getElementById('timeWeeklySummary').innerHTML = [...weekly.entries()].sort(([a], [b]) => b.localeCompare(a))
     .map(([week, ms]) => `<div>${escapeHtml(week)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
-  const distribution = [...byFolder.entries()].sort(([, a], [, b]) => b - a);
-  const colors = ['#2563eb', '#16a34a', '#f97316', '#9333ea', '#0891b2', '#db2777', '#ca8a04'];
-  let cursor = 0;
-  const stops = distribution.map(([, ms], index) => {
-    const start = cursor; cursor += total ? ms / total * 100 : 0;
-    return `${colors[index % colors.length]} ${start}% ${cursor}%`;
+  const folderTotals = new Map();
+  for (const [folderId, ms] of directFolderTime) {
+    if (folderId === '__unfiled__') { folderTotals.set(folderId, ms); continue; }
+    let folder = folderById.get(folderId), seen = new Set();
+    while (folder && !seen.has(folder.id)) {
+      seen.add(folder.id);
+      folderTotals.set(folder.id, (folderTotals.get(folder.id) || 0) + ms);
+      folder = folder.parent_id ? folderById.get(folder.parent_id) : null;
+    }
+  }
+  const topLevel = folders.filter(folder => !folder.parent_id && folderTotals.has(folder.id))
+    .map(folder => ({ id: folder.id, label: folder.name, ms: folderTotals.get(folder.id), color: getFolderDisplayColor(folder) }))
+    .sort((a, b) => b.ms - a.ms);
+  if (folderTotals.has('__unfiled__')) topLevel.push({ id: '__unfiled__', label: 'Unfiled', ms: folderTotals.get('__unfiled__'), color: '#64748b' });
+
+  const hours = ms => `${(ms / 3600000).toFixed(1)} h`;
+  const renderFolderTree = (folder, depth = 0) => {
+    const direct = directFolderTime.get(folder.id) || 0;
+    const children = folders.filter(item => item.parent_id === folder.id && folderTotals.has(item.id));
+    const taskLines = [...(directTaskTime.get(folder.id) || new Map()).entries()].map(([taskId, ms]) => {
+      const task = taskById.get(taskId);
+      return `<div class="time-folder-task" style="--folder-depth:${depth + 1}">${escapeHtml(task?.title || 'Deleted task')}: ${hours(ms)}</div>`;
+    }).join('');
+    return `<div class="time-folder-total" style="--folder-depth:${depth}"><i class="time-legend-swatch" style="background:${escapeHtml(getFolderDisplayColor(folder))}"></i>${escapeHtml(folder.name)}: ${hours(folderTotals.get(folder.id))}</div>${taskLines}${children.map(child => renderFolderTree(child, depth + 1)).join('')}`;
+  };
+  document.getElementById('timeFolderSummary').innerHTML = topLevel.length
+    ? topLevel.map(item => item.id === '__unfiled__'
+      ? `<div class="time-folder-total"><i class="time-legend-swatch" style="background:${item.color}"></i>Unfiled: ${hours(item.ms)}</div>`
+      : renderFolderTree(folderById.get(item.id))).join('')
+    : 'No tracked time';
+
+  const svgParts = [];
+  const centerX = 112, centerY = 120, radius = 78;
+  let angle = -Math.PI / 2;
+  topLevel.forEach((item, index) => {
+    const slice = total ? item.ms / total * Math.PI * 2 : 0;
+    if (!slice) return;
+    const endAngle = angle + slice;
+    const x1 = centerX + radius * Math.cos(angle), y1 = centerY + radius * Math.sin(angle);
+    const x2 = centerX + radius * Math.cos(endAngle), y2 = centerY + radius * Math.sin(endAngle);
+    const largeArc = slice > Math.PI ? 1 : 0;
+    const label = `${item.label}: ${hours(item.ms)}`;
+    const sector = topLevel.length === 1
+      ? `<circle cx="${centerX}" cy="${centerY}" r="${radius}" fill="${item.color}"/>`
+      : `<path d="M ${centerX} ${centerY} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${item.color}"/>`;
+    svgParts.push(`<g role="img" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title>${sector}</g>`);
+    if (timePieCalloutsVisible.has(item.id)) {
+      const mid = angle + slice / 2, cos = Math.cos(mid), sin = Math.sin(mid);
+      const startX = centerX + cos * radius, startY = centerY + sin * radius;
+      const elbowX = centerX + cos * (radius + 16), elbowY = centerY + sin * (radius + 16);
+      const endX = 218, textX = 222;
+      svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${elbowY.toFixed(1)}" stroke="${item.color}"/><text class="time-pie-callout-label" x="${textX}" y="${(elbowY - 3).toFixed(1)}" text-anchor="start">${escapeHtml(item.label)} ${hours(item.ms)}</text>`);
+    }
+    angle = endAngle;
   });
-  document.getElementById('timePieChart').style.background = stops.length ? `conic-gradient(${stops.join(',')})` : 'var(--border-color)';
-  document.getElementById('timeFolderSummary').innerHTML = distribution.map(([folder, ms], index) => `<div><i class="time-legend-swatch" style="background:${colors[index % colors.length]}"></i>${escapeHtml(folder)}: ${(ms / 3600000).toFixed(1)} h</div>`).join('') || 'No tracked time';
-  document.getElementById('timePieLegend').innerHTML = distribution.map(([folder, ms], index) => `<span class="badge">${escapeHtml(folder)} ${(ms / 3600000).toFixed(1)}h</span>`).join(' ');
+  const pie = document.getElementById('timePieChart');
+  pie.innerHTML = total
+    ? `<svg viewBox="0 0 340 240" role="img" aria-label="Time spent by top-level folder">${svgParts.join('')}</svg>`
+    : '<span class="time-pie-empty">No tracked time</span>';
+  document.getElementById('timePieLegend').innerHTML = topLevel.map(item => `<label class="time-pie-key"><i class="time-legend-swatch" style="background:${escapeHtml(item.color)}"></i><span>${escapeHtml(item.label)} ${hours(item.ms)}</span><input type="checkbox" data-pie-callout="${escapeHtml(item.id)}" aria-label="Show chart callout for ${escapeHtml(item.label)}" ${timePieCalloutsVisible.has(item.id) ? 'checked' : ''}></label>`).join('');
 }
 
 function shiftTimeCalendar(delta) {
@@ -2078,6 +2188,8 @@ function renderTimeCalendar() {
   let nonWorkingDays = currentProject?.non_working_days || currentProject?.non_working_days_json || [0, 6];
   if (typeof nonWorkingDays === 'string') { try { nonWorkingDays = JSON.parse(nonWorkingDays); } catch { nonWorkingDays = [0, 6]; } }
   const nonWorking = new Set(Array.isArray(nonWorkingDays) ? nonWorkingDays.map(Number) : [0, 6]);
+  const holidays = new Set(parseJsonArray(currentProject?.holidays_json, []));
+  const todayKey = localDateString(new Date());
   const start = new Date(selected);
   if (mode === 'week') start.setDate(start.getDate() - start.getDay());
   if (mode === 'month') { start.setDate(1); start.setDate(start.getDate() - start.getDay()); }
@@ -2087,7 +2199,10 @@ function renderTimeCalendar() {
   document.getElementById('timeCalendarRange').textContent = mode === 'day'
     ? selected.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
     : `${startLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} - ${endLabel.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
-  const isHiddenDay = date => hideNonWorking && nonWorking.has(date.getDay());
+  const dayKey = date => localDateString(date);
+  const isHoliday = date => holidays.has(dayKey(date));
+  const isNonWorking = date => nonWorking.has(date.getDay());
+  const isHiddenDay = date => hideNonWorking && (isNonWorking(date) || isHoliday(date));
   const dayEntries = date => {
     const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
     const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
@@ -2114,16 +2229,37 @@ function renderTimeCalendar() {
       const scheduled = isHiddenDay(date) ? [] : dayTasks(date);
       return `<article class="time-calendar-day ${isHiddenDay(date) ? 'non-working-hidden' : ''}"><span>${date.getDate()}</span>${hours ? `<strong>${hours.toFixed(1)} h</strong>` : ''}<small>${entries.length ? `${entries.length} entries` : ''}</small><div class="time-month-timeline">${bars}</div>${scheduled.slice(0, 2).map(task => `<button class="time-calendar-task" style="--folder-color:${escapeHtml(getTaskFolderColor(task) || '#25c2fd')}" data-calendar-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>`).join('')}</article>`;
     }).join('');
+    days.forEach((date, index) => {
+      const day = grid.children[index];
+      const holiday = isHoliday(date), offDay = isNonWorking(date);
+      day.classList.toggle('calendar-holiday', holiday);
+      day.classList.toggle('calendar-non-working', offDay && !holiday);
+      day.classList.toggle('calendar-today', dayKey(date) === todayKey);
+      if (holiday) {
+        const marker = document.createElement('small'); marker.className = 'calendar-day-marker'; marker.textContent = 'Holiday';
+        day.insertBefore(marker, day.firstChild);
+      } else if (offDay) {
+        const marker = document.createElement('small'); marker.className = 'calendar-day-marker'; marker.textContent = 'Non-working';
+        day.insertBefore(marker, day.firstChild);
+      }
+    });
   } else {
     grid.className = `time-calendar-grid timeline ${mode}`;
-    grid.innerHTML = renderTimeTimeline(days, isHiddenDay);
+    grid.innerHTML = renderTimeTimeline(days, isHiddenDay, { holidays, nonWorking, todayKey });
   }
 }
 
-function renderTimeTimeline(days, isHiddenDay) {
+function renderTimeTimeline(days, isHiddenDay, calendar) {
   const columns = `repeat(${days.length}, minmax(130px, 1fr))`;
+  const now = new Date(), nowKey = localDateString(now);
+  const nowMinute = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+  const color = currentProject?.color || '#38d8aa';
   const dayColumns = days.map((date, index) => {
-    if (isHiddenDay(date)) return `<div class="time-timeline-day non-working-hidden" style="grid-column:${index + 2};grid-row:1"></div>`;
+    const key = localDateString(date), holiday = calendar.holidays.has(key), offDay = calendar.nonWorking.has(date.getDay());
+    const dayClass = holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : '';
+    const current = key === nowKey;
+    const nowLine = current ? `<div class="time-now-line" style="top:${nowMinute}px;--now-color:${escapeHtml(color)}"><i></i></div>` : '';
+    if (isHiddenDay(date)) return `<div class="time-timeline-day non-working-hidden ${dayClass}" style="grid-column:${index + 2};grid-row:1">${nowLine}</div>`;
     const dayStart = new Date(date); dayStart.setHours(0, 0, 0, 0);
     const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
     const entries = timeEntries.filter(entry => new Date(entry.started_at) < dayEnd && new Date(entry.ended_at || Date.now()) > dayStart).map(entry => {
@@ -2136,10 +2272,15 @@ function renderTimeTimeline(days, isHiddenDay) {
       const when = task.due_time || task.start_time || '12:00', minute = Number(when.slice(0, 2)) * 60 + Number(when.slice(3, 5));
       return `<button class="time-timeline-event time-timeline-task" style="--event-top:${minute}px;--event-height:40px;--folder-color:${escapeHtml(getTaskFolderColor(task) || '#db2777')}" data-calendar-task="${escapeHtml(task.id)}"><strong>${escapeHtml(task.title)}</strong><small>Task schedule</small></button>`;
     }).join('');
-    return `<div class="time-timeline-day" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}</div>`;
+    return `<div class="time-timeline-day ${dayClass}" style="grid-column:${index + 2};grid-row:1">${entries}${scheduled}${nowLine}</div>`;
   }).join('');
   const hours = Array.from({ length: 24 }, (_, hour) => `<span style="top:${hour * 60}px">${String(hour).padStart(2, '0')}:00</span>`).join('');
-  const headers = days.map((date, index) => `<span class="${isHiddenDay(date) ? 'non-working-hidden' : ''}" style="grid-column:${index + 2};grid-row:1">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}</span>`).join('');
+  const headers = days.map((date, index) => {
+    const key = localDateString(date), holiday = calendar.holidays.has(key), offDay = calendar.nonWorking.has(date.getDay());
+    const dayClass = `${isHiddenDay(date) ? 'non-working-hidden' : ''} ${holiday ? 'calendar-holiday' : offDay ? 'calendar-non-working' : ''} ${key === nowKey ? 'calendar-today' : ''}`;
+    const marker = holiday ? '<small>Holiday</small>' : offDay ? '<small>Non-working</small>' : '';
+    return `<span class="${dayClass}" style="grid-column:${index + 2};grid-row:1">${date.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' })}${marker}</span>`;
+  }).join('');
   return `<div class="time-timeline-header" style="grid-template-columns:55px ${columns}"><span style="grid-column:1">Time</span>${headers}</div><div class="time-timeline-body" style="grid-template-columns:55px ${columns}"><div class="time-timeline-hours">${hours}</div>${dayColumns}</div>`;
 }
 
@@ -2274,24 +2415,12 @@ async function startPomodoro() {
   try {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (AudioContextClass) { pomodoroAudioContext ||= new AudioContextClass(); await pomodoroAudioContext.resume(); }
-    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission().catch(() => 'denied');
     const result = await api(`/api/projects/${encodeURIComponent(currentProjectId)}/time-entries`, { method: 'POST', body: JSON.stringify({
       title: taskName, started_at: new Date().toISOString(), user_id: currentUser.id, tags: 'pomodoro'
     }) });
     const status = document.getElementById('pomodoroStatus');
-    const alarm = () => {
-      const playSound = () => { try {
-        if (!pomodoroAudioContext) return;
-        const oscillator = pomodoroAudioContext.createOscillator();
-        const gain = pomodoroAudioContext.createGain();
-        oscillator.connect(gain); gain.connect(pomodoroAudioContext.destination);
-        oscillator.frequency.value = 880; gain.gain.value = 0.15;
-        oscillator.start(); oscillator.stop(pomodoroAudioContext.currentTime + 0.75);
-      } catch { /* Audio can be unavailable when the browser blocks sound. */ } };
-      if (pomodoroAudioContext?.state === 'suspended') pomodoroAudioContext.resume().then(playSound).catch(playSound);
-      else playSound();
-      if ('Notification' in window && Notification.permission === 'granted') new Notification('Pomodoro', { body: 'The current session has ended.' });
-    };
+    const alarm = message => showDeviceNotification('Pomodoro', message);
     const runPhase = (phase, duration, after) => {
       const endsAt = Date.now() + duration * 60000;
       const update = () => {
@@ -2299,7 +2428,7 @@ async function startPomodoro() {
         status.textContent = `${phase}: ${Math.ceil(remaining / 60000)} min remaining`;
         if (remaining > 0) return;
         clearInterval(window.myPlanPomodoroInterval);
-        alarm();
+        alarm(phase === 'Focus' ? `Focus time is up. Start your ${breakMinutes}-minute break.` : 'Break time is up. Return to your focus session.');
         after();
       };
       clearInterval(window.myPlanPomodoroInterval);
@@ -4597,14 +4726,28 @@ function renderGanttView() {
     cell.innerHTML = weeklyHeader ? '' : `<span>${curDate.getMonth() + 1}/${curDate.getDate()}</span>`;
     header.appendChild(cell);
 
-    if (nonWorking || isToday) {
+    if (nonWorking) {
       const band = document.createElement('div');
-      band.className = `gantt-calendar-band ${holiday ? 'holiday' : nonWorking ? 'non-working' : 'today'}`;
+      band.className = `gantt-calendar-band ${holiday ? 'holiday' : 'non-working'}`;
       band.style.left = `${i * dayWidth}px`;
       band.style.width = `${dayWidth}px`;
       band.style.height = `${chartHeight}px`;
       barsContainer.appendChild(band);
     }
+  }
+
+  const now = new Date();
+  const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
+  const nowX = ganttTimeOffset(todayStart, minDate) * dayWidth
+    + (now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60) / 1440 * dayWidth;
+  if (nowX >= 0 && nowX <= chartWidth) {
+    const nowLine = document.createElement('div');
+    nowLine.className = 'gantt-now-line';
+    nowLine.style.left = `${nowX}px`;
+    nowLine.style.height = `${chartHeight}px`;
+    nowLine.style.setProperty('--now-color', currentProject?.color || '#38d8aa');
+    nowLine.title = `Current time: ${now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    barsContainer.appendChild(nowLine);
   }
 
   if (weeklyHeader) {

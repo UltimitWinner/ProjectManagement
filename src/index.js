@@ -1733,6 +1733,29 @@ app.get('/api/notifications/preferences', async (c) => {
   });
 });
 
+app.get('/api/notifications/status', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB;
+  const results = await db.batch([
+    db.prepare(`SELECT email_enabled, daily_digest_enabled, alert_due_soon, alert_overdue
+      FROM user_email_preferences WHERE user_id = ?`).bind(user.id),
+    db.prepare(`SELECT
+        (SELECT COUNT(*) FROM email_digest_deliveries WHERE user_id = ? AND status = 'failed' AND updated_at >= datetime('now', '-7 days'))
+        + (SELECT COUNT(*) FROM email_task_alert_deliveries WHERE user_id = ? AND status = 'failed' AND updated_at >= datetime('now', '-7 days')) AS failed_count`).bind(user.id, user.id),
+    db.prepare('SELECT COUNT(*) AS subscription_count FROM push_subscriptions WHERE user_id = ?').bind(user.id)
+  ]);
+  const preferences = results[0]?.results?.[0] || {};
+  return c.json({
+    email_enabled: Boolean(preferences.email_enabled),
+    daily_digest_enabled: Boolean(preferences.daily_digest_enabled),
+    alert_due_soon: Boolean(preferences.alert_due_soon),
+    alert_overdue: Boolean(preferences.alert_overdue),
+    failed_count: Number(results[1]?.results?.[0]?.failed_count || 0),
+    push_enabled: Number(results[2]?.results?.[0]?.subscription_count || 0) > 0
+  });
+});
+
 app.put('/api/notifications/preferences', async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Authentication required' }, 401);
@@ -2804,11 +2827,14 @@ app.get('/api/projects/:id/time-entries', async (c) => {
   const projectId = c.req.param('id');
   const access = await getProjectAccessLevel(c.env.DB, projectId, user);
   if (!verifyProjectPermission(access, 'view')) return c.json({ error: 'Project access required' }, 403);
-  const { results } = await c.env.DB.prepare(`SELECT e.*, u.name AS user_name, creator.name AS created_by_name,
-    editor.name AS edited_by_name, t.title AS task_title, f.name AS folder_name, f.color AS folder_color
+  const { results } = await c.env.DB.prepare(`SELECT e.*, COALESCE(e.folder_id, t.folder_id) AS resolved_folder_id,
+    u.name AS user_name, creator.name AS created_by_name,
+    editor.name AS edited_by_name, t.title AS task_title,
+    COALESCE(f.name, tf.name) AS folder_name, COALESCE(f.color, tf.color) AS folder_color
     FROM time_entries e JOIN users u ON u.id = e.user_id
     LEFT JOIN users creator ON creator.id = e.created_by LEFT JOIN users editor ON editor.id = e.edited_by
     LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN folders f ON f.id = e.folder_id
+    LEFT JOIN folders tf ON tf.id = t.folder_id
     WHERE e.project_id = ? ORDER BY e.started_at DESC LIMIT 2000`).bind(projectId).all();
   return c.json(results || []);
 });
