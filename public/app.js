@@ -387,8 +387,10 @@ function setupEventListeners() {
     selectedStatsFolderId = event.target.value || null;
     renderFolderView();
   });
+  let listClickTimer = null;
   document.getElementById('listTableBody').addEventListener('click', handleListAction);
   document.getElementById('listTableBody').addEventListener('dblclick', event => {
+    if (listClickTimer) { clearTimeout(listClickTimer); listClickTimer = null; }
     if (event.target.closest('button, a')) return;
     const taskId = event.target.closest('tr[data-task-id]')?.dataset.taskId;
     const task = tasks.find(item => item.id === taskId);
@@ -399,7 +401,17 @@ function setupEventListeners() {
     }
   });
   const listTableBody = document.getElementById('listTableBody');
-  listTableBody.addEventListener('click', handleListFieldClick);
+  listTableBody.addEventListener('click', event => {
+    if (!hasProjectEditAccess() || Date.now() - lastListDropAt < 350
+      || event.target.closest('button, input, select, textarea, a, .list-edit-control')) return;
+    if (listClickTimer) clearTimeout(listClickTimer);
+    const cell = event.target.closest('[data-list-edit-field]');
+    if (!cell) return;
+    listClickTimer = setTimeout(() => {
+      listClickTimer = null;
+      handleListFieldClick({ target: cell });
+    }, 220);
+  });
   document.addEventListener('pointerdown', handleListEditorOutsidePointerDown, true);
   listTableBody.addEventListener('dragstart', handleListDragStart);
   listTableBody.addEventListener('dragend', handleListDragEnd);
@@ -1857,9 +1869,10 @@ async function selectProject(id) {
     document.querySelector('.view-switcher').style.display = 'flex';
   }
 
-  // Set default view preference if set
-  if (currentProject.default_view) {
-    currentView = currentProject.default_view;
+  // Set default view preference: personal override first, then project-wide default
+  const userDefaultView = currentProject.user_default_view || currentProject.default_view;
+  if (userDefaultView) {
+    currentView = userDefaultView;
     document.querySelectorAll('.view-btn').forEach(b => {
       b.classList.toggle('active', b.dataset.view === currentView);
     });
@@ -4581,11 +4594,12 @@ function renderBoardView() {
     const labels = [...new Set([
       ...projectStatusOptions()[status],
       ...filtered.map(task => task.status_label).filter(Boolean)
-    ])];
+    ])].filter(label => label !== groupName);
     const bucketCards = new Map();
     const bucketTasksByLabel = new Map([['', []], ...labels.map(label => [label, []])]);
     filtered.forEach(task => {
-      const label = task.status_label || '';
+      const rawLabel = task.status_label || '';
+      const label = rawLabel === groupName ? '' : rawLabel;
       if (!bucketTasksByLabel.has(label)) bucketTasksByLabel.set(label, []);
       bucketTasksByLabel.get(label).push(task);
     });
@@ -6014,7 +6028,10 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projStartDate').value = projectToEdit.start_date || '';
     document.getElementById('projEndDate').value = projectToEdit.end_date || '';
     document.getElementById('projColor').value = projectToEdit.color || '#38d8aa';
-    document.getElementById('projDefaultView').value = projectToEdit.default_view || 'folder';
+    document.getElementById('projUserDefaultView').value = projectToEdit.user_default_view || '';
+    const projDefaultViewEl = document.getElementById('projDefaultView');
+    projDefaultViewEl.value = projectToEdit.default_view || 'folder';
+    projDefaultViewEl.disabled = currentUser?.systemRole !== 'admin' && currentProjectAccess !== 'creator';
     document.getElementById('projGraded').checked = Boolean(projectToEdit.graded);
     document.getElementById('projBillingEnabled').checked = Boolean(projectToEdit.billing_enabled);
     document.getElementById('projIsDefault').checked = localStorage.getItem(projectPreferenceKey('default')) === projectToEdit.id;
@@ -6027,7 +6044,10 @@ function openProjectModal(projectToEdit = null) {
     document.getElementById('projStartDate').value = '';
     document.getElementById('projEndDate').value = '';
     document.getElementById('projColor').value = '#38d8aa';
-    document.getElementById('projDefaultView').value = 'folder';
+    document.getElementById('projUserDefaultView').value = '';
+    const projDefaultViewEl = document.getElementById('projDefaultView');
+    projDefaultViewEl.value = 'folder';
+    projDefaultViewEl.disabled = false;
     document.getElementById('projGraded').checked = false;
     document.getElementById('projBillingEnabled').checked = false;
     document.getElementById('projIsDefault').checked = !localStorage.getItem(projectPreferenceKey('default'));
@@ -6051,7 +6071,14 @@ async function handleSaveProject(e) {
   const name = document.getElementById('projName').value;
   const description = document.getElementById('projDesc').value;
   const color = document.getElementById('projColor').value;
+  const user_default_view = document.getElementById('projUserDefaultView').value || null;
   const default_view = document.getElementById('projDefaultView').value;
+  if (id) {
+    await api(`/api/projects/${id}/default-view`, {
+      method: 'PUT',
+      body: JSON.stringify({ default_view: user_default_view })
+    });
+  }
   const graded = document.getElementById('projGraded').checked;
   const billing_enabled = document.getElementById('projBillingEnabled').checked;
   const start_date = document.getElementById('projStartDate').value || null;

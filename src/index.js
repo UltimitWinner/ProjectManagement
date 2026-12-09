@@ -1228,6 +1228,7 @@ async function initializeTables(db) {
     ['user_email_preferences', 'include_undated_open', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_email_preferences', 'weekend_delivery', "TEXT NOT NULL DEFAULT 'always'"],
     ['user_email_preferences', 'holiday_delivery', "TEXT NOT NULL DEFAULT 'always'"],
+    ['project_members', 'default_view', 'TEXT DEFAULT NULL'],
   ]) {
     try { await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run(); } catch (e) { }
   }
@@ -2352,7 +2353,7 @@ app.post('/api/projects', async (c) => {
   const name = sanitizeString(body.name || 'New Project', 100);
   const description = sanitizeString(body.description || '', 500);
   const color = sanitizeColor(body.color);
-  const default_view = ['board', 'list', 'gantt', 'folder'].includes(body.default_view) ? body.default_view : 'folder';
+  const default_view = ['board', 'list', 'gantt', 'folder', 'time'].includes(body.default_view) ? body.default_view : 'folder';
   const nonWorkingDays = normalizeCalendarDays(body.non_working_days, [0, 6]);
   const holidays = normalizeHolidayDates(body.holidays, []);
   const projectDates = normalizeProjectDateRange(body.start_date, body.end_date);
@@ -2386,7 +2387,34 @@ app.get('/api/projects/:id', async (c) => {
   }
 
   const project = await db.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first();
-  return c.json({ ...project, user_access_level: access });
+  const memberPref = await db.prepare('SELECT default_view FROM project_members WHERE project_id = ? AND user_id = ?').bind(projectId, user.id).first();
+  return c.json({ ...project, user_access_level: access, user_default_view: memberPref?.default_view || null });
+});
+
+app.put('/api/projects/:id/default-view', async (c) => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+
+  const db = c.env.DB;
+  const projectId = c.req.param('id');
+  const access = await getProjectAccessLevel(db, projectId, user);
+  if (!verifyProjectPermission(access, 'view')) {
+    return c.json({ error: 'Access denied' }, 403);
+  }
+
+  let body;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON payload' }, 400); }
+  const requested = body?.default_view;
+  const validViews = ['folder', 'board', 'list', 'gantt', 'time'];
+  const userDefaultView = validViews.includes(requested) ? requested : null;
+
+  await db.prepare(`
+    INSERT INTO project_members (project_id, user_id, access_level, default_view)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(project_id, user_id) DO UPDATE SET default_view = excluded.default_view
+  `).bind(projectId, user.id, access, userDefaultView).run();
+
+  return c.json({ success: true, user_default_view: userDefaultView });
 });
 
 function projectTasksStatement(db, projectId) {
@@ -2467,9 +2495,12 @@ app.put('/api/projects/:id', async (c) => {
   const name = sanitizeString(body.name || 'Project', 100);
   const description = sanitizeString(body.description || '', 500);
   const color = sanitizeColor(body.color);
-  const default_view = ['board', 'list', 'gantt', 'folder'].includes(body.default_view) ? body.default_view : 'folder';
-  const existingProject = await db.prepare('SELECT non_working_days_json, holidays_json, status_options_json, graded, billing_enabled, start_date, end_date FROM projects WHERE id = ?').bind(id).first();
+  const existingProject = await db.prepare('SELECT default_view, non_working_days_json, holidays_json, status_options_json, graded, billing_enabled, start_date, end_date FROM projects WHERE id = ?').bind(id).first();
   if (!existingProject) return c.json({ error: 'Project not found' }, 404);
+  const canEditProjectDefaultView = user.systemRole === 'admin' || access === 'creator';
+  const default_view = canEditProjectDefaultView && ['board', 'list', 'gantt', 'folder', 'time'].includes(body.default_view)
+    ? body.default_view
+    : (existingProject.default_view || 'folder');
   let existingDays = [0, 6];
   let existingHolidays = [];
   try { existingDays = JSON.parse(existingProject.non_working_days_json || '[0,6]'); } catch { }

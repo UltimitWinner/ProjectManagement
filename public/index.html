@@ -972,18 +972,33 @@
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label for="projDefaultView">Default Landing View</label>
+            <label for="projUserDefaultView">My Default View (just for me)</label>
+            <select id="projUserDefaultView">
+              <option value="">Use project default</option>
+              <option value="folder">Folders View</option>
+              <option value="board">Kanban Board</option>
+              <option value="list">List View</option>
+              <option value="gantt">Gantt Chart</option>
+              <option value="time">Time Tracking</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="projDefaultView">Project Default View (everyone else)</label>
             <select id="projDefaultView">
               <option value="folder">Folders View</option>
               <option value="board">Kanban Board</option>
               <option value="list">List View</option>
               <option value="gantt">Gantt Chart</option>
+              <option value="time">Time Tracking</option>
             </select>
           </div>
+        </div>
+        <div class="form-row">
           <div class="form-group">
             <label for="projColor">Accent Color</label>
             <input type="color" id="projColor" value="#38d8aa">
           </div>
+          <div class="form-group"></div>
         </div>
         <div class="form-group project-default-setting">
           <label class="folder-bonus-cap-toggle" for="projIsDefault"><input type="checkbox" id="projIsDefault"><strong>Open this project when MyPlan starts</strong></label>
