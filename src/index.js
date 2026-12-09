@@ -1247,7 +1247,6 @@ async function initializeTables(db) {
     // Keep username lookup and uniqueness consistent even when account names differ only by case.
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)')
   ]);
-  initializedDatabases.add(db);
 }
 
 // STRICT AUTHENTICATION: Returns user object or null
