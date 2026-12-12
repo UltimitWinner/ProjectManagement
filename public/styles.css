@@ -3015,7 +3015,8 @@ textarea:focus {
 .tree-task-row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(18rem,1fr);align-items:center;gap:.75rem}
 .tree-task-main,.tree-task-meta{display:grid;grid-auto-flow:column;grid-auto-columns:max-content;align-items:center;justify-content:start;gap:.55rem;min-width:0}
 .tree-task-title{min-width:8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#timeWeeklySummary{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));align-content:start;gap:.35rem .55rem}
+#timeWeeklySummary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-content:start;gap:.35rem .55rem}
+#timeWeeklySummary>div{white-space:nowrap}
 #timeFolderSummary{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));align-content:start;gap:.3rem .7rem}
 .time-folder-total,.time-folder-task,.time-folder-detail{min-width:0}
 .time-folder-detail{padding-left:calc(var(--folder-depth,0) * .5rem)}
