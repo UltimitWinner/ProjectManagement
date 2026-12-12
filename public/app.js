@@ -2233,7 +2233,7 @@ function renderTimeDashboard(entries) {
       const task = taskById.get(taskId);
       return `<div class="time-folder-task" style="--folder-depth:${depth + 1}">${escapeHtml(task?.title || 'Deleted task')}: ${hours(ms)}</div>`;
     }).join('');
-    return `<div class="time-folder-total" style="--folder-depth:${depth}"><i class="time-legend-swatch" style="background:${escapeHtml(getFolderDisplayColor(folder))}"></i>${escapeHtml(folder.name)}: ${hours(folderTotals.get(folder.id))}</div>${taskLines}${children.map(child => renderFolderTree(child, depth + 1)).join('')}`;
+    return `<details class="time-folder-detail" style="--folder-depth:${depth}" open><summary><i class="time-legend-swatch" style="background:${escapeHtml(getFolderDisplayColor(folder))}"></i>${escapeHtml(folder.name)}: ${hours(folderTotals.get(folder.id))}</summary>${taskLines}${children.map(child => renderFolderTree(child, depth + 1)).join('')}</details>`;
   };
   document.getElementById('timeFolderSummary').innerHTML = topLevel.length
     ? topLevel.map(item => item.id === '__unfiled__'
@@ -2251,7 +2251,7 @@ function renderTimeDashboard(entries) {
     tasksHere.forEach(([taskId, ms]) => {
       const task = taskById.get(taskId);
       const taskTitle = task?.title || 'Deleted task';
-      pieSlices.push({ id: `task:${taskId}`, rootId, label: `${path} / ${taskTitle}`, calloutLabel: taskTitle, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
+      pieSlices.push({ id: `task:${taskId}`, rootId, label: `${path}/${taskTitle}`, calloutLabel: `${path}/${taskTitle}`, ms, color: `color-mix(in srgb, ${rootColor} ${Math.max(35, 78 - depth * 8)}%, white)` });
     });
     const children = folders.filter(child => child.parent_id === folder.id && folderTotals.has(child.id))
       .sort((a, b) => (folderTotals.get(b.id) || 0) - (folderTotals.get(a.id) || 0));
@@ -2329,7 +2329,9 @@ function renderTimeDashboard(entries) {
       const endX = callout.side === 'right' ? centerX + radius + 28 : centerX - radius - 28;
       const textX = callout.side === 'right' ? endX + 5 : endX - 5;
       const baseLabel = item.calloutLabel || item.label;
-      const shortLabel = baseLabel.length > 17 ? `${baseLabel.slice(0, 16)}…` : baseLabel;
+      const shortLabel = baseLabel.length > 17
+        ? (item.id.startsWith('task:') ? `…${baseLabel.slice(-14)}` : `${baseLabel.slice(0, 16)}…`)
+        : baseLabel;
       svgParts.push(`<path class="time-pie-callout-line" d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${elbowX.toFixed(1)} ${elbowY.toFixed(1)} L ${endX} ${callout.labelY.toFixed(1)}" stroke="${escapeHtml(item.color)}"/><text class="time-pie-callout-label" x="${textX}" y="${callout.labelY.toFixed(1)}" text-anchor="${callout.side === 'right' ? 'start' : 'end'}" dominant-baseline="middle"><title>${escapeHtml(item.label)}</title>${escapeHtml(shortLabel)} ${percent.toFixed(1)}%</text>`);
     }
   });
@@ -2767,16 +2769,13 @@ function exportTimeEntries() {
 }
 
 function setTimePanel(name) {
-  if (['dashboard', 'calendar', 'list'].includes(name)) {
-    document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
-    document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === 'overview'));
-    document.querySelectorAll('[data-time-overview-tab]').forEach(button => button.classList.toggle('active', button.dataset.timeOverviewTab === name));
-    document.querySelectorAll('[data-time-overview-content]').forEach(panel => { panel.hidden = panel.dataset.timeOverviewContent !== name; });
-    return;
-  }
-  if (name === 'billing' && !currentProject?.billing_enabled) name = 'overview';
+  if (!['dashboard', 'calendar', 'list', 'billing', 'timesheets', 'schedule'].includes(name)) name = 'dashboard';
+  if (name === 'billing' && !currentProject?.billing_enabled) name = 'dashboard';
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== name; });
   document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === name));
+  const filters = document.querySelector('.time-report-filters');
+  const target = document.querySelector(`[data-time-tools-panel="${name}"]`);
+  if (filters && target && ['dashboard', 'calendar', 'list'].includes(name)) target.prepend(filters);
   if (name === 'timesheets') loadTimesheets();
   if (name === 'schedule') loadSchedule();
   if (name === 'billing') loadBilling();
@@ -2790,36 +2789,46 @@ function setupTimeOverviewTabs() {
   const filters = document.querySelector('.time-report-filters');
   if (!overview || !dashboard || !calendar || !list || overview.dataset.tabsReady) return;
   overview.dataset.tabsReady = 'true';
-  const nav = document.createElement('nav');
-  nav.className = 'time-tools-nav time-overview-nav';
-  nav.setAttribute('aria-label', 'Time overview');
-  const content = {};
-  for (const [name, label] of [['dashboard', 'Dashboard'], ['calendar', 'Calendar'], ['list', 'List']]) {
+  const nav = document.querySelector('.time-tools-nav');
+  const overviewButton = document.querySelector('[data-time-panel="overview"]');
+  if (overviewButton) { overviewButton.dataset.timePanel = 'dashboard'; overviewButton.textContent = 'Dashboard'; }
+  for (const name of ['calendar', 'list']) {
     const button = document.createElement('button');
-    button.type = 'button'; button.className = 'btn-secondary'; button.textContent = label;
-    button.dataset.timeOverviewTab = name;
+    button.type = 'button'; button.className = 'btn-secondary';
+    button.dataset.timePanel = name;
+    button.textContent = name[0].toUpperCase() + name.slice(1);
     button.addEventListener('click', () => setTimePanel(name));
-    nav.append(button);
-    const panel = document.createElement('div');
-    panel.dataset.timeOverviewContent = name;
-    panel.hidden = name !== 'dashboard';
-    content[name] = panel;
+    nav?.insertBefore(button, document.querySelector('[data-time-panel="billing"]'));
   }
   const importLabel = overview.querySelector('.time-import');
   const summary = document.getElementById('timeSummary');
-  if (importLabel) content.list.append(importLabel);
-  if (summary) content.list.append(summary);
-  content.dashboard.append(dashboard);
-  content.calendar.append(calendar);
-  content.list.append(list);
-  if (filters) {
-    // Keep date/person/task/tag filters in the shared overview header; grouping only affects the list.
-    const groupLabel = filters.querySelector('label:has(#timeGroupBy)');
-    if (groupLabel) content.list.insertBefore(groupLabel, list);
-    overview.insertBefore(filters, overview.firstChild);
+  const groupLabel = filters?.querySelector('label:has(#timeGroupBy)');
+  const dashboardContent = dashboard.querySelector('.time-dashboard');
+  const calendarContent = calendar.querySelector('.time-calendar');
+  const listContent = [...list.children];
+  const calendarPanel = document.createElement('section');
+  calendarPanel.id = 'timeCalendarPanel'; calendarPanel.dataset.timeToolsPanel = 'calendar'; calendarPanel.hidden = true;
+  calendarPanel.append(calendarContent);
+  const listPanel = document.createElement('section');
+  listPanel.id = 'timeListPanel'; listPanel.dataset.timeToolsPanel = 'list'; listPanel.hidden = true;
+  listContent.forEach(child => listPanel.append(child));
+  [dashboard, calendar, list].forEach(details => details.remove());
+  overview.dataset.timeToolsPanel = 'dashboard';
+  if (importLabel) overview.insertBefore(importLabel, dashboardContent);
+  if (summary) overview.insertBefore(summary, dashboardContent);
+  overview.append(dashboardContent);
+  overview.insertAdjacentElement('afterend', calendarPanel);
+  calendarPanel.insertAdjacentElement('afterend', listPanel);
+  if (groupLabel) listPanel.insertBefore(groupLabel, listPanel.firstChild);
+  if (filters) { overview.insertBefore(filters, overview.firstChild); }
+  // The individual summary controls remain in the panel headers while retaining their open/closed state.
+  const weeklyHeading = document.getElementById('timeWeeklySummary')?.previousElementSibling;
+  const weeklySummary = document.getElementById('timeWeeklySummary');
+  if (weeklyHeading && weeklySummary) {
+    const details = document.createElement('details'); details.className = 'time-collapsible time-summary-details'; details.open = true;
+    const summaryEl = document.createElement('summary'); summaryEl.textContent = weeklyHeading.textContent;
+    weeklyHeading.replaceWith(details); details.append(summaryEl, weeklySummary);
   }
-  overview.prepend(nav);
-  overview.append(content.dashboard, content.calendar, content.list);
 }
 
 function currentWeekStart() {
