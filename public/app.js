@@ -2814,8 +2814,8 @@ function setupTimeOverviewTabs() {
   listContent.forEach(child => listPanel.append(child));
   [dashboard, calendar, list].forEach(details => details.remove());
   overview.dataset.timeToolsPanel = 'dashboard';
-  if (importLabel) overview.insertBefore(importLabel, dashboardContent);
-  if (summary) overview.insertBefore(summary, dashboardContent);
+  if (importLabel) overview.append(importLabel);
+  if (summary) overview.append(summary);
   overview.append(dashboardContent);
   overview.insertAdjacentElement('afterend', calendarPanel);
   calendarPanel.insertAdjacentElement('afterend', listPanel);
