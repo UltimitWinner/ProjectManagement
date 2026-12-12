@@ -3008,6 +3008,17 @@ textarea:focus {
 /* Time tracking business tools */
 .time-tools-nav,.time-business-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin:1rem 0}
 .time-tools-nav button.active{background:var(--primary,#315efb);color:#fff}
+.kanban-status-bucket-header{display:flex;align-items:center;gap:.45rem}
+.kanban-bucket-toggle,.folder-collapse-toggle{border:0;background:transparent;color:var(--text-secondary);cursor:pointer;font:inherit;padding:.15rem .3rem}
+.kanban-bucket-toggle:focus-visible,.folder-collapse-toggle:focus-visible{outline:2px solid var(--accent);border-radius:4px}
+.folder-title-left{display:flex;align-items:center;gap:.5rem;min-width:0}
+.folder-content-area[hidden],.kanban-status-cards[hidden]{display:none}
+.tree-task-row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(18rem,1fr);align-items:center;gap:.75rem}
+.tree-task-main,.tree-task-meta{display:grid;grid-auto-flow:column;grid-auto-columns:max-content;align-items:center;justify-content:start;gap:.55rem;min-width:0}
+.tree-task-title{min-width:8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#timeWeeklySummary,#timeFolderSummary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));align-content:start;gap:.35rem .8rem}
+.time-folder-total,.time-folder-task{min-width:0}
+@media(max-width:900px){.tree-task-row{grid-template-columns:1fr}.tree-task-meta{grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(7rem,1fr))}}
 .time-business-form{display:flex;flex-wrap:wrap;align-items:end;gap:.75rem;margin:1rem 0;padding:1rem;border:1px solid var(--border-color,#ddd);border-radius:8px}
 .time-business-form label,.billing-rate-list label{display:flex;flex-direction:column;gap:.3rem}
 .time-business-form .schedule-repeat-weekdays{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .8rem;margin:0;padding:.5rem .7rem;border:1px solid var(--border-color);border-radius:6px}

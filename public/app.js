@@ -233,6 +233,7 @@ function setupEventListeners() {
   document.querySelector('#expenseForm [name="incurred_on"]').value = new Date().toISOString().slice(0, 10);
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
   document.querySelector('[data-time-panel="overview"]').classList.add('active');
+  setupTimeOverviewTabs();
   document.getElementById('timeCalendarGrid').addEventListener('click', event => {
     const completeSchedule = event.target.closest('[data-complete-calendar-schedule]');
     if (completeSchedule) { completeScheduleAssignment(completeSchedule.dataset.completeCalendarSchedule); return; }
@@ -2282,6 +2283,25 @@ function renderTimeDashboard(entries) {
   layoutSide(leftCallouts);
   layoutSide(rightCallouts);
   const calloutsBySlice = new Map(visibleCallouts.map(item => [item.id, item]));
+  // Tiny slices do not have enough room for readable text. Roll their share into
+  // the largest labeled slice from the same top-level folder so in-slice labels
+  // still account for every minute represented by the complete pie.
+  const inSlicePercentById = new Map();
+  const slicesByRoot = new Map();
+  chartSlices.forEach(item => {
+    if (!slicesByRoot.has(item.rootId)) slicesByRoot.set(item.rootId, []);
+    slicesByRoot.get(item.rootId).push(item);
+  });
+  slicesByRoot.forEach(group => {
+    const visible = group.filter(item => item.percent >= 2.5);
+    const recipients = visible.length ? visible : [group.reduce((largest, item) => item.ms > largest.ms ? item : largest)];
+    recipients.forEach(item => inSlicePercentById.set(item.id, item.percent));
+    const suppressedPercent = group.filter(item => item.percent < 2.5).reduce((sum, item) => sum + item.percent, 0);
+    if (suppressedPercent > 0 && recipients.length) {
+      const largestRecipient = recipients.reduce((largest, item) => item.ms > largest.ms ? item : largest);
+      inSlicePercentById.set(largestRecipient.id, (inSlicePercentById.get(largestRecipient.id) || 0) + suppressedPercent);
+    }
+  });
   const svgParts = [];
   chartSlices.forEach(item => {
     const slice = item.slice;
@@ -2295,10 +2315,11 @@ function renderTimeDashboard(entries) {
       ? `<circle cx="${centerX}" cy="${centerY}" r="${radius}" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2"/>`
       : `<path d="M ${centerX} ${centerY} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${escapeHtml(item.color)}" stroke="#111" stroke-width="2" stroke-linejoin="round"/>`;
     svgParts.push(`<g role="img" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title>${sector}</g>`);
-    if (percent >= 5) {
+    const inSlicePercent = inSlicePercentById.get(item.id);
+    if (inSlicePercent !== undefined) {
       const mid = startAngle + slice / 2, labelRadius = radius * 0.64;
       const labelX = centerX + Math.cos(mid) * labelRadius, labelY = centerY + Math.sin(mid) * labelRadius;
-      svgParts.push(`<text class="time-pie-slice-percent" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" dominant-baseline="middle">${percent.toFixed(0)}%</text>`);
+      svgParts.push(`<text class="time-pie-slice-percent" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" dominant-baseline="middle">${inSlicePercent.toFixed(1)}%</text>`);
     }
     const callout = calloutsBySlice.get(item.id);
     if (callout) {
@@ -2746,12 +2767,59 @@ function exportTimeEntries() {
 }
 
 function setTimePanel(name) {
+  if (['dashboard', 'calendar', 'list'].includes(name)) {
+    document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== 'overview'; });
+    document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === 'overview'));
+    document.querySelectorAll('[data-time-overview-tab]').forEach(button => button.classList.toggle('active', button.dataset.timeOverviewTab === name));
+    document.querySelectorAll('[data-time-overview-content]').forEach(panel => { panel.hidden = panel.dataset.timeOverviewContent !== name; });
+    return;
+  }
   if (name === 'billing' && !currentProject?.billing_enabled) name = 'overview';
   document.querySelectorAll('[data-time-tools-panel]').forEach(panel => { panel.hidden = panel.dataset.timeToolsPanel !== name; });
   document.querySelectorAll('[data-time-panel]').forEach(button => button.classList.toggle('active', button.dataset.timePanel === name));
   if (name === 'timesheets') loadTimesheets();
   if (name === 'schedule') loadSchedule();
   if (name === 'billing') loadBilling();
+}
+
+function setupTimeOverviewTabs() {
+  const overview = document.getElementById('timeOverviewPanel');
+  const dashboard = document.getElementById('timeDashboardDetails');
+  const calendar = document.getElementById('timeCalendarDetails');
+  const list = document.getElementById('timeEntriesDetails');
+  const filters = document.querySelector('.time-report-filters');
+  if (!overview || !dashboard || !calendar || !list || overview.dataset.tabsReady) return;
+  overview.dataset.tabsReady = 'true';
+  const nav = document.createElement('nav');
+  nav.className = 'time-tools-nav time-overview-nav';
+  nav.setAttribute('aria-label', 'Time overview');
+  const content = {};
+  for (const [name, label] of [['dashboard', 'Dashboard'], ['calendar', 'Calendar'], ['list', 'List']]) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'btn-secondary'; button.textContent = label;
+    button.dataset.timeOverviewTab = name;
+    button.addEventListener('click', () => setTimePanel(name));
+    nav.append(button);
+    const panel = document.createElement('div');
+    panel.dataset.timeOverviewContent = name;
+    panel.hidden = name !== 'dashboard';
+    content[name] = panel;
+  }
+  const importLabel = overview.querySelector('.time-import');
+  const summary = document.getElementById('timeSummary');
+  if (importLabel) content.list.append(importLabel);
+  if (summary) content.list.append(summary);
+  content.dashboard.append(dashboard);
+  content.calendar.append(calendar);
+  content.list.append(list);
+  if (filters) {
+    // Keep date/person/task/tag filters in the shared overview header; grouping only affects the list.
+    const groupLabel = filters.querySelector('label:has(#timeGroupBy)');
+    if (groupLabel) content.list.insertBefore(groupLabel, list);
+    overview.insertBefore(filters, overview.firstChild);
+  }
+  overview.prepend(nav);
+  overview.append(content.dashboard, content.calendar, content.list);
 }
 
 function currentWeekStart() {
@@ -4225,6 +4293,7 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   node.innerHTML = `
     <div class="folder-header-row">
       <div class="folder-title-left">
+        <button type="button" class="folder-collapse-toggle" aria-expanded="true" aria-label="Collapse ${escapeHtml(folder.name)}">▾</button>
         <span class="folder-icon">${folderIcon}</span>
         <strong>${escapeHtml(folder.name)}</strong>
         ${weightBadge}
@@ -4253,6 +4322,20 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   // Wire buttons via addEventListener (required — CSP blocks inline onclick)
   installFolderReorderHandlers(node.querySelector('.folder-header-row'), folder);
   const contentArea = node.querySelector('.folder-content-area');
+  const collapseButton = node.querySelector('.folder-collapse-toggle');
+  const collapseKey = `myplan_folder_collapsed_${currentProjectId}_${folder.id}`;
+  contentArea.hidden = localStorage.getItem(collapseKey) === 'true';
+  collapseButton.textContent = contentArea.hidden ? '▸' : '▾';
+  collapseButton.setAttribute('aria-expanded', String(!contentArea.hidden));
+  collapseButton.setAttribute('aria-label', `${contentArea.hidden ? 'Expand' : 'Collapse'} ${folder.name}`);
+  collapseButton.addEventListener('click', event => {
+    event.stopPropagation();
+    contentArea.hidden = !contentArea.hidden;
+    localStorage.setItem(collapseKey, String(contentArea.hidden));
+    collapseButton.textContent = contentArea.hidden ? '▸' : '▾';
+    collapseButton.setAttribute('aria-expanded', String(!contentArea.hidden));
+    collapseButton.setAttribute('aria-label', `${contentArea.hidden ? 'Expand' : 'Collapse'} ${folder.name}`);
+  });
   installTaskFolderDropTarget(contentArea, folder.id);
   // Render direct tasks inside this folder
   folderTasks.forEach(task => {
@@ -4582,13 +4665,29 @@ function calculateFolderTreeGrades(scopeFolderId = null, folderIndex = buildFold
 // ----------------- 2. Kanban Board View -----------------
 function renderBoardView() {
   const statuses = ['todo', 'in_progress', 'done'];
+  const statusOptions = projectStatusOptions();
+  const boardStatusFor = task => {
+    if (statuses.includes(task.status)) return task.status;
+    const label = String(task.status_label || '').trim();
+    const labelStatus = statuses.find(status => statusOptions[status].some(option => option.toLocaleLowerCase() === label.toLocaleLowerCase()));
+    if (labelStatus) return labelStatus;
+    return Number(task.progress) >= 100 || task.completed_at ? 'done' : 'todo';
+  };
+  const boardLabelFor = task => {
+    const status = boardStatusFor(task);
+    const label = String(task.status_label || '').trim();
+    if (label && statusOptions[status].includes(label)) return label;
+    return status === 'done' ? statusOptions.done.at(-1) : statusOptions[status][0];
+  };
   const sortedByManualOrder = sortTasks(tasks, folders, [{ key: 'manual_order', dir: 'asc' }]);
   statuses.forEach(status => {
     const col = document.getElementById(`tasks-${status}`);
     const countEl = document.getElementById(`count-${status}`);
     col.innerHTML = '';
 
-    const filtered = sortedByManualOrder.filter(t => t.status === status);
+    // Imported or older tasks can have a missing/unknown status. Resolve those
+    // before filtering so the bucket count and rendered card use the same group.
+    const filtered = sortedByManualOrder.filter(t => boardStatusFor(t) === status);
     countEl.textContent = filtered.length;
     const groupName = projectStatusOptions()[status][0];
     const labels = [...new Set([
@@ -4598,7 +4697,7 @@ function renderBoardView() {
     const bucketCards = new Map();
     const bucketTasksByLabel = new Map([['', []], ...labels.map(label => [label, []])]);
     filtered.forEach(task => {
-      const rawLabel = task.status_label || '';
+      const rawLabel = boardLabelFor(task);
       const label = rawLabel === groupName ? '' : rawLabel;
       if (!bucketTasksByLabel.has(label)) bucketTasksByLabel.set(label, []);
       bucketTasksByLabel.get(label).push(task);
@@ -4616,9 +4715,22 @@ function renderBoardView() {
       const bucketCount = document.createElement('span');
       bucketCount.className = 'task-count';
       bucketCount.textContent = bucketTasks.length;
-      bucketHeader.append(title, bucketCount);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'kanban-bucket-toggle';
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.setAttribute('aria-label', `Collapse ${labelText}`);
+      toggle.textContent = '▾';
+      bucketHeader.append(toggle, title, bucketCount);
       const bucketContent = document.createElement('div');
       bucketContent.className = 'kanban-status-cards';
+      toggle.addEventListener('click', () => {
+        const collapsed = bucketContent.hidden;
+        bucketContent.hidden = !collapsed;
+        toggle.textContent = collapsed ? '▾' : '▸';
+        toggle.setAttribute('aria-expanded', String(collapsed));
+        toggle.setAttribute('aria-label', `${collapsed ? 'Collapse' : 'Expand'} ${labelText}`);
+      });
       bucket.append(bucketHeader, bucketContent);
       col.appendChild(bucket);
       bucketCards.set(statusLabel, bucketContent);
@@ -4682,7 +4794,10 @@ function renderBoardView() {
         e.stopPropagation();
         openTaskModal(task);
       });
-      bucketCards.get(task.status_label || '')?.appendChild(card);
+      const taskStatus = boardStatusFor(task);
+      const resolvedLabel = boardLabelFor(task);
+      const statusLabel = resolvedLabel === statusOptions[taskStatus][0] ? '' : resolvedLabel;
+      bucketCards.get(statusLabel)?.appendChild(card);
     });
   });
 }
