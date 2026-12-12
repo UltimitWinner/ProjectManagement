@@ -2233,13 +2233,19 @@ function renderTimeDashboard(entries) {
       const task = taskById.get(taskId);
       return `<div class="time-folder-task" style="--folder-depth:${depth + 1}">${escapeHtml(task?.title || 'Deleted task')}: ${hours(ms)}</div>`;
     }).join('');
-    return `<details class="time-folder-detail" style="--folder-depth:${depth}" open><summary><i class="time-legend-swatch" style="background:${escapeHtml(getFolderDisplayColor(folder))}"></i>${escapeHtml(folder.name)}: ${hours(folderTotals.get(folder.id))}</summary>${taskLines}${children.map(child => renderFolderTree(child, depth + 1)).join('')}</details>`;
+    const folderOpen = localStorage.getItem(`myplan_time_folder_summary_${currentProjectId}_${folder.id}`) !== 'false';
+    return `<details class="time-folder-detail" data-time-folder-summary="${escapeHtml(folder.id)}" style="--folder-depth:${depth}" ${folderOpen ? 'open' : ''}><summary><i class="time-legend-swatch" style="background:${escapeHtml(getFolderDisplayColor(folder))}"></i>${escapeHtml(folder.name)}: ${hours(folderTotals.get(folder.id))}</summary>${taskLines}${children.map(child => renderFolderTree(child, depth + 1)).join('')}</details>`;
   };
   document.getElementById('timeFolderSummary').innerHTML = topLevel.length
     ? topLevel.map(item => item.id === '__unfiled__'
       ? `<div class="time-folder-total"><i class="time-legend-swatch" style="background:${item.color}"></i>Unfiled: ${hours(item.ms)}</div>`
       : renderFolderTree(folderById.get(item.id))).join('')
     : 'No tracked time';
+  document.querySelectorAll('#timeFolderSummary details[data-time-folder-summary]').forEach(details => {
+    details.addEventListener('toggle', () => {
+      localStorage.setItem(`myplan_time_folder_summary_${currentProjectId}_${details.dataset.timeFolderSummary}`, String(details.open));
+    });
+  });
 
   const pieSlices = [];
   const addFolderSlices = (folder, rootColor, rootId, depth = 0) => {
