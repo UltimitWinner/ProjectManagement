@@ -65,9 +65,15 @@ let selectedBackupFile = null;
 document.addEventListener('DOMContentLoaded', initialize);
 
 async function initialize() {
+  const vaultForm = el('vaultForm');
+  vaultForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!db) return showVaultError('VAULT_STORAGE_LOADING: Local storage is not ready yet. If this continues, close other MyPlan tabs and reload.');
+    handleVaultSubmit(event).catch(error => showVaultError(describeVaultError(error, 'start')));
+  });
   try {
+    assertVaultPlatform();
     db = await openDatabase();
-    el('vaultForm').addEventListener('submit', event => handleVaultSubmit(event).catch(error => showVaultError(`Could not unlock the local document vault: ${error.message}`)));
     el('joinInviteAsGuest').addEventListener('click', startGuestInviteSession);
     el('lockVault').addEventListener('click', lockVault);
     el('newDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
@@ -145,6 +151,7 @@ async function initialize() {
     const vaultMeta = await getMeta('vault');
     hasLocalVault = Boolean(vaultMeta);
     el('vaultConfirmWrap').hidden = Boolean(vaultMeta);
+    el('vaultPassword').autocomplete = vaultMeta ? 'current-password' : 'new-password';
     el('vaultSubmit').textContent = vaultMeta ? 'Unlock documents' : 'Create encrypted vault';
     el('vaultHeading').textContent = vaultMeta ? 'Unlock local documents' : 'Create a local document vault';
     el('vaultDescription').textContent = pendingPeerInvite
@@ -158,8 +165,23 @@ async function initialize() {
     el('vaultPassphraseHint').hidden = Boolean(pendingPeerInvite);
     el('restoreBackupGate').hidden = Boolean(pendingPeerInvite);
   } catch (error) {
-    showVaultError(`Could not start the local document vault: ${error.message}`);
+    showVaultError(describeVaultError(error, 'start'));
   }
+}
+
+function assertVaultPlatform() {
+  if (!globalThis.isSecureContext) throw new Error('SECURE_CONTEXT_REQUIRED: Open MyPlan over HTTPS. Browser encryption is disabled on this address.');
+  if (!globalThis.crypto?.subtle || !globalThis.crypto?.getRandomValues) throw new Error('WEBCRYPTO_UNAVAILABLE: This browser does not provide the encryption functions the document vault needs. Try a current version of Chrome, Edge, Firefox, or Safari.');
+  if (!globalThis.indexedDB) throw new Error('INDEXEDDB_UNAVAILABLE: This browser or privacy setting is blocking local document storage. Allow site storage or use a normal browser profile.');
+}
+
+function describeVaultError(error, action = 'unlock') {
+  const name = error?.name || 'Error';
+  if (name === 'NotAllowedError' || name === 'SecurityError') return `${name}: The browser blocked local encryption or storage. Open the secure HTTPS site and allow storage for it.`;
+  if (name === 'QuotaExceededError') return 'STORAGE_FULL: The browser is out of space for local documents. Free space, then reload this page.';
+  if (name === 'AbortError' || name === 'InvalidStateError') return `${name}: Browser storage could not finish. Close other MyPlan tabs and reload.`;
+  if (name === 'OperationError' && action === 'unlock') return 'VAULT_DECRYPT_FAILED: The passphrase did not unlock this vault, or its encrypted check is damaged. Your saved data has not been changed. Try the passphrase used on this browser or restore a backup.';
+  return `${action === 'start' ? 'VAULT_START_FAILED' : action === 'create' ? 'VAULT_SETUP_FAILED' : 'VAULT_UNLOCK_FAILED'}: ${error?.message || 'The browser could not complete this vault operation.'}`;
 }
 
 // Keep the vault gate lightweight; load the rich editor only when a document is opened.
@@ -204,7 +226,7 @@ function ensureMathStylesheet() {
     mathStylesheetPromise = new Promise((resolve, reject) => {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
-      link.href = new URL('documents-math.css', location.href).toString();
+      link.href = new URL('/documents-math.css', location.origin).toString();
       link.dataset.documentsMathStyles = 'true';
       link.onload = resolve;
       link.onerror = () => { link.remove(); mathStylesheetPromise = null; reject(new Error('Could not load math fonts and styles. Check the documents-math.css asset.')); };
@@ -234,6 +256,7 @@ function openDatabase() {
       if (!database.objectStoreNames.contains('meta')) database.createObjectStore('meta', { keyPath: 'key' });
     };
     request.onsuccess = () => resolve(request.result);
+    request.onblocked = () => reject(new Error('INDEXEDDB_BLOCKED: Close other MyPlan tabs, then reload this page.'));
     request.onerror = () => reject(request.error || new Error('IndexedDB is unavailable.'));
   });
 }
@@ -286,40 +309,57 @@ async function decryptPayloadWithKey(record, key) {
 
 async function handleVaultSubmit(event) {
   event.preventDefault();
-  const passphrase = el('vaultPassword').value;
-  const existing = await getMeta('vault');
+  const submit = el('vaultSubmit');
+  const originalLabel = submit.textContent;
+  submit.disabled = true;
+  submit.textContent = hasLocalVault ? 'Unlocking…' : 'Setting up encrypted vault…';
   const error = el('vaultError');
   error.hidden = true;
-  if (!existing) {
-    if (!passphrase) return showVaultError('Enter a passphrase to protect this vault.');
-    if (passphrase !== el('vaultPasswordConfirm').value) return showVaultError('The passphrases do not match.');
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    vaultKey = await deriveVaultKey(passphrase, salt);
-    const marker = await encryptPayload({ check: 'myplan-local-document-vault-v1' }, 'vault-check');
-    await putMeta({ key: 'vault', salt: toBase64(salt), ...marker });
-    hasLocalVault = true;
-  } else {
-    try {
+  try {
+    assertVaultPlatform();
+    const passphrase = el('vaultPassword').value;
+    const existing = await getMeta('vault');
+    if (!existing) {
+      if (!passphrase) return showVaultError('Enter a passphrase to protect this vault.');
+      if (passphrase !== el('vaultPasswordConfirm').value) return showVaultError('The passphrases do not match.');
+      try {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        vaultKey = await deriveVaultKey(passphrase, salt);
+        const marker = await encryptPayload({ check: 'myplan-local-document-vault-v1' }, 'vault-check');
+        await putMeta({ key: 'vault', salt: toBase64(salt), ...marker });
+        hasLocalVault = true;
+      } catch (error) {
+        vaultKey = null;
+        return showVaultError(describeVaultError(error, 'create'));
+      }
+    } else {
+      try {
       vaultKey = await deriveVaultKey(passphrase, fromBase64(existing.salt));
       const check = await decryptPayload({ id: 'vault-check', iv: existing.iv, ciphertext: existing.ciphertext });
       if (check.check !== 'myplan-local-document-vault-v1') throw new Error('Incorrect passphrase.');
-    } catch {
-      vaultKey = null;
-      return showVaultError('Could not unlock the vault. Check the passphrase and try again.');
+      } catch (error) {
+        vaultKey = null;
+        return showVaultError(describeVaultError(error, 'unlock'));
+      }
     }
-  }
-  el('vaultPassword').value = '';
-  el('vaultPasswordConfirm').value = '';
-  el('vaultGate').hidden = true;
-  el('documentsApp').hidden = false;
-  el('documentStatus').textContent = 'Encrypted local vault unlocked';
-  el('storageBadge').textContent = 'Saved on this device';
-  el('lockVault').hidden = false;
-  el('vaultBackupActions').hidden = false;
-  await refreshLibrary();
-  if (pendingPeerInvite) {
-    await answerPeerInvite();
-    showCollaborationDialog();
+    el('vaultPassword').value = '';
+    el('vaultPasswordConfirm').value = '';
+    el('vaultGate').hidden = true;
+    el('documentsApp').hidden = false;
+    el('documentStatus').textContent = 'Encrypted local vault unlocked';
+    el('storageBadge').textContent = 'Saved on this device';
+    el('lockVault').hidden = false;
+    el('vaultBackupActions').hidden = false;
+    await refreshLibrary();
+    if (pendingPeerInvite) {
+      await answerPeerInvite();
+      showCollaborationDialog();
+    }
+  } catch (error) {
+    showVaultError(describeVaultError(error, hasLocalVault ? 'unlock' : 'create'));
+  } finally {
+    submit.disabled = false;
+    submit.textContent = hasLocalVault ? 'Unlock documents' : originalLabel;
   }
 }
 
@@ -356,6 +396,7 @@ async function lockVault() {
     ? 'Enter your vault passphrase to unlock documents stored only in this browser.'
     : 'Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.';
   el('vaultConfirmWrap').hidden = hasLocalVault;
+  el('vaultPassword').autocomplete = hasLocalVault ? 'current-password' : 'new-password';
   el('activeDocument').hidden = true; el('emptyDocumentState').hidden = false;
   el('sessionClosedState').hidden = true; el('sessionConnectionNotice').hidden = true;
   el('vaultPassword').value = ''; el('vaultPasswordConfirm').value = '';
@@ -465,6 +506,7 @@ function configureOfflineStorageDialog() {
     ? 'Unlock the encrypted vault on this device to continue.'
     : 'Create a local encrypted vault for this browser. This is only needed to keep an offline copy.';
   el('offlineVaultConfirmWrap').hidden = existing;
+  el('offlineVaultPassword').autocomplete = existing ? 'current-password' : 'new-password';
   el('offlineVaultPassword').value = '';
   el('offlineVaultPasswordConfirm').value = '';
   el('offlineVaultSubmit').textContent = existing ? 'Unlock local vault' : 'Create local vault';
@@ -1604,9 +1646,7 @@ async function createPeerInvite() {
   pendingHostHandshakes.set(invite.room, handshake);
   const code = encodeCode(invite);
   el('inviteInput').value = code;
-  const shareUrl = new URL(location.href);
-  shareUrl.search = '';
-  shareUrl.hash = '';
+  const shareUrl = new URL('/documents.html', location.origin);
   shareUrl.searchParams.set('invite', code);
   el('inviteLinkOutput').value = shareUrl.toString();
   showCollaborationDialog();
