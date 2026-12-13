@@ -2547,6 +2547,13 @@ textarea:focus {
   background-color: var(--bg-hover);
 }
 
+.topbar-actions a.documents-link {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
 .btn-danger {
   background-color: rgba(239, 68, 68, 0.15);
   color: var(--danger);

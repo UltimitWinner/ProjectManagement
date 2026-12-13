@@ -6,6 +6,22 @@ compatibility_date = "2024-11-01"
 directory = "./public"
 binding = "ASSETS"
 
+[env.beta]
+name = "projectmanagement-beta"
+
+[env.beta.assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[env.beta.d1_databases]]
+binding = "DB"
+database_name = "pm_db_beta"
+database_id = "REPLACE_WITH_BETA_DATABASE_ID"
+migrations_dir = "migrations"
+
+[env.beta.triggers]
+crons = []
+
 [[d1_databases]]
 binding = "DB"
 database_name = "pm_db"

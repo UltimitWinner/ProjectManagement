@@ -5,7 +5,11 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 8787",
+    "build:documents": "node scripts/build-documents.js",
+    "dev": "npm run beta",
+    "beta": "npm run build:documents && node scripts/prepare-local-beta-db.js && node scripts/run-local-beta.js",
+    "deploy": "npm run build:documents && wrangler deploy",
+    "deploy:beta": "npm run build:documents && wrangler deploy --env beta",
     "test": "node --test"
   },
   "repository": {
@@ -22,5 +26,16 @@
   "dependencies": {
     "hono": "^4.13.19",
     "wrangler": "^4.165.0"
+  },
+  "devDependencies": {
+    "@noble/post-quantum": "^0.8.0",
+    "esbuild": "^0.28.2",
+    "katex": "^0.19.1",
+    "markdown-it": "^15.0.3",
+    "markdown-it-texmath": "^1.0.0",
+    "y-indexeddb": "^9.0.12",
+    "y-webrtc": "^10.3.0",
+    "yjs": "^13.6.33",
+    "ws": "^8.23.1"
   }
 }

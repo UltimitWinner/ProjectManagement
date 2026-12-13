@@ -36,6 +36,20 @@ Requirements: Node.js 18 or newer and npm.
 
 4. Open [http://127.0.0.1:8787](http://127.0.0.1:8787).
 
+### Local documents beta
+
+Start the isolated local beta with:
+
+```bash
+npm run beta
+```
+
+Open [http://127.0.0.1:8787/documents.html](http://127.0.0.1:8787/documents.html). The beta starts a loopback-only signaling relay at `ws://127.0.0.1:4444` for local browser-to-browser tests. The document owner stores encrypted document bodies, titles, and version history in this browser's IndexedDB; content is not written to D1 or the Worker. A collaborator opening an invite can join as a temporary guest without making a vault or choosing a passphrase. The guest copy stays in memory for that tab/session and is discarded when they leave; the owner keeps the saved copy. Use **Download encrypted backup** regularly to save the vault's encrypted document records and version history in a JSON file under Downloads. **Restore encrypted backup** accepts that file in another browser; the vault passphrase is required. The passphrase is not in the backup and cannot be recovered by MyPlan. Markdown export remains available for individual documents. The editor and math packages load when a document is opened; collaboration networking and invite cryptography load only when sharing is used.
+
+For collaboration, create one invite link per person. Each person opens their link and sends back a reply code; pasting and approving that code authorizes that invite's connection. Multiple approved peers connect to the owner's open document at the same time. The ML-KEM-768 reply handshake derives the room password, Yjs encrypts signaling messages, and browser WebRTC protects the peer data channel. The local beta uses its loopback relay only for peer discovery; deployed versions use public signaling services. Both sides must keep the page open, and connection success depends on their network allowing WebRTC; this beta does not include a TURN relay, so some mobile, corporate, and restricted networks may not connect. Offline-copy approval is signed by the host's invite key and verified by the guest, but remains a consent workflow, not copy protection: collaborators already receive document contents to edit.
+
+Version history supports checkpoints, branches, compare, restore, and conflict-marked merges. Merge resolution remains a manual editing step when the same lines changed on both branches.
+
 ## Tests
 
 Run the unit tests with `npm test`. The suite uses Node's built-in test runner.
@@ -53,10 +67,27 @@ Project and task data are stored in Cloudflare D1. Schema changes are in `migrat
 
    ```bash
    npx wrangler d1 migrations apply pm_db --remote
-   npx wrangler deploy
+   npm run deploy
    ```
 
 Do not use `.dev.vars` for production secrets.
+
+### Public beta deployment
+
+The beta environment deploys as a separate Worker (`projectmanagement-beta`), uses a separate D1 database, and has no Cron Trigger. Do not point it at the production database.
+
+1. Create a separate database with `npx wrangler d1 create pm_db_beta` and replace `REPLACE_WITH_BETA_DATABASE_ID` under `[env.beta.d1_databases]` in `wrangler.toml` with its ID.
+2. Configure beta-only secrets, including a unique `APP_PEPPER` (at least 32 characters) and separate `BOOTSTRAP_USERNAME`, `BOOTSTRAP_PASSWORD`, and `BOOTSTRAP_NAME` values. For example: `npx wrangler secret put APP_PEPPER --env beta`.
+3. Apply migrations and deploy the beta:
+
+   ```bash
+   npx wrangler d1 migrations apply pm_db_beta --remote --env beta
+   npm run deploy:beta
+   ```
+
+`npm run deploy:beta` builds the minified, code-split documents app before uploading static assets. Confirm the beta URL and run the release checks below before sharing it. This prepares a public beta deployment but does not publish it automatically.
+
+Before sharing the beta URL, confirm that `/documents.html`, its entry bundle, and its lazy-loaded chunks return successfully; try a host and guest on separate networks; verify that a guest cannot continue the shared editor after the host disconnects unless an approved offline copy was saved; and download then restore a backup in a fresh browser profile. Check the Worker response's Content Security Policy allows the three configured `wss://` signaling hosts. Test at least one iOS Safari and one Android Chrome device if mobile use is expected.
 
 ## Browser push alerts
 

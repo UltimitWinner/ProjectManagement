@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121826">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:4444 wss://signaling.yjs.dev wss://y-webrtc-eu.fly.dev wss://y-webrtc-us.fly.dev; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <title>Local Documents · MyPlan</title>
+  <link rel="icon" type="image/svg+xml" href="mylogo.svg">
+  <link rel="apple-touch-icon" href="myplan-icon-180.png">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="documents.css">
+</head>
+<body class="documents-page">
+  <header class="documents-topbar">
+    <a class="btn-secondary back-to-myplan" href="index.html">← MyPlan</a>
+    <div class="documents-brand">
+      <img src="mylogo.svg" alt="" width="36" height="26">
+      <strong>Documents</strong>
+      <span id="storageBadge" class="documents-local-badge">Saved on this device</span>
+    </div>
+    <button id="lockVault" class="btn-secondary" type="button" hidden>Lock vault</button>
+    <span id="documentStatus" role="status">Locked</span>
+  </header>
+
+  <main id="vaultGate" class="vault-gate">
+    <section class="vault-card">
+      <h1 id="vaultHeading">Local document vault</h1>
+      <p id="vaultDescription">Your documents are encrypted and stored only in this browser. Your passphrase cannot be recovered by MyPlan.</p>
+      <form id="vaultForm">
+        <label>Vault passphrase <input id="vaultPassword" type="password" autocomplete="current-password" required></label>
+        <label id="vaultConfirmWrap" hidden>Confirm passphrase <input id="vaultPasswordConfirm" type="password" autocomplete="new-password"></label>
+        <p id="vaultError" class="vault-error" role="alert" hidden></p>
+        <button class="btn-primary" id="vaultSubmit" type="submit">Unlock documents</button>
+      </form>
+      <button class="btn-secondary" id="restoreBackupGate" type="button">Restore encrypted backup</button>
+      <small>Restore needs the vault passphrase used to create the backup.</small>
+      <button class="btn-primary" id="joinInviteAsGuest" type="button" hidden>Join invite and create approval code</button>
+      <p id="guestSessionHint" class="guest-session-hint" hidden>No vault or passphrase needed. Your copy is temporary in this tab; the document owner keeps the saved copy. After joining, send the reply code to the owner for approval.</p>
+      <small id="vaultPassphraseHint">Choose a strong passphrase. Losing it means losing access to the encrypted documents on this device.</small>
+    </section>
+  </main>
+
+  <main id="documentsApp" class="documents-layout" hidden>
+    <div id="libraryBackdrop" class="library-backdrop" hidden></div>
+    <aside id="documentsLibrary" class="documents-library" aria-label="Local documents">
+      <div class="library-heading">
+        <h1>Documents</h1>
+        <button class="btn-primary" id="newDocument" type="button">New</button>
+      </div>
+      <div id="vaultBackupActions" class="vault-backup-actions">
+        <button class="btn-secondary" id="downloadVaultBackup" type="button">Download encrypted backup</button>
+        <button class="btn-secondary" id="restoreBackupLibrary" type="button">Restore backup</button>
+      </div>
+      <input id="vaultBackupFile" type="file" accept=".json,application/json" hidden>
+      <label class="document-import-button">Import Markdown<input id="importMarkdown" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain"></label>
+      <p id="libraryEmptyState" class="library-empty-state" hidden>No saved documents yet. Create one or import a Markdown file.</p>
+      <p id="libraryNotice" class="library-notice" role="status" hidden></p>
+      <div id="documentList" class="document-list"></div>
+      <p class="local-only-note">Documents are encrypted on this device. Download an encrypted backup regularly and keep your vault passphrase; MyPlan cannot recover either one.</p>
+    </aside>
+
+    <section class="document-workspace">
+      <div id="emptyDocumentState" class="empty-document-state">
+        <h1>Your private writing space</h1>
+        <p>Create a document or import Markdown. Open the document list with the Documents button.</p>
+        <p>Write and preview Markdown, including KaTeX-supported LaTeX math.</p>
+        <button class="btn-primary" id="emptyNewDocument" type="button">New document</button>
+        <button class="btn-secondary" id="emptyToggleLibrary" type="button">Browse saved documents</button>
+      </div>
+
+      <section id="sessionClosedState" class="session-closed-state" hidden aria-live="polite">
+        <h1 id="sessionClosedTitle">Collaboration ended</h1>
+        <p id="sessionClosedMessage"></p>
+        <p>Your edits from this session were not saved or delivered to the owner. Rejoin using a new invite from the document owner.</p>
+      </section>
+
+      <div id="activeDocument" class="active-document" hidden>
+        <p id="sessionConnectionNotice" class="session-connection-notice" role="status" hidden></p>
+        <header class="document-heading">
+          <button id="toggleLibrary" class="btn-secondary library-toggle workspace-focus-toggle" type="button" aria-controls="documentsLibrary" aria-expanded="true" aria-label="Expand workspace" title="Expand workspace"><span aria-hidden="true">⛶</span></button>
+          <input id="documentTitle" aria-label="Document title" maxlength="160" placeholder="Untitled document">
+          <span id="saveState" aria-live="polite" title="Edits autosave encrypted on this device. Commit version makes a named checkpoint; Download encrypted backup creates a separate recovery file.">Saved locally</span>
+          <button class="btn-secondary" id="openCollaboration" type="button">Share</button>
+          <details class="document-more-menu">
+            <summary class="btn-secondary">More</summary>
+            <div class="more-menu-popup">
+              <button class="btn-secondary" id="saveCheckpoint" type="button">Commit version</button>
+              <button class="btn-secondary" id="resolveMergeMarkers" type="button" hidden>Resolve merge conflicts</button>
+              <button class="btn-secondary" id="exportMarkdown" type="button">Export Markdown</button>
+              <button class="btn-danger" id="deleteDocument" type="button">Delete document</button>
+            </div>
+          </details>
+        </header>
+
+        <nav class="editor-mode-tabs" aria-label="Document editing mode">
+          <button id="showDocumentView" class="active" type="button" aria-pressed="true">Document</button>
+          <button id="showMarkdownSource" type="button" aria-pressed="false">Markdown source</button>
+        </nav>
+
+        <div id="documentFormattingToolbar" class="document-toolbar" role="toolbar" aria-label="Document formatting">
+          <button type="button" data-command="bold" title="Bold" aria-label="Bold"><strong>B</strong></button>
+          <button type="button" data-command="italic" title="Italic" aria-label="Italic"><em>I</em></button>
+          <button type="button" data-command="strikeThrough" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
+          <button type="button" data-command="removeFormat" title="Clear formatting" aria-label="Clear formatting">Clear</button>
+          <button type="button" data-command="undo" title="Undo" aria-label="Undo">↶</button>
+          <button type="button" data-command="redo" title="Redo" aria-label="Redo">↷</button>
+          <button type="button" data-command="formatBlock" data-value="h1" title="Heading 1" aria-label="Heading 1">H1</button>
+          <button type="button" data-command="formatBlock" data-value="h2" title="Heading 2" aria-label="Heading 2">H2</button>
+          <button type="button" data-command="formatBlock" data-value="h3" title="Heading 3" aria-label="Heading 3">H3</button>
+          <button type="button" data-command="formatBlock" data-value="h4" title="Heading 4" aria-label="Heading 4">H4</button>
+          <button type="button" data-command="formatBlock" data-value="h5" title="Heading 5" aria-label="Heading 5">H5</button>
+          <button type="button" data-command="formatBlock" data-value="h6" title="Heading 6" aria-label="Heading 6">H6</button>
+          <button type="button" data-command="formatBlock" data-value="p" title="Paragraph" aria-label="Paragraph">P</button>
+          <button type="button" data-command="formatBlock" data-value="blockquote" title="Quote" aria-label="Quote">Quote</button>
+          <button type="button" data-command="insertUnorderedList" title="Bulleted list" aria-label="Bulleted list">• List</button>
+          <button type="button" data-command="insertOrderedList" title="Numbered list" aria-label="Numbered list">1. List</button>
+          <button type="button" data-insert-rule title="Horizontal rule" aria-label="Horizontal rule">Rule</button>
+          <button type="button" data-inline-code title="Inline code" aria-label="Inline code">Code</button>
+          <button type="button" data-create-link title="Insert link" aria-label="Insert link">Link</button>
+          <button type="button" data-insert-math="inline" title="Insert inline math" aria-label="Insert inline math">x²</button>
+          <button type="button" data-insert-math="display" title="Insert equation" aria-label="Insert equation">∑</button>
+          <button type="button" data-insert-math="align" title="Insert aligned equations" aria-label="Insert aligned equations">Align</button>
+          <button type="button" data-insert-math="matrix" title="Insert matrix" aria-label="Insert matrix">Matrix</button>
+        </div>
+
+        <section id="visualEditorPane" class="visual-editor-pane" aria-label="Editable document">
+          <article id="visualEditor" class="markdown-preview visual-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Document content"></article>
+        </section>
+        <label id="markdownSourcePane" class="source-editor-pane" hidden>
+          <span>Markdown source</span>
+          <textarea id="markdownSource" spellcheck="false" aria-label="Markdown source"></textarea>
+        </label>
+
+        <details class="version-history">
+          <summary>Version history and branches</summary>
+          <div class="version-actions">
+            <label>Branch <select id="branchSelect" aria-label="Current document branch"></select></label>
+            <button class="btn-secondary" id="createBranch" type="button">New branch</button>
+            <label>Merge branch <select id="mergeBranchSelect" aria-label="Branch to merge"></select></label>
+            <button class="btn-secondary" id="mergeBranch" type="button">Merge branch</button>
+            <label>Version note <input id="versionNote" maxlength="160" placeholder="What changed?"></label>
+          </div>
+          <div id="versionList"></div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="restoreBackupDialog" class="documents-dialog compact-dialog" aria-labelledby="restoreBackupTitle">
+    <form id="restoreBackupForm">
+      <div class="dialog-heading">
+        <div><h2 id="restoreBackupTitle">Restore encrypted backup</h2><p id="restoreBackupDescription">Enter the vault passphrase used when this backup was downloaded.</p></div>
+        <button id="closeRestoreBackup" class="btn-secondary dialog-close" type="button">Cancel</button>
+      </div>
+      <label>Vault passphrase<input id="backupRestorePassword" type="password" autocomplete="current-password" required></label>
+      <p class="offline-copy-note">The file contains encrypted documents and version history. Restore adds its documents to this browser; matching IDs are imported as separate copies.</p>
+      <p id="restoreBackupError" class="vault-error" role="alert" hidden></p>
+      <button class="btn-primary" id="restoreBackupSubmit" type="submit">Unlock and restore</button>
+    </form>
+  </dialog>
+
+  <dialog id="collaborationDialog" class="documents-dialog" aria-labelledby="collaborationTitle">
+    <div class="dialog-heading">
+      <div><h2 id="collaborationTitle">Share this document</h2><p>Create a separate invite link for each person. They join without a vault; approve each reply code here.</p></div>
+      <button id="closeCollaboration" class="btn-secondary dialog-close" type="button" aria-label="Close sharing">Close</button>
+    </div>
+    <div class="collaboration-grid">
+      <button class="btn-primary" id="createInvite" type="button">Create invite for one person</button>
+      <label>Invite link<input id="inviteLinkOutput" type="url" readonly placeholder="Create an invite first"></label>
+      <button class="btn-secondary" id="copyInviteLink" type="button">Copy invite link</button>
+      <label id="joinInviteLinkLabel">Paste an invite link<input id="joinInviteLinkInput" type="url" inputmode="url" placeholder="https://…?invite=…"></label>
+      <button class="btn-secondary" id="joinInviteLink" type="button">Join from link</button>
+      <details class="manual-invite">
+        <summary>Manual invite code</summary>
+        <label>Invite code<textarea id="inviteInput" rows="3" spellcheck="false" placeholder="Invite code"></textarea></label>
+        <button class="btn-secondary" id="copyInvite" type="button">Copy invite code</button>
+        <button class="btn-secondary" id="answerInvite" type="button">Join with invite code</button>
+      </details>
+      <label>Reply code from collaborator<textarea id="replyInput" rows="3" spellcheck="false" placeholder="Paste one collaborator's reply code"></textarea></label>
+      <button class="btn-primary" id="acceptReply" type="button">Approve and connect</button>
+      <span id="peerStatus" role="status">No collaborators connected</span>
+      <small id="peerDiagnostics" class="peer-diagnostics" role="status" aria-live="polite"></small>
+      <label>Your reply code<textarea id="replyOutput" rows="3" readonly></textarea></label>
+      <button class="btn-secondary" id="copyReply" type="button">Copy reply code</button>
+      <hr>
+      <div id="guestOfflineControls" class="offline-copy-controls" hidden>
+        <p class="offline-copy-note">Request the owner's approval before using the built-in offline-copy feature. This records consent; it is not technical copy protection because collaborators can already read and edit the shared document.</p>
+        <p id="offlineCopyApprovalStatus" role="status">No offline copy approval requested.</p>
+        <button class="btn-secondary" id="requestOfflineCopy" type="button">Request offline copy approval</button>
+        <button class="btn-secondary" id="makeOfflineCopy" type="button" hidden>Save approved local copy</button>
+      </div>
+      <div id="hostOfflineControls" class="offline-copy-controls" hidden>
+        <h3>Offline copy requests</h3>
+        <p class="offline-copy-note">Approve a request to record consent for that collaborator's built-in encrypted offline copy. This cannot prevent a connected collaborator from copying content by other means.</p>
+        <div id="offlineCopyRequestList" class="offline-copy-request-list"></div>
+      </div>
+      <button class="btn-secondary" id="mergeOfflineCopy" type="button">Merge an offline copy</button>
+    </div>
+  </dialog>
+
+  <dialog id="offlineStorageDialog" class="documents-dialog compact-dialog" aria-labelledby="offlineStorageTitle">
+    <form id="offlineStorageForm">
+      <div class="dialog-heading">
+        <div><h2 id="offlineStorageTitle">Save an offline copy</h2><p id="offlineStorageDescription">Create a local encrypted vault for this browser.</p></div>
+        <button id="closeOfflineStorage" class="btn-secondary dialog-close" type="button">Cancel</button>
+      </div>
+      <label>Vault passphrase<input id="offlineVaultPassword" type="password" autocomplete="current-password" required></label>
+      <label id="offlineVaultConfirmWrap">Confirm passphrase<input id="offlineVaultPasswordConfirm" type="password" autocomplete="new-password"></label>
+      <p id="offlineStorageError" class="vault-error" role="alert" hidden></p>
+      <button class="btn-primary" id="offlineVaultSubmit" type="submit">Create local vault</button>
+    </form>
+  </dialog>
+
+  <dialog id="mergeOfflineDialog" class="documents-dialog compact-dialog" aria-labelledby="mergeOfflineTitle">
+    <div class="dialog-heading">
+      <div><h2 id="mergeOfflineTitle">Merge an offline copy</h2><p>Changes from both copies are combined. Overlapping edits are marked for you to resolve.</p></div>
+      <button id="closeMergeOffline" class="btn-secondary dialog-close" type="button">Cancel</button>
+    </div>
+    <label>Offline document<select id="localMergeSelect"></select></label>
+    <p id="mergeOfflineNotice" class="library-notice" role="status"></p>
+    <button class="btn-primary" id="confirmMergeOffline" type="button">Merge into this document</button>
+  </dialog>
+
+  <dialog id="mergeReviewDialog" class="documents-dialog merge-review-dialog" aria-labelledby="mergeReviewTitle">
+    <div class="dialog-heading">
+      <div><h2 id="mergeReviewTitle">Review offline merge</h2><p>Choose which text to keep for each overlap. Use “Edit combined text” to write a custom resolution.</p></div>
+      <button id="closeMergeReview" class="btn-secondary dialog-close" type="button">Close</button>
+    </div>
+    <p id="mergeReviewSummary" class="merge-review-summary" role="status"></p>
+    <div id="mergeConflictList" class="merge-conflict-list"></div>
+    <div id="mergeReviewDiff" class="diff-view merge-review-diff" role="region" aria-label="Offline merge preview"></div>
+    <div class="merge-review-actions">
+      <button id="applyOfflineMerge" class="btn-primary" type="button" disabled>Apply merge</button>
+    </div>
+  </dialog>
+
+  <dialog id="versionDiffDialog" class="documents-dialog diff-dialog" aria-labelledby="versionDiffTitle">
+    <div class="dialog-heading">
+      <div><h2 id="versionDiffTitle">Version comparison</h2><p id="versionDiffSummary"></p></div>
+      <button id="closeVersionDiff" class="btn-secondary dialog-close" type="button">Close</button>
+    </div>
+    <div id="versionDiffView" class="diff-view" role="region" aria-label="Version difference"></div>
+  </dialog>
+
+  <script type="module" src="documents.bundle.js"></script>
+</body>
+</html>

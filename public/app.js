@@ -155,6 +155,8 @@ function setupEventListeners() {
   // View Switcher
   document.querySelectorAll('.view-btn').forEach(btn => {
     btn.addEventListener('click', () => {
+      // Links can share the view-btn styling, but navigation links must keep their normal URL behavior.
+      if (!(btn instanceof HTMLButtonElement) || !btn.dataset.view) return;
       setMobileChromeCollapsed(false);
       document.querySelectorAll('.view-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
@@ -1625,12 +1627,14 @@ async function performLogin(username, password) {
       body: JSON.stringify({ username, password })
     });
 
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Login failed');
+    const responseText = await res.text();
+    let data;
+    try { data = responseText ? JSON.parse(responseText) : {}; }
+    catch {
+      const detail = responseText.trim().slice(0, 240);
+      throw new Error(`Login service returned a non-JSON response (HTTP ${res.status}).${detail ? ` ${detail}` : ' Check the local Worker logs.'}`);
     }
-
-    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `Login failed (HTTP ${res.status}).`);
     currentUser = data.user;
     userDisplayName.textContent = currentUser.name;
     userRoleSubtext.textContent = currentUser.systemRole === 'admin' ? '(System Admin)' : '';
