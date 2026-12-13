@@ -39,12 +39,6 @@ dist/
 build/
 .cache/
 .temp/
-/public/documents.bundle.js
-/public/documents.bundle.css
-/public/documents-math.js
-/public/documents-math.css
-/public/chunks/
-/public/fonts/
 
 # Operating system files
 .DS_Store

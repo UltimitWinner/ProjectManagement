@@ -87,6 +87,8 @@ The beta environment deploys as a separate Worker (`projectmanagement-beta`), us
 
 `npm run deploy:beta` builds the minified, code-split documents app before uploading static assets. Confirm the beta URL and run the release checks below before sharing it. This prepares a public beta deployment but does not publish it automatically.
 
+For deployments that upload the repository's `public/` directory directly, include the generated `documents.bundle.js`, `documents-math.css`, `chunks/`, and `fonts/` assets. These files register the vault controls and provide the lazy-loaded editor; committing only `documents.html` and its styles leaves the buttons without their handlers. `npm run deploy:beta` regenerates them before deploying.
+
 Before sharing the beta URL, confirm that `/documents.html`, its entry bundle, and its lazy-loaded chunks return successfully; try a host and guest on separate networks; verify that a guest cannot continue the shared editor after the host disconnects unless an approved offline copy was saved; and download then restore a backup in a fresh browser profile. Check the Worker response's Content Security Policy allows the three configured `wss://` signaling hosts. Test at least one iOS Safari and one Android Chrome device if mobile use is expected.
 
 ## Browser push alerts

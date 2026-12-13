@@ -24,6 +24,7 @@ let mathStylesheetPromise;
 
 const el = id => document.getElementById(id);
 let db;
+let databaseReadyPromise;
 let vaultKey;
 let guestSession = false;
 let hasLocalVault = false;
@@ -68,12 +69,21 @@ async function initialize() {
   const vaultForm = el('vaultForm');
   vaultForm.addEventListener('submit', event => {
     event.preventDefault();
-    if (!db) return showVaultError('VAULT_STORAGE_LOADING: Local storage is not ready yet. If this continues, close other MyPlan tabs and reload.');
+    if (!db) return showVaultError('VAULT_STORAGE_LOADING: Local storage is still starting. Wait a moment and try again. If this continues, close other MyPlan tabs and reload.');
     handleVaultSubmit(event).catch(error => showVaultError(describeVaultError(error, 'start')));
   });
+  // Keep the vault gate usable while IndexedDB initializes. A slow or blocked
+  // database open must not leave Restore looking like a dead button.
+  el('restoreBackupGate').addEventListener('click', chooseVaultBackup);
+  el('vaultBackupFile').addEventListener('change', selectVaultBackup);
+  el('restoreBackupForm').addEventListener('submit', event => restoreVaultBackup(event).catch(error => showBackupRestoreError(error.message)));
+  el('closeRestoreBackup').addEventListener('click', () => el('restoreBackupDialog').close());
+  el('restoreBackupDialog').addEventListener('close', () => { el('backupRestorePassword').value = ''; selectedBackupFile = null; });
+  el('documentStatus').textContent = 'Preparing local storage…';
   try {
     assertVaultPlatform();
-    db = await openDatabase();
+    databaseReadyPromise = openDatabase();
+    db = await databaseReadyPromise;
     el('joinInviteAsGuest').addEventListener('click', startGuestInviteSession);
     el('lockVault').addEventListener('click', lockVault);
     el('newDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
@@ -95,12 +105,7 @@ async function initialize() {
     el('exportMarkdown').addEventListener('click', exportMarkdown);
     el('importMarkdown').addEventListener('change', importMarkdown);
     el('downloadVaultBackup').addEventListener('click', downloadVaultBackup);
-    el('restoreBackupGate').addEventListener('click', chooseVaultBackup);
     el('restoreBackupLibrary').addEventListener('click', chooseVaultBackup);
-    el('vaultBackupFile').addEventListener('change', selectVaultBackup);
-    el('restoreBackupForm').addEventListener('submit', event => restoreVaultBackup(event).catch(error => showBackupRestoreError(error.message)));
-    el('closeRestoreBackup').addEventListener('click', () => el('restoreBackupDialog').close());
-    el('restoreBackupDialog').addEventListener('close', () => { el('backupRestorePassword').value = ''; selectedBackupFile = null; });
     el('createInvite').addEventListener('click', createPeerInvite);
     el('copyInvite').addEventListener('click', () => copyCode(el('inviteInput')));
     el('copyInviteLink').addEventListener('click', () => copyCode(el('inviteLinkOutput')));
@@ -165,6 +170,7 @@ async function initialize() {
     el('vaultPassphraseHint').hidden = Boolean(pendingPeerInvite);
     el('restoreBackupGate').hidden = Boolean(pendingPeerInvite);
   } catch (error) {
+    el('documentStatus').textContent = 'Local storage unavailable';
     showVaultError(describeVaultError(error, 'start'));
   }
 }
@@ -1550,6 +1556,7 @@ async function restoreVaultBackup(event) {
   submit.disabled = true;
   el('restoreBackupError').hidden = true;
   try {
+    if (!db) db = await databaseReadyPromise;
     const backup = JSON.parse(await selectedBackupFile.text());
     if (backup?.format !== 'myplan-encrypted-documents-backup' || backup.version !== 1 || !backup.vault || !Array.isArray(backup.documents)) {
       throw new Error('This is not a supported MyPlan encrypted document backup.');
