@@ -25,13 +25,13 @@
 
   <main id="vaultGate" class="vault-gate">
     <section class="vault-card">
-      <h1 id="vaultHeading">Local document vault</h1>
-      <p id="vaultDescription">Your documents are encrypted and stored only in this browser. Your passphrase cannot be recovered by MyPlan.</p>
+      <h1 id="vaultHeading">Create a local document vault</h1>
+      <p id="vaultDescription">Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.</p>
       <form id="vaultForm">
         <label>Vault passphrase <input id="vaultPassword" type="password" autocomplete="new-password" required></label>
-        <label id="vaultConfirmWrap" hidden>Confirm passphrase <input id="vaultPasswordConfirm" type="password" autocomplete="new-password"></label>
+        <label id="vaultConfirmWrap">Confirm passphrase <input id="vaultPasswordConfirm" type="password" autocomplete="new-password"></label>
         <p id="vaultError" class="vault-error" role="alert" hidden></p>
-        <button class="btn-primary" id="vaultSubmit" type="submit">Unlock documents</button>
+        <button class="btn-primary" id="vaultSubmit" type="submit">Create encrypted vault</button>
       </form>
       <button class="btn-secondary" id="restoreBackupGate" type="button">Restore encrypted backup</button>
       <small>Restore needs the vault passphrase used to create the backup.</small>
