@@ -232,6 +232,8 @@ async function initialize() {
       }
     }
     const vaultMeta = await getMeta('vault');
+    const storedDocumentCount = (await getAllStoredDocuments()).length;
+    const vaultMarkerMissing = !vaultMeta && storedDocumentCount > 0;
     hasLocalVault = Boolean(vaultMeta);
     el('vaultConfirmWrap').hidden = Boolean(vaultMeta);
     el('vaultPassword').autocomplete = vaultMeta ? 'current-password' : 'new-password';
@@ -239,13 +241,17 @@ async function initialize() {
     el('vaultSubmit').textContent = vaultMeta ? 'Unlock documents' : 'Create encrypted vault';
     el('startNewVault').hidden = !vaultMeta || Boolean(pendingPeerInvite);
     el('startNewVaultHint').hidden = !vaultMeta || Boolean(pendingPeerInvite);
-    el('vaultHeading').textContent = vaultMeta ? 'Unlock local documents' : 'Create a local document vault';
+    el('vaultHeading').textContent = vaultMeta
+      ? 'Unlock local documents'
+      : vaultMarkerMissing ? 'Encrypted documents found' : 'Create a local document vault';
     el('vaultDescription').textContent = pendingPeerInvite
       ? 'This invitation can be joined as a temporary guest. No long-term encrypted storage is needed; only the document owner keeps the saved copy.'
       : vaultMeta
-      ? 'Enter the vault username and password created for this browser. These credentials are separate from your MyPlan account.'
+      ? `${storedDocumentCount ? `This browser has ${storedDocumentCount} encrypted document record${storedDocumentCount === 1 ? '' : 's'}. ` : ''}Enter the vault username and password created for this browser. These credentials are separate from your MyPlan account.`
+      : vaultMarkerMissing
+      ? `This browser contains ${storedDocumentCount} encrypted document record${storedDocumentCount === 1 ? '' : 's'}, but its vault unlock record is missing. Restore an encrypted backup to recover documents. Existing records will be preserved.`
       : 'Create a local username and password for an encrypted vault. These credentials are separate from your MyPlan account.';
-    el('vaultForm').hidden = Boolean(pendingPeerInvite);
+    el('vaultForm').hidden = Boolean(pendingPeerInvite) || vaultMarkerMissing;
     el('joinInviteAsGuest').hidden = !pendingPeerInvite;
     el('guestSessionHint').hidden = !pendingPeerInvite;
     el('vaultPassphraseHint').hidden = Boolean(pendingPeerInvite);
@@ -3035,12 +3041,36 @@ async function restoreVaultBackup(event) {
 
     const existingVault = await getMeta('vault');
     const existingRecords = await getAllStoredDocuments();
-    if (existingVault && !vaultKey) throw new Error('Unlock the existing local vault first, then choose Restore backup from the document list.');
-    if (!existingVault && existingRecords.length) throw new Error('This browser has document data without a vault marker. Export or recover it before restoring a backup.');
-
-    if (!existingVault) {
-      await putMeta(backup.vault);
-      for (const { record } of decoded) await putStoredDocument(record);
+    if (!existingVault || !vaultKey) {
+      const replacingLockedVault = Boolean(existingVault);
+      await new Promise((resolve, reject) => {
+        const transaction = db.transaction('meta', 'readwrite');
+        const store = transaction.objectStore('meta');
+        if (existingVault) store.put({ ...existingVault, key: `vault-locked-recovery-${Date.now()}-${crypto.randomUUID()}` });
+        store.put(backup.vault);
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error || new Error('Could not save the restored vault marker.'));
+        transaction.onabort = () => reject(transaction.error || new Error('Could not save the restored vault marker.'));
+      });
+      const existingIds = new Set(existingRecords.map(record => record.id));
+      for (const { record, doc } of decoded) {
+        if (!existingIds.has(record.id)) {
+          await putStoredDocument(record);
+          existingIds.add(record.id);
+          continue;
+        }
+        let alreadyRestored = false;
+        const existingRecord = existingRecords.find(candidate => candidate.id === record.id);
+        try {
+          const existingDoc = await decryptPayloadWithKey(existingRecord, backupKey);
+          alreadyRestored = existingDoc?.id === record.id;
+        } catch { /* Keep the existing ciphertext and add the backup document under a fresh ID. */ }
+        if (alreadyRestored) continue;
+        const copy = structuredClone(doc);
+        copy.id = crypto.randomUUID();
+        const encrypted = await encryptPayloadWithKey(copy, copy.id, backupKey);
+        await putStoredDocument({ id: copy.id, updatedAt: copy.updatedAt || Date.now(), ...encrypted });
+      }
       vaultKey = backupKey;
       hasLocalVault = true;
       el('restoreBackupDialog').close();
@@ -3050,7 +3080,8 @@ async function restoreVaultBackup(event) {
       el('documentStatus').textContent = 'Encrypted local vault unlocked';
       await refreshLibrary();
       el('emptyDocumentState').hidden = false;
-      showLibraryNotice(`Restored ${decoded.length} encrypted document${decoded.length === 1 ? '' : 's'} from backup.`);
+      const orphanCount = unreadableDocCount;
+      showLibraryNotice(`Restored ${decoded.length} encrypted document${decoded.length === 1 ? '' : 's'} from backup.${replacingLockedVault ? ' The previous locked vault marker and its encrypted records were preserved.' : ''}${orphanCount ? ` ${orphanCount} pre-existing encrypted record${orphanCount === 1 ? '' : 's'} could not be opened with this backup and remain preserved.` : ''}`);
     } else {
       const ids = new Set(existingRecords.map(record => record.id));
       let copied = 0;
