@@ -1,23 +1,40 @@
 import { Hono } from 'hono';
 import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { getNextTaskOccurrence } from '../public/task-utils.js';
+import { SignalingRoom } from './signaling-room.js';
+
+export { SignalingRoom };
 
 const app = new Hono();
 
 // Global Security Headers Middleware (XSS, Clickjacking, MIME sniffing, Referrer)
 app.use('*', async (c, next) => {
+  if (c.req.path === '/signal') return next();
   await next();
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
   const connectSources = c.req.path === '/documents.html'
-    ? "'self' wss://signaling.yjs.dev wss://y-webrtc-eu.fly.dev wss://y-webrtc-us.fly.dev"
+    ? `'self' ws://127.0.0.1:4444 wss://${new URL(c.req.url).host}`
     : "'self'";
   c.header(
     'Content-Security-Policy',
     `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src ${connectSources}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';`
   );
   if (c.req.path.includes('/canvas/')) c.header('Cache-Control', 'no-store, private');
+});
+
+app.get('/signal', async c => {
+  if (c.req.header('Upgrade')?.toLowerCase() !== 'websocket') return c.text('WebSocket upgrade required.', 426);
+  const requestUrl = new URL(c.req.url);
+  const room = requestUrl.searchParams.get('room') || '';
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(room)) {
+    return c.text('Invalid signaling room.', 400);
+  }
+  const origin = c.req.header('Origin');
+  if (!origin || origin !== requestUrl.origin) return c.text('Signaling is same-origin only.', 403);
+  const objectId = c.env.SIGNALING.idFromName(room);
+  return c.env.SIGNALING.get(objectId).fetch(c.req.raw);
 });
 
 // Reject cross-origin browser requests; the app and API are same-origin.

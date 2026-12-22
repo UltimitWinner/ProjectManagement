@@ -4,7 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#121826">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:4444 wss://signaling.yjs.dev wss://y-webrtc-eu.fly.dev wss://y-webrtc-us.fly.dev; object-src 'none'; base-uri 'self'; form-action 'self';">
   <title>Local Documents · MyPlan</title>
   <link rel="icon" type="image/svg+xml" href="/mylogo.svg">
   <link rel="apple-touch-icon" href="/myplan-icon-180.png">
@@ -259,6 +258,7 @@
       <details id="recentContactsPanel" class="recent-contacts-panel"><summary>Recent collaborators</summary><p>Codes are saved in this document’s encrypted vault. If the old room has ended, use them to coordinate a fresh invite; this cannot reconnect silently.</p><div id="recentContactsList" class="recent-contacts-list"></div></details>
       <span id="peerStatus" role="status">No collaborators connected</span>
       <small id="peerDiagnostics" class="peer-diagnostics" role="status" aria-live="polite"></small>
+      <button class="btn-secondary" id="retryCollaboration" type="button" hidden>Retry connection</button>
       <label>Your reply code<textarea id="replyOutput" rows="3" readonly></textarea></label>
       <button class="btn-secondary" id="copyReply" type="button">Copy reply code</button>
       <button class="btn-secondary" id="shareReplyCode" type="button" hidden>Share reply code…</button>

@@ -6,12 +6,28 @@ compatibility_date = "2024-11-01"
 directory = "./public"
 binding = "ASSETS"
 
+[[durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "SignalingRoom"
+
+[[migrations]]
+tag = "v1-signaling-room"
+new_sqlite_classes = ["SignalingRoom"]
+
 [env.beta]
 name = "projectmanagement-beta"
 
 [env.beta.assets]
 directory = "./public"
 binding = "ASSETS"
+
+[[env.beta.durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "SignalingRoom"
+
+[[env.beta.migrations]]
+tag = "v1-signaling-room-beta"
+new_sqlite_classes = ["SignalingRoom"]
 
 [[env.beta.d1_databases]]
 binding = "DB"

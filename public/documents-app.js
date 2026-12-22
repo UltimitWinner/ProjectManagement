@@ -6,9 +6,9 @@ const PBKDF2_ITERATIONS = 600000;
 const FILE_PIECE_SIZE = 1024 * 1024;
 const FILE_FRAME_SIZE = 64 * 1024;
 const IS_LOCAL_BETA = ['localhost', '127.0.0.1'].includes(location.hostname);
-const SIGNALING_SERVERS = IS_LOCAL_BETA
+const signalingServersForRoom = room => IS_LOCAL_BETA
   ? ['ws://127.0.0.1:4444']
-  : ['wss://signaling.yjs.dev', 'wss://y-webrtc-eu.fly.dev', 'wss://y-webrtc-us.fly.dev'];
+  : [`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/signal?room=${encodeURIComponent(room)}`];
 const LATEX_MACROS = {
   '\\RR': '\\mathbb{R}', '\\NN': '\\mathbb{N}', '\\ZZ': '\\mathbb{Z}', '\\QQ': '\\mathbb{Q}', '\\CC': '\\mathbb{C}',
   '\\abs': '\\left|#1\\right|', '\\norm': '\\left\\|#1\\right\\|', '\\set': '\\left\\{#1\\right\\}',
@@ -192,6 +192,7 @@ async function initialize() {
     el('shareInviteLink').addEventListener('click', shareInviteLink);
     el('answerInvite').addEventListener('click', answerPeerInvite);
     el('acceptReply').addEventListener('click', acceptPeerReply);
+    el('retryCollaboration').addEventListener('click', retryCollaborationConnection);
     el('copyReply').addEventListener('click', copyReplyCode);
     el('shareReplyCode').addEventListener('click', shareReplyCode);
     el('shareReplyCode').hidden = typeof navigator.share !== 'function';
@@ -3404,7 +3405,7 @@ async function connectToRoom(room, sharedSecret) {
   if (ytext && ytext.length === 0 && el('markdownSource').value) ytext.insert(0, el('markdownSource').value);
   const password = toBase64(sharedSecret);
   providers.get(room)?.destroy();
-  const provider = new WebrtcProvider(room, ydoc, { password, signaling: SIGNALING_SERVERS });
+  const provider = new WebrtcProvider(room, ydoc, { password, signaling: signalingServersForRoom(room) });
   providers.set(room, provider);
   const localReceipt = activeConnectionReceipt;
   const trustedOwnerKeyJwk = localReceipt?.invite?.approvalPublicKey;
@@ -3462,6 +3463,7 @@ async function connectToRoom(room, sharedSecret) {
     announcedPeers: 0,
     connectedPeerIds: new Set(),
     boundPeers: new WeakSet(),
+    signalingWatchers: [],
     errors: [],
     synced: false,
     timedOut: false
@@ -3493,22 +3495,40 @@ async function connectToRoom(room, sharedSecret) {
     }
     renderPeerStatus();
   });
-  for (const connection of provider.signalingConns) {
-    connection.on('connect', () => {
-      diagnostics.signalingOpen = provider.signalingConns.filter(item => item.connected).length;
-      renderPeerStatus();
-    });
-    connection.on('disconnect', event => {
-      diagnostics.signalingOpen = provider.signalingConns.filter(item => item.connected).length;
-      if (event?.error) diagnostics.lastSignalingError = event.error.message || 'A signaling socket closed.';
-      renderPeerStatus();
-    });
-  }
+  watchSignalingConnections(provider, diagnostics);
   provider.awareness.on('change', () => {
     updateHostPresence(provider, room);
     renderOfflineCopyRequests();
     renderPeerStatus();
   });
+  startPeerDiagnosticTimer(room, diagnostics);
+  renderPeerStatus();
+}
+
+function watchSignalingConnections(provider, diagnostics) {
+  for (const watcher of diagnostics.signalingWatchers || []) {
+    watcher.connection.off('connect', watcher.onConnect);
+    watcher.connection.off('disconnect', watcher.onDisconnect);
+  }
+  diagnostics.signalingWatchers = [];
+  for (const connection of provider.signalingConns) {
+    const onConnect = () => {
+      diagnostics.signalingOpen = provider.signalingConns.filter(item => item.connected).length;
+      renderPeerStatus();
+    };
+    const onDisconnect = event => {
+      diagnostics.signalingOpen = provider.signalingConns.filter(item => item.connected).length;
+      if (event?.error) diagnostics.lastSignalingError = event.error.message || 'A signaling socket closed.';
+      renderPeerStatus();
+    };
+    connection.on('connect', onConnect);
+    connection.on('disconnect', onDisconnect);
+    diagnostics.signalingWatchers.push({ connection, onConnect, onDisconnect });
+  }
+}
+
+function startPeerDiagnosticTimer(room, diagnostics) {
+  clearTimeout(peerDiagnosticTimers.get(room));
   const diagnosticTimer = setTimeout(() => {
     diagnostics.timedOut = true;
     if (isCollaboratorSession && !hostSeen) {
@@ -3519,7 +3539,42 @@ async function connectToRoom(room, sharedSecret) {
     renderPeerStatus();
   }, 20000);
   peerDiagnosticTimers.set(room, diagnosticTimer);
-  renderPeerStatus();
+}
+
+function retryCollaborationConnection() {
+  const room = activeRoom;
+  const provider = providers.get(room);
+  const diagnostics = peerDiagnosticsByRoom.get(room);
+  if (!room || !provider || !diagnostics || diagnostics.connectedPeerIds.size > 0) return;
+
+  // Reuse the current provider and Yjs room so retrying preserves the invite,
+  // reply, derived room key, and any in-memory guest state.
+  diagnostics.startedAt = Date.now();
+  diagnostics.timedOut = false;
+  diagnostics.waitingForHost = false;
+  diagnostics.announcedPeers = 0;
+  diagnostics.errors = [];
+  diagnostics.lastSignalingError = null;
+  provider.disconnect();
+  // disconnect() detaches this provider from shared signaling sockets; clear
+  // stale references before connect() attaches the current room again.
+  provider.signalingConns.length = 0;
+  provider.connect();
+  watchSignalingConnections(provider, diagnostics);
+  diagnostics.signalingOpen = provider.signalingConns.filter(connection => connection.connected).length;
+  diagnostics.signalingTotal = provider.signalingConns.length;
+  startPeerDiagnosticTimer(room, diagnostics);
+  el('retryCollaboration').disabled = true;
+  el('retryCollaboration').textContent = 'Retrying…';
+  updatePeerStatus('Retrying this collaboration room. Keep this page open and use the same invite and reply codes.');
+  setTimeout(() => {
+    const button = el('retryCollaboration');
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'Retry connection';
+      renderPeerStatus();
+    }
+  }, 1200);
 }
 
 function attachPeerDiagnostics(provider, diagnostics) {
@@ -3669,6 +3724,11 @@ function renderPeerStatus() {
   const connected = diagnostics.filter(item => item.connectedPeerIds.size > 0).length;
   const connecting = providers.size - connected;
   const waitingApprovals = pendingHostHandshakes.size;
+  const retryButton = el('retryCollaboration');
+  if (retryButton) {
+    const activeDiagnostics = peerDiagnosticsByRoom.get(activeRoom);
+    retryButton.hidden = !activeDiagnostics || activeDiagnostics.connectedPeerIds.size > 0;
+  }
   const summary = [];
   if (connected) summary.push(`${connected} collaborator${connected === 1 ? '' : 's'} connected`);
   if (connecting) summary.push(`${connecting} connection${connecting === 1 ? '' : 's'} starting`);
@@ -3688,9 +3748,9 @@ function renderPeerStatus() {
         return `${host} ${connection.connected ? 'connected' : 'unreachable'}`;
       }).join(', ');
       const waitNote = item.waitingForHost ? ' The guest session is still open; share the reply code and wait for host approval.' : '';
-      return `SIGNAL-001: No signaling WebSocket is connected. Endpoints: ${endpoints || 'none reported'}. Check the browser console for a Content Security Policy or network error; try another network or disable VPN/firewall filtering for these hosts.${waitNote}`;
+      return `SIGNAL-001: No signaling WebSocket is connected yet. Automatic reconnect attempts continue; this status does not close the collaboration room. Endpoints: ${endpoints || 'none reported'}. Check the browser console for a Content Security Policy or network error, or press Retry connection.${waitNote}`;
     }
-    if (item.announcedPeers === 0) return 'SIGNAL-002: Signaling is reachable, but no peer was discovered. Confirm the guest is still connected and the reply matches this invite; otherwise create a fresh invite and reply.';
+    if (item.announcedPeers === 0) return 'SIGNAL-002: Signaling is reachable, but no peer has been discovered yet. Keep both pages open and confirm the host approved this reply; press Retry connection to announce the same room again.';
     return 'WEBRTC-ICE-001: A peer was discovered, but the direct channel did not open. The network may block WebRTC/UDP; this beta has no TURN relay.';
   });
   const pending = waitingApprovals ? [`INVITE-WAITING: ${waitingApprovals} invite reply/replies still need approval.`] : [];
