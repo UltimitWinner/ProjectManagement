@@ -28,11 +28,14 @@
       <h1 id="vaultHeading">Create a local document vault</h1>
       <p id="vaultDescription">Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.</p>
       <form id="vaultForm">
-        <label>Vault passphrase <input id="vaultPassword" type="password" autocomplete="new-password" required></label>
-        <label id="vaultConfirmWrap">Confirm passphrase <input id="vaultPasswordConfirm" type="password" autocomplete="new-password"></label>
+        <label>Vault username <input id="vaultUsername" type="text" autocomplete="username" maxlength="80" required></label>
+        <label>Vault password <input id="vaultPassword" type="password" autocomplete="new-password" required></label>
+        <label id="vaultConfirmWrap">Confirm password <input id="vaultPasswordConfirm" type="password" autocomplete="new-password"></label>
         <p id="vaultError" class="vault-error" role="alert" hidden></p>
         <button class="btn-primary" id="vaultSubmit" type="submit">Create encrypted vault</button>
       </form>
+      <button class="btn-danger" id="startNewVault" type="button" hidden>Start a new vault and discard this one</button>
+      <small id="startNewVaultHint" hidden>This permanently deletes this browser’s encrypted documents, vault, and saved file pieces. Export a backup first if you may need them.</small>
       <button class="btn-secondary" id="restoreBackupGate" type="button">Restore encrypted backup</button>
       <small>Restore needs the vault passphrase used to create the backup.</small>
       <button class="btn-primary" id="joinInviteAsGuest" type="button" hidden>Join invite and create approval code</button>
@@ -54,6 +57,7 @@
       </div>
       <input id="vaultBackupFile" type="file" accept=".json,application/json" hidden>
       <label class="document-import-button">Import Markdown<input id="importMarkdown" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain"></label>
+      <label class="document-import-button">Import encrypted document<input id="importEncryptedDocument" type="file" accept=".myplan,application/json" hidden></label>
       <p id="libraryEmptyState" class="library-empty-state" hidden>No saved documents yet. Create one or import a Markdown file.</p>
       <p id="libraryNotice" class="library-notice" role="status" hidden></p>
       <div id="documentList" class="document-list"></div>
@@ -81,13 +85,22 @@
           <button id="toggleLibrary" class="btn-secondary library-toggle workspace-focus-toggle" type="button" aria-controls="documentsLibrary" aria-expanded="true" aria-label="Expand workspace" title="Expand workspace"><span aria-hidden="true">⛶</span></button>
           <input id="documentTitle" aria-label="Document title" maxlength="160" placeholder="Untitled document">
           <span id="saveState" aria-live="polite" title="Edits autosave encrypted on this device. Commit version makes a named checkpoint; Download encrypted backup creates a separate recovery file.">Saved locally</span>
+          <button class="btn-secondary" id="signDocumentState" type="button">Sign current state</button>
+          <button class="btn-secondary" id="verifyDocumentProof" type="button">Verify signed proof</button>
+          <input id="documentProofFile" type="file" accept=".json,application/json" hidden>
+          <button class="btn-secondary" id="importDocumentProof" type="button">Import proof</button>
+          <input id="importDocumentProofFile" type="file" accept=".json,application/json" hidden>
+          <button class="btn-secondary" id="exportNonEndorsement" type="button">Sign non-endorsement</button>
           <button class="btn-secondary" id="openCollaboration" type="button">Share</button>
+          <button class="btn-secondary" id="finishCollaboration" type="button" hidden>Finish collaboration</button>
           <details class="document-more-menu">
             <summary class="btn-secondary">More</summary>
             <div class="more-menu-popup">
               <button class="btn-secondary" id="saveCheckpoint" type="button">Commit version</button>
+          <button class="btn-secondary" id="openPageSetup" type="button">Page setup and print</button>
               <button class="btn-secondary" id="resolveMergeMarkers" type="button" hidden>Resolve merge conflicts</button>
               <button class="btn-secondary" id="exportMarkdown" type="button">Export Markdown</button>
+              <button class="btn-secondary" id="exportEncryptedDocument" type="button">Export encrypted copy</button>
               <button class="btn-danger" id="deleteDocument" type="button">Delete document</button>
             </div>
           </details>
@@ -96,7 +109,11 @@
         <nav class="editor-mode-tabs" aria-label="Document editing mode">
           <button id="showDocumentView" class="active" type="button" aria-pressed="true">Document</button>
           <button id="showMarkdownSource" type="button" aria-pressed="false">Markdown source</button>
+          <button id="togglePageLayout" type="button" aria-pressed="false">Page layout</button>
         </nav>
+
+        <nav id="chapterTabs" class="chapter-tabs" role="tablist" aria-label="Book chapters"></nav>
+        <p id="pageDocumentStats" class="page-document-stats" role="status" aria-live="polite" hidden></p>
 
         <div id="documentFormattingToolbar" class="document-toolbar" role="toolbar" aria-label="Document formatting">
           <button type="button" data-command="bold" title="Bold" aria-label="Bold"><strong>B</strong></button>
@@ -124,6 +141,25 @@
           <button type="button" data-insert-math="matrix" title="Insert matrix" aria-label="Insert matrix">Matrix</button>
         </div>
 
+  <dialog id="pageSetupDialog" class="documents-dialog page-setup-dialog" aria-labelledby="pageSetupTitle">
+    <div class="dialog-heading"><div><h2 id="pageSetupTitle">Page setup and print</h2><p>Choose the printed chapters and page layout. Settings are saved with this document.</p></div><button id="closePageSetup" class="btn-secondary dialog-close" type="button">Close</button></div>
+    <div class="page-setup-grid">
+      <label>Paper size<select id="pagePaperSize"><option value="letter">US Letter (8.5 × 11 in)</option><option value="a4">A4 (210 × 297 mm)</option><option value="legal">US Legal (8.5 × 14 in)</option><option value="a5">A5 (148 × 210 mm)</option></select></label>
+      <label>Orientation<select id="pageOrientation"><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+      <label>Top margin (in)<input id="pageMarginTop" type="number" min="0" max="3" step="0.05"></label>
+      <label>Right margin (in)<input id="pageMarginRight" type="number" min="0" max="3" step="0.05"></label>
+      <label>Bottom margin (in)<input id="pageMarginBottom" type="number" min="0" max="3" step="0.05"></label>
+      <label>Left margin (in)<input id="pageMarginLeft" type="number" min="0" max="3" step="0.05"></label>
+      <label>Body font size (pt)<input id="pageFontSize" type="number" min="8" max="24" step="0.5"></label>
+      <label>Line spacing<select id="pageLineSpacing"><option value="1">Single</option><option value="1.15">1.15</option><option value="1.5">1.5</option><option value="2">Double</option></select></label>
+      <label>Page numbers<select id="pageNumbering"><option value="none">None</option><option value="bottom-center">Bottom center</option><option value="bottom-right">Bottom right</option></select></label>
+      <label>Header text<input id="pageHeaderText" maxlength="100" placeholder="Optional running header"></label>
+      <label>Footer text<input id="pageFooterText" maxlength="100" placeholder="Optional running footer"></label>
+    </div>
+    <fieldset class="print-chapter-picker"><legend>Chapters to print</legend><div id="printChapterList"></div></fieldset>
+    <div class="modal-footer"><span id="pageSetupStatus" class="page-setup-status" role="status"></span><button id="savePageSetup" class="btn-secondary" type="button">Save settings</button><button id="printSelectedChapters" class="btn-primary" type="button">Print selected</button></div>
+  </dialog>
+
         <section id="visualEditorPane" class="visual-editor-pane" aria-label="Editable document">
           <article id="visualEditor" class="markdown-preview visual-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Document content"></article>
         </section>
@@ -140,10 +176,21 @@
             <label>Merge branch <select id="mergeBranchSelect" aria-label="Branch to merge"></select></label>
             <button class="btn-secondary" id="mergeBranch" type="button">Merge branch</button>
             <label>Version note <input id="versionNote" maxlength="160" placeholder="What changed?"></label>
+            <button class="btn-secondary" id="verifyCommitChain" type="button">Verify commit chain</button>
           </div>
           <div id="versionList"></div>
         </details>
+
+        <section class="document-collaboration-tools" aria-label="Collaboration chat and comments">
+          <details id="documentFilePanel"><summary>Peer-to-peer files</summary><p>Files are split into hashed pieces and exchanged directly between collaborators. Completed pieces stay encrypted in this browser so transfers can resume after reconnecting.</p><label class="document-import-button">Share file<input id="shareDocumentFile" type="file" hidden></label><p id="fileShareStatus" role="status" aria-live="polite"></p><div id="sharedFilesList" class="collaboration-message-list"></div></details>
+          <details id="documentVideoPanel"><summary>Group video chat</summary><p>Direct peer connections are created when you join. Each participant sends media to the other participants in the collaboration.</p><button class="btn-secondary" id="joinVideoCall" type="button">Join video call</button><button class="btn-secondary" id="leaveVideoCall" type="button" hidden>Leave video call</button><p id="videoCallStatus" role="status"></p><div id="documentVideoGrid" class="document-video-grid"></div></details>
+          <details id="documentEvidencePanel"><summary>Agreement evidence</summary><div id="documentEvidenceList" class="collaboration-message-list"></div></details>
+          <details id="documentChatPanel"><summary>Chat</summary><div id="documentChatMessages" class="collaboration-message-list" aria-live="polite"></div><form id="documentChatForm"><label>Message<input id="documentChatInput" maxlength="1000" required></label><label>Optional encryption passphrase<input id="documentChatPassphrase" type="password" maxlength="256" autocomplete="new-password" placeholder="Blank sends a normal message"></label><button id="generateChatPassphrase" class="btn-secondary" type="button">Generate memorable passphrase</button><p>Share the passphrase separately. Recipients must enter it to read an encrypted message.</p><button class="btn-secondary" type="submit">Send</button></form></details>
+          <details id="documentCommentsPanel"><summary>Comments</summary><p>Select text in the document to attach a comment, or leave the selection empty for a general comment.</p><div id="documentCommentsList" class="collaboration-message-list" aria-live="polite"></div><form id="documentCommentForm"><label>Comment<textarea id="documentCommentInput" maxlength="4000" required></textarea></label><button class="btn-secondary" type="submit">Add comment</button></form></details>
+        </section>
       </div>
+
+      <p id="sharedRoleNotice" class="session-connection-notice" role="status" hidden></p>
     </section>
   </main>
 
@@ -160,15 +207,43 @@
     </form>
   </dialog>
 
+  <dialog id="encryptedDocumentDialog" class="documents-dialog compact-dialog" aria-labelledby="encryptedDocumentTitle">
+    <form id="encryptedDocumentForm">
+      <div class="dialog-heading"><div><h2 id="encryptedDocumentTitle">Export encrypted document</h2><p>Choose a memorable passphrase and share it separately with the recipient.</p></div><button id="closeEncryptedDocument" class="btn-secondary dialog-close" type="button">Cancel</button></div>
+      <label>Passphrase<input id="encryptedDocumentPassphrase" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <button id="generateDocumentPassphrase" class="btn-secondary" type="button">Generate memorable passphrase</button>
+      <label>Confirm passphrase<input id="encryptedDocumentPassphraseConfirm" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <p id="encryptedDocumentError" class="vault-error" role="alert" hidden></p>
+      <div class="modal-footer"><span class="footer-spacer"></span><button class="btn-primary" type="submit">Encrypt and download</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="importEncryptedDocumentDialog" class="documents-dialog compact-dialog" aria-labelledby="importEncryptedDocumentTitle">
+    <form id="importEncryptedDocumentForm">
+      <div class="dialog-heading"><div><h2 id="importEncryptedDocumentTitle">Import encrypted document</h2><p id="importEncryptedDocumentName"></p></div><button id="closeImportEncryptedDocument" class="btn-secondary dialog-close" type="button">Cancel</button></div>
+      <label>Passphrase<input id="importEncryptedDocumentPassphrase" type="password" maxlength="256" autocomplete="current-password" required></label>
+      <p id="importEncryptedDocumentError" class="vault-error" role="alert" hidden></p>
+      <div class="modal-footer"><span class="footer-spacer"></span><button class="btn-primary" type="submit">Decrypt and import</button></div>
+    </form>
+  </dialog>
+
   <dialog id="collaborationDialog" class="documents-dialog" aria-labelledby="collaborationTitle">
     <div class="dialog-heading">
       <div><h2 id="collaborationTitle">Share this document</h2><p>Create a separate invite link for each person. They join without a vault; approve each reply code here.</p></div>
       <button id="closeCollaboration" class="btn-secondary dialog-close" type="button" aria-label="Close sharing">Close</button>
     </div>
     <div class="collaboration-grid">
+      <label>Host name for this session<input id="collaborationHostName" maxlength="80" placeholder="Name others will acknowledge"></label>
+      <label>Your name in this session<input id="collaboratorDisplayName" maxlength="80" placeholder="Name to sign with"></label>
+      <label for="inviteRole">Invite permission<select id="inviteRole"><option value="view">Can view (default)</option><option value="comment">Can comment</option><option value="edit">Can edit</option></select></label>
+      <p class="offline-copy-note">View access disables MyPlan editing controls, but a browser cannot prevent screenshots or copying displayed text.</p>
       <button class="btn-primary" id="createInvite" type="button">Create invite for one person</button>
       <label>Invite link<input id="inviteLinkOutput" type="url" readonly placeholder="Create an invite first"></label>
       <button class="btn-secondary" id="copyInviteLink" type="button">Copy invite link</button>
+      <div id="inviteShareExtras" class="invite-share-extras" hidden>
+        <div class="invite-qr-wrap"><canvas id="inviteQrCanvas" width="280" height="280" aria-label="QR code for the collaboration invite"></canvas><p id="inviteQrStatus" role="status"></p></div>
+        <div class="invite-share-actions"><button id="downloadInviteQr" class="btn-secondary" type="button">Download QR image</button><button id="shareInviteLink" class="btn-secondary" type="button" hidden>Share invite…</button><a id="emailInviteLink" class="btn-secondary" href="#">Open email draft</a></div>
+      </div>
       <label id="joinInviteLinkLabel">Paste an invite link<input id="joinInviteLinkInput" type="url" inputmode="url" placeholder="https://…?invite=…"></label>
       <button class="btn-secondary" id="joinInviteLink" type="button">Join from link</button>
       <details class="manual-invite">
@@ -179,6 +254,7 @@
       </details>
       <label>Reply code from collaborator<textarea id="replyInput" rows="3" spellcheck="false" placeholder="Paste one collaborator's reply code"></textarea></label>
       <button class="btn-primary" id="acceptReply" type="button">Approve and connect</button>
+      <details id="recentContactsPanel" class="recent-contacts-panel"><summary>Recent collaborators</summary><p>Codes are saved in this document’s encrypted vault. If the old room has ended, use them to coordinate a fresh invite; this cannot reconnect silently.</p><div id="recentContactsList" class="recent-contacts-list"></div></details>
       <span id="peerStatus" role="status">No collaborators connected</span>
       <small id="peerDiagnostics" class="peer-diagnostics" role="status" aria-live="polite"></small>
       <label>Your reply code<textarea id="replyOutput" rows="3" readonly></textarea></label>

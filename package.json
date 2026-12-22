@@ -6,10 +6,11 @@
   "type": "module",
   "scripts": {
     "build:documents": "node scripts/build-documents.js",
+    "build:passkeys": "esbuild public/passkeys.js --bundle --format=esm --target=es2022 --outfile=public/passkeys.bundle.js",
     "dev": "npm run beta",
-    "beta": "npm run build:documents && node scripts/prepare-local-beta-db.js && node scripts/run-local-beta.js",
-    "deploy": "npm run build:documents && wrangler deploy",
-    "deploy:beta": "npm run build:documents && wrangler deploy --env beta",
+    "beta": "npm run build:documents && npm run build:passkeys && node scripts/prepare-local-beta-db.js && node scripts/run-local-beta.js",
+    "deploy": "npm run build:documents && npm run build:passkeys && wrangler deploy",
+    "deploy:beta": "npm run build:documents && npm run build:passkeys && wrangler deploy --env beta",
     "test": "node --test"
   },
   "repository": {
@@ -24,7 +25,12 @@
   },
   "homepage": "https://github.com/UltimitWinner/ProjectManagement#readme",
   "dependencies": {
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1",
+    "events": "^3.3.0",
     "hono": "^4.13.19",
+    "qrcode": "^1.5.4",
+    "simple-peer": "^9.11.1",
     "wrangler": "^4.165.0"
   },
   "devDependencies": {
@@ -33,9 +39,9 @@
     "katex": "^0.19.1",
     "markdown-it": "^15.0.3",
     "markdown-it-texmath": "^1.0.0",
+    "ws": "^8.23.1",
     "y-indexeddb": "^9.0.12",
     "y-webrtc": "^10.3.0",
-    "yjs": "^13.6.33",
-    "ws": "^8.23.1"
+    "yjs": "^13.6.33"
   }
 }

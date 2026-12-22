@@ -12,6 +12,7 @@ MyPlan is a local-first project and coursework manager built with Hono, Cloudfla
 - BYU Learning Suite and Canvas saved-page imports using HTML files.
 - Gantt SVG export, project calendars, adjustable dates and scale, and task start/due times.
 - Opt-in daily email digests with per-user delivery time, time zone, and task filters.
+- Account-synced personal to-do lists and reusable shopping checklists.
 - Custom fields, multiple sort keys, and a saved light/dark appearance preference.
 
 ## Local setup
@@ -46,7 +47,13 @@ npm run beta
 
 Open [http://127.0.0.1:8787/documents.html](http://127.0.0.1:8787/documents.html). The beta starts a loopback-only signaling relay at `ws://127.0.0.1:4444` for local browser-to-browser tests. The document owner stores encrypted document bodies, titles, and version history in this browser's IndexedDB; content is not written to D1 or the Worker. A collaborator opening an invite can join as a temporary guest without making a vault or choosing a passphrase. The guest copy stays in memory for that tab/session and is discarded when they leave; the owner keeps the saved copy. Use **Download encrypted backup** regularly to save the vault's encrypted document records and version history in a JSON file under Downloads. **Restore encrypted backup** accepts that file in another browser; the vault passphrase is required. The passphrase is not in the backup and cannot be recovered by MyPlan. Markdown export remains available for individual documents. The editor and math packages load when a document is opened; collaboration networking and invite cryptography load only when sharing is used.
 
-For collaboration, create one invite link per person. Each person opens their link and sends back a reply code; pasting and approving that code authorizes that invite's connection. Multiple approved peers connect to the owner's open document at the same time. The ML-KEM-768 reply handshake derives the room password, Yjs encrypts signaling messages, and browser WebRTC protects the peer data channel. The local beta uses its loopback relay only for peer discovery; deployed versions use public signaling services. Both sides must keep the page open, and connection success depends on their network allowing WebRTC; this beta does not include a TURN relay, so some mobile, corporate, and restricted networks may not connect. Offline-copy approval is signed by the host's invite key and verified by the guest, but remains a consent workflow, not copy protection: collaborators already receive document contents to edit.
+For collaboration, create one invite link per person. Each person opens their link and sends back a reply code; pasting and approving that code authorizes that invite's connection. The ML-KEM-768 reply handshake derives the room password, Yjs encrypts signaling messages, and browser WebRTC protects the peer data channel. The local beta uses its loopback relay only for peer discovery; deployed versions use public signaling services. WebRTC attempts direct browser-to-browser connections and does not relay document traffic through a TURN service. Connectivity still depends on both networks allowing compatible peer traffic; some restrictive networks may block it. Offline-copy approval is signed by the host's invite key and verified by the guest, but remains a consent workflow, not copy protection: collaborators already receive document contents to edit.
+
+Connected collaborators also establish a signed direct peer mesh for resumable file pieces and group audio/video. File pieces are AES-GCM encrypted before local IndexedDB storage, verified by per-piece SHA-256 digests, and transferred directly over DTLS-protected WebRTC channels. Completed pieces remain available to other collaborators, so interrupted downloads can resume from any connected peer holding the missing pieces. There is no app-level total file-size cap; usable size depends on browser storage, available disk space, and browser capabilities. Browsers without streaming save-file support may need enough memory to assemble the downloaded file.
+
+Documents support multiple chapter tabs, with each chapter kept as a separate collaborative text. Markdown export combines the chapters; encrypted `.myplan` export preserves the chapter tabs and page settings. Page layout packs blocks and long paragraphs onto editable paper-sized pages, with estimated page and word counts for the current chapter and whole book. Print setup supports Letter, A4, Legal, and A5 paper, portrait or landscape, per-edge margins, body font size, line spacing, running header/footer text, page numbers, and printing any selected set of chapters. Browser print pagination can differ slightly from the on-screen estimate because of font and graphics rendering. Custom chat messages can be encrypted with a separately shared passphrase; without it, recipients see ciphertext. Both formats use PBKDF2-SHA-256 and AES-GCM, and the passphrase is not included in the file or chat message. Use a long memorable phrase and send it through a separate trusted channel.
+
+Invite links can also be copied, placed in a native share sheet or email draft, or displayed as QR codes generated locally in the browser. If the local vault password is lost, **Start a new vault and discard this one** deletes the encrypted records and lets the browser create a fresh vault. This is irreversible; a previously downloaded encrypted backup is the only way to recover the old records.
 
 Version history supports checkpoints, branches, compare, restore, and conflict-marked merges. Merge resolution remains a manual editing step when the same lines changed on both branches.
 
@@ -57,6 +64,8 @@ Run the unit tests with `npm test`. The suite uses Node's built-in test runner.
 ## Data storage
 
 Project and task data are stored in Cloudflare D1. Schema changes are in `migrations/` and should be applied in order. MyPlan JSON exports preserve the app's folder structure, task data, custom field definitions, and dependencies. CSV profiles support spreadsheet transfer; they do not directly connect to external services.
+
+Personal to-do and shopping lists are private to the signed-in account and sync through D1. Updates use a revision check so changes from another device are reported instead of silently overwriting the current list.
 
 ## Cloudflare deployment
 
@@ -120,3 +129,8 @@ MyPlan also supports downloaded BYU Learning Suite Assignments pages as HTML.
 ## License
 
 ISC
+# Passkey sign-in
+
+Passkeys can be added from the account password dialog after confirming the current password. Sign-in still asks for the account username, then lets the browser authenticate with a registered passkey; password login remains available as a fallback. Registration challenges are short-lived and single-use, and the server verifies the challenge, origin, relying-party ID, user verification, signature, and authenticator counter. A passkey can be removed after password confirmation.
+
+Passkeys are tied to the site hostname (relying-party ID), so they do not transfer between unrelated hostnames. Keep account password access and recovery options available in case a passkey device is lost.

@@ -1,6 +1,10 @@
 const DB_NAME = 'myplan-local-documents-v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+import { DocumentPeerMesh } from './document-mesh.js';
+import QRCode from 'qrcode';
 const PBKDF2_ITERATIONS = 600000;
+const FILE_PIECE_SIZE = 1024 * 1024;
+const FILE_FRAME_SIZE = 64 * 1024;
 const IS_LOCAL_BETA = ['localhost', '127.0.0.1'].includes(location.hostname);
 const SIGNALING_SERVERS = IS_LOCAL_BETA
   ? ['ws://127.0.0.1:4444']
@@ -34,17 +38,36 @@ let unreadableDocCount = 0;
 let ydoc;
 let ytext;
 const providers = new Map();
+const directPeerMeshes = new Map();
+const directPeerConnections = new Map();
+const pendingFilePieces = new WeakMap();
+const remoteMediaStreams = new Map();
+let localVideoStream = null;
 const peerDiagnosticsByRoom = new Map();
 const peerDiagnosticTimers = new Map();
 let sharedVersions;
 let sharedBranches;
 let sharedMeta;
+let sharedChapters;
+let sharedChapterTexts;
+let sharedChat;
+let sharedComments;
+let sharedParticipants;
+let sharedFiles;
+let sharedCallStates;
 let offlineRequests;
 const pendingHostHandshakes = new Map();
 const hostApprovalPrivateKeys = new Map();
 const expectedHostApprovalKeys = new Map();
+const roomPeerIdentity = new Map();
+let activeSessionName = '';
+let activeConnectionReceipt = null;
+let pendingProofReviewHash = null;
 let isSessionHost = false;
 let isCollaboratorSession = false;
+let collaboratorRole = 'edit';
+let collaborationParentBranch = null;
+let collaborationBranch = null;
 let offlineCopyApproved = false;
 let offlineCopySaved = false;
 let activeRoom = null;
@@ -53,15 +76,21 @@ let hostPeerId = null;
 let hostLossTimer = null;
 let collaboratorSessionEnded = false;
 let pendingOfflineMerge = null;
+let inviteMergePromptActive = false;
+let continueInviteAfterMergeReview = false;
 let pendingPeerInvite;
 let saveTimer;
 let renderTimer;
+let pagePaginationTimer;
 let isApplyingRemoteText = false;
 let isApplyingVisualText = false;
 let editorMode = 'document';
 let offlineStorageAction = null;
 let roomSynced = false;
 let selectedBackupFile = null;
+let selectedEncryptedDocumentFile = null;
+const decryptedChatMessages = new Map();
+let sessionSigningIdentity = null;
 
 document.addEventListener('DOMContentLoaded', initialize);
 
@@ -75,6 +104,7 @@ async function initialize() {
   // Keep the vault gate usable while IndexedDB initializes. A slow or blocked
   // database open must not leave Restore looking like a dead button.
   el('restoreBackupGate').addEventListener('click', chooseVaultBackup);
+  el('startNewVault').addEventListener('click', startNewLocalVault);
   el('vaultBackupFile').addEventListener('change', selectVaultBackup);
   el('restoreBackupForm').addEventListener('submit', event => restoreVaultBackup(event).catch(error => showBackupRestoreError(error.message)));
   el('closeRestoreBackup').addEventListener('click', () => el('restoreBackupDialog').close());
@@ -91,11 +121,27 @@ async function initialize() {
     el('emptyToggleLibrary').addEventListener('click', toggleLibrary);
     el('documentTitle').addEventListener('input', () => { if (!activeDoc) return; activeDoc.title = el('documentTitle').value; scheduleSave(); renderLibrary(); });
     el('markdownSource').addEventListener('input', updateMarkdown);
+    el('chapterTabs').addEventListener('click', handleChapterTabClick);
     el('visualEditor').addEventListener('input', handleVisualInput);
     el('visualEditor').addEventListener('paste', pastePlainText);
     el('visualEditor').addEventListener('dblclick', editMathToken);
     el('documentList').addEventListener('click', openDocumentFromList);
     el('saveCheckpoint').addEventListener('click', createCheckpoint);
+    el('verifyCommitChain').addEventListener('click', () => verifyCommitChain().catch(error => alert(`Could not verify commit history: ${error.message}`)));
+    el('signDocumentState').addEventListener('click', () => signCurrentDocumentState().catch(error => alert(`Could not sign this state: ${error.message}`)));
+    el('verifyDocumentProof').addEventListener('click', () => el('documentProofFile').click());
+    el('documentProofFile').addEventListener('change', verifyDocumentProofFile);
+    el('importDocumentProof').addEventListener('click', () => el('importDocumentProofFile').click());
+    el('importDocumentProofFile').addEventListener('change', importDocumentProofFile);
+    el('exportNonEndorsement').addEventListener('click', exportNonEndorsement);
+    el('finishCollaboration').addEventListener('click', finishCollaboration);
+    el('documentChatForm').addEventListener('submit', sendDocumentChatMessage);
+    el('generateChatPassphrase').addEventListener('click', () => { el('documentChatPassphrase').value = generateMemorablePassphrase(); el('documentChatPassphrase').focus(); });
+    el('documentChatMessages').addEventListener('click', handleEncryptedChatAction);
+    el('shareDocumentFile').addEventListener('change', event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) shareDocumentFile(file).catch(error => setFileShareStatus(error.message)); });
+    el('joinVideoCall').addEventListener('click', joinVideoCall);
+    el('leaveVideoCall').addEventListener('click', leaveVideoCall);
+    el('documentCommentForm').addEventListener('submit', event => { event.preventDefault(); if (!sharedComments || !el('documentCommentInput').value.trim()) return; const selection = window.getSelection()?.toString().trim() || ''; sharedComments.push([{ id: crypto.randomUUID(), text: el('documentCommentInput').value.trim(), quote: selection.slice(0, 500), at: Date.now(), role: isSessionHost ? 'Host' : isCollaboratorSession ? collaboratorRole : 'Owner' }]); el('documentCommentInput').value = ''; renderCollaborationMessages(); });
     el('resolveMergeMarkers').addEventListener('click', resolveExistingMergeMarkers);
     el('deleteDocument').addEventListener('click', deleteDocument);
     el('versionList').addEventListener('click', handleVersionAction);
@@ -103,12 +149,31 @@ async function initialize() {
     el('createBranch').addEventListener('click', createBranch);
     el('mergeBranch').addEventListener('click', mergeBranch);
     el('exportMarkdown').addEventListener('click', exportMarkdown);
+    el('exportEncryptedDocument').addEventListener('click', openEncryptedDocumentExport);
+    el('openPageSetup').addEventListener('click', openPageSetup);
+    el('closePageSetup').addEventListener('click', () => el('pageSetupDialog').close());
+    el('savePageSetup').addEventListener('click', () => savePageSettings());
+    el('printSelectedChapters').addEventListener('click', printSelectedChapters);
+    el('encryptedDocumentForm').addEventListener('submit', exportEncryptedDocument);
+    el('generateDocumentPassphrase').addEventListener('click', () => {
+      const passphrase = generateMemorablePassphrase();
+      el('encryptedDocumentPassphrase').value = passphrase;
+      el('encryptedDocumentPassphraseConfirm').value = passphrase;
+    });
+    el('closeEncryptedDocument').addEventListener('click', () => el('encryptedDocumentDialog').close());
+    el('encryptedDocumentDialog').addEventListener('close', () => { el('encryptedDocumentForm').reset(); el('encryptedDocumentError').hidden = true; });
+    el('importEncryptedDocument').addEventListener('change', chooseEncryptedDocumentImport);
+    el('importEncryptedDocumentForm').addEventListener('submit', importEncryptedDocument);
+    el('closeImportEncryptedDocument').addEventListener('click', () => el('importEncryptedDocumentDialog').close());
+    el('importEncryptedDocumentDialog').addEventListener('close', () => { el('importEncryptedDocumentPassphrase').value = ''; selectedEncryptedDocumentFile = null; });
     el('importMarkdown').addEventListener('change', importMarkdown);
     el('downloadVaultBackup').addEventListener('click', downloadVaultBackup);
     el('restoreBackupLibrary').addEventListener('click', chooseVaultBackup);
     el('createInvite').addEventListener('click', createPeerInvite);
     el('copyInvite').addEventListener('click', () => copyCode(el('inviteInput')));
     el('copyInviteLink').addEventListener('click', () => copyCode(el('inviteLinkOutput')));
+    el('downloadInviteQr').addEventListener('click', downloadInviteQr);
+    el('shareInviteLink').addEventListener('click', shareInviteLink);
     el('answerInvite').addEventListener('click', answerPeerInvite);
     el('acceptReply').addEventListener('click', acceptPeerReply);
     el('copyReply').addEventListener('click', copyReplyCode);
@@ -119,6 +184,7 @@ async function initialize() {
     el('visualEditor').addEventListener('mouseup', updateToolbarState);
     el('showDocumentView').addEventListener('click', () => setEditorMode('document'));
     el('showMarkdownSource').addEventListener('click', () => setEditorMode('source'));
+    el('togglePageLayout').addEventListener('click', togglePageLayout);
     el('openCollaboration').addEventListener('click', showCollaborationDialog);
     el('closeCollaboration').addEventListener('click', () => el('collaborationDialog').close());
     el('collaborationDialog').addEventListener('click', event => { if (event.target === el('collaborationDialog')) el('collaborationDialog').close(); });
@@ -129,14 +195,26 @@ async function initialize() {
     el('offlineStorageForm').addEventListener('submit', event => handleOfflineStorageSubmit(event).catch(error => showOfflineStorageError(error.message)));
     el('closeOfflineStorage').addEventListener('click', () => el('offlineStorageDialog').close());
     el('closeMergeOffline').addEventListener('click', () => el('mergeOfflineDialog').close());
+    el('mergeOfflineDialog').addEventListener('close', () => {
+      if (!inviteMergePromptActive) return;
+      inviteMergePromptActive = false;
+      createPeerInvite({ skipMergeCheck: true }).catch(error => updatePeerStatus(`Could not create the invite: ${error.message}`));
+    });
     el('confirmMergeOffline').addEventListener('click', mergeOfflineDocument);
     el('applyOfflineMerge').addEventListener('click', applyOfflineMergeReview);
     el('mergeConflictList').addEventListener('click', handleMergeConflictChoice);
     el('closeMergeReview').addEventListener('click', () => el('mergeReviewDialog').close());
+    el('mergeReviewDialog').addEventListener('close', () => {
+      if (!continueInviteAfterMergeReview) return;
+      continueInviteAfterMergeReview = false;
+      pendingOfflineMerge = null;
+      createPeerInvite({ skipMergeCheck: true }).catch(error => updatePeerStatus(`Could not create the invite: ${error.message}`));
+    });
     el('closeVersionDiff').addEventListener('click', () => el('versionDiffDialog').close());
     el('joinInviteLink').addEventListener('click', joinFromInviteLink);
     el('requestOfflineCopy').addEventListener('click', requestOfflineCopyApproval);
     el('offlineCopyRequestList').addEventListener('click', handleOfflineCopyApproval);
+    el('recentContactsList').addEventListener('click', handleRecentContactAction);
     document.addEventListener('click', event => {
       const menu = document.querySelector('.document-more-menu');
       if (menu?.open && !menu.contains(event.target)) menu.open = false;
@@ -157,7 +235,10 @@ async function initialize() {
     hasLocalVault = Boolean(vaultMeta);
     el('vaultConfirmWrap').hidden = Boolean(vaultMeta);
     el('vaultPassword').autocomplete = vaultMeta ? 'current-password' : 'new-password';
+    el('vaultUsername').value = vaultMeta?.username || '';
     el('vaultSubmit').textContent = vaultMeta ? 'Unlock documents' : 'Create encrypted vault';
+    el('startNewVault').hidden = !vaultMeta || Boolean(pendingPeerInvite);
+    el('startNewVaultHint').hidden = !vaultMeta || Boolean(pendingPeerInvite);
     el('vaultHeading').textContent = vaultMeta ? 'Unlock local documents' : 'Create a local document vault';
     el('vaultDescription').textContent = pendingPeerInvite
       ? 'This invitation can be joined as a temporary guest. No long-term encrypted storage is needed; only the document owner keeps the saved copy.'
@@ -260,6 +341,10 @@ function openDatabase() {
       const database = request.result;
       if (!database.objectStoreNames.contains('documents')) database.createObjectStore('documents', { keyPath: 'id' });
       if (!database.objectStoreNames.contains('meta')) database.createObjectStore('meta', { keyPath: 'key' });
+      const filePieces = database.objectStoreNames.contains('document-file-pieces')
+        ? request.transaction.objectStore('document-file-pieces')
+        : database.createObjectStore('document-file-pieces', { keyPath: 'id' });
+      if (!filePieces.indexNames.contains('fileId')) filePieces.createIndex('fileId', 'fileId', { unique: false });
     };
     request.onsuccess = () => resolve(request.result);
     request.onblocked = () => reject(new Error('INDEXEDDB_BLOCKED: Close other MyPlan tabs, then reload this page.'));
@@ -282,6 +367,31 @@ const getStoredDocument = id => storeRequest('documents', 'readonly', store => s
 const putStoredDocument = value => storeRequest('documents', 'readwrite', store => store.put(value));
 const getAllStoredDocuments = () => storeRequest('documents', 'readonly', store => store.getAll());
 
+async function startNewLocalVault() {
+  if (!hasLocalVault) return;
+  const confirmed = confirm('This permanently deletes every encrypted document, saved file piece, and vault credential in this browser. There is no password recovery. Download an encrypted backup first if you may want these files later. Start a new empty vault?');
+  if (!confirmed) return;
+  try {
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction(['documents', 'meta', 'document-file-pieces'], 'readwrite');
+      transaction.objectStore('documents').clear();
+      transaction.objectStore('meta').clear();
+      transaction.objectStore('document-file-pieces').clear();
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error('Could not clear local vault data.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Could not clear local vault data.'));
+    });
+    hasLocalVault = false; vaultKey = null; cachedDocs.clear(); unreadableDocCount = 0;
+    el('vaultForm').reset(); el('vaultUsername').value = ''; el('vaultPassword').autocomplete = 'new-password';
+    el('vaultHeading').textContent = 'Create a local document vault';
+    el('vaultDescription').textContent = 'Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.';
+    el('vaultSubmit').textContent = 'Create encrypted vault';
+    el('vaultConfirmWrap').hidden = false;
+    el('startNewVault').hidden = true; el('startNewVaultHint').hidden = true;
+    el('vaultError').hidden = true;
+  } catch (error) { showVaultError(`Could not create a new local vault: ${error.message}`); }
+}
+
 async function deriveVaultKey(passphrase, salt) {
   const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
@@ -291,6 +401,187 @@ async function deriveVaultKey(passphrase, salt) {
     false,
     ['encrypt', 'decrypt']
   );
+}
+
+async function getDocumentSigningIdentity() {
+  if (isSessionHost && activeRoom && activeConnectionReceipt) {
+    const privateKey = hostApprovalPrivateKeys.get(activeRoom);
+    if (privateKey) return { privateKey, publicKey: activeConnectionReceipt.invite.approvalPublicKey };
+  }
+  if (isCollaboratorSession) {
+    if (!sessionSigningIdentity) {
+      if (activeDoc.localSessionIdentity?.privateKey) {
+        sessionSigningIdentity = {
+          privateKey: await crypto.subtle.importKey('jwk', activeDoc.localSessionIdentity.privateKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']),
+          publicKey: activeDoc.localSessionIdentity.publicKey
+        };
+      } else {
+        const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+        sessionSigningIdentity = { privateKey: pair.privateKey, publicKey: await crypto.subtle.exportKey('jwk', pair.publicKey) };
+        activeDoc.localSessionIdentity = { privateKey: await crypto.subtle.exportKey('jwk', pair.privateKey), publicKey: sessionSigningIdentity.publicKey, name: activeSessionName, role: collaboratorRole };
+      }
+    }
+    if (!activeDoc.localSessionIdentity && sessionSigningIdentity.privateKey.extractable) {
+      activeDoc.localSessionIdentity = { privateKey: await crypto.subtle.exportKey('jwk', sessionSigningIdentity.privateKey), publicKey: sessionSigningIdentity.publicKey, name: activeSessionName, role: collaboratorRole };
+    }
+    return sessionSigningIdentity;
+  }
+  if (activeDoc.localSessionIdentity?.privateKey) {
+    return {
+      privateKey: await crypto.subtle.importKey('jwk', activeDoc.localSessionIdentity.privateKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']),
+      publicKey: activeDoc.localSessionIdentity.publicKey
+    };
+  }
+  if (activeDoc.signingIdentity?.privateKey && activeDoc.signingIdentity?.publicKey) {
+    const privateKey = await crypto.subtle.importKey('jwk', activeDoc.signingIdentity.privateKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    return { privateKey, publicKey: activeDoc.signingIdentity.publicKey };
+  }
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  activeDoc.signingIdentity = { privateKey: await crypto.subtle.exportKey('jwk', pair.privateKey), publicKey: await crypto.subtle.exportKey('jwk', pair.publicKey) };
+  return { privateKey: pair.privateKey, publicKey: activeDoc.signingIdentity.publicKey };
+}
+
+const canonicalJson = value => JSON.stringify(value);
+async function sha256Hex(value) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  return [...digest].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function signCurrentDocumentState() {
+  if (!activeDoc) return;
+  if (isCollaboratorSession && !roomSynced) return alert('Wait until the shared document has synchronized before signing its state.');
+  storeCurrentChapterText();
+  const state = { title: el('documentTitle').value.trim() || 'Untitled document', markdown: composeDocumentMarkdown(activeDoc) };
+  const documentId = sharedMeta?.get('document-id') || activeDoc.sharedDocumentId || activeDoc.id;
+  const stateHash = await sha256Hex(canonicalJson({ documentId, ...state }));
+  const previousProof = [...(activeDoc.evidence || [])].reverse().find(item => item.format === 'myplan-document-state-proof');
+  if (previousProof && previousProof.stateHash !== stateHash && pendingProofReviewHash !== stateHash) {
+    pendingProofReviewHash = stateHash;
+    showVersionDiff(previousProof.markdown, state.markdown, 'Review changes since the last imported signed state');
+    alert('Review the diff, close it, then select Sign current state again to sign this exact version.');
+    return;
+  }
+  pendingProofReviewHash = null;
+  const signer = await getDocumentSigningIdentity();
+  const receipt = activeConnectionReceipt || activeDoc.connectionReceipts?.at(-1) || null;
+  const proofRole = isSessionHost ? 'host' : isCollaboratorSession ? collaboratorRole : activeDoc.localSessionIdentity?.role || 'owner';
+  const signerName = isSessionHost ? receipt?.invite.hostName : isCollaboratorSession ? activeSessionName : activeDoc.localSessionIdentity?.name || 'Owner';
+  const priorProof = [...(activeDoc.evidence || [])].reverse().find(item => item.format === 'myplan-document-state-proof') || null;
+  const statement = { format: 'myplan-document-state-proof', version: 1, documentId, sessionRoom: activeRoom || receipt?.invite.room || null, role: proofRole, signerName, connectionReceipt: receipt, priorProof, stateHash, title: state.title, markdown: state.markdown, signedAt: new Date().toISOString(), publicKey: signer.publicKey };
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, new TextEncoder().encode(canonicalJson(statement))));
+  downloadBlob(new Blob([JSON.stringify({ ...statement, signature: toBase64(signature) }, null, 2)], { type: 'application/json' }), `myplan-state-proof-${stateHash.slice(0, 12)}.json`);
+}
+
+async function validateDocumentProof(proof, depth = 0) {
+  if (depth > 50) throw new Error('Proof chain is too deep to verify.');
+  if (proof.format !== 'myplan-document-state-proof' || proof.version !== 1 || !proof.publicKey || !proof.signature) throw new Error('Unsupported or incomplete proof file.');
+  const statement = { format: proof.format, version: proof.version, documentId: proof.documentId, sessionRoom: proof.sessionRoom || null, role: proof.role || 'owner', signerName: proof.signerName, connectionReceipt: proof.connectionReceipt || null, ...(Object.hasOwn(proof, 'priorProof') ? { priorProof: proof.priorProof || null } : {}), stateHash: proof.stateHash, title: proof.title, markdown: proof.markdown, signedAt: proof.signedAt, publicKey: proof.publicKey };
+  if (await sha256Hex(canonicalJson({ documentId: proof.documentId, title: proof.title, markdown: proof.markdown })) !== proof.stateHash) throw new Error('The document content does not match the signed digest.');
+  const key = await crypto.subtle.importKey('jwk', proof.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64(proof.signature), new TextEncoder().encode(canonicalJson(statement)))) throw new Error('The proof signature is invalid.');
+  if (proof.connectionReceipt) await verifyConnectionReceipt(proof.connectionReceipt, proof.publicKey, proof.signerName, proof.role);
+  if (statement.priorProof) {
+    await validateDocumentProof(statement.priorProof, depth + 1);
+    if (statement.priorProof.documentId !== proof.documentId) throw new Error('Prior proof belongs to a different document.');
+  }
+  return true;
+}
+
+async function importDocumentProofFile(event) {
+  const file = event.target.files?.[0]; event.target.value = '';
+  if (!file || !activeDoc) return;
+  if (file.size > 25 * 1024 * 1024) return alert('Proof file is larger than the 25 MB limit.');
+  try {
+    const proof = JSON.parse(await file.text());
+    if (proof.format === 'myplan-non-endorsement') await validateNonEndorsement(proof);
+    else await validateDocumentProof(proof);
+    const documentId = sharedMeta?.get('document-id') || activeDoc.sharedDocumentId || activeDoc.id;
+    if (proof.documentId !== documentId) throw new Error('This proof belongs to a different document.');
+    activeDoc.evidence ||= [];
+    if (activeDoc.evidence.some(item => item.signature === proof.signature)) return alert('This proof is already in the document evidence.');
+    activeDoc.evidence.push(proof);
+    await saveDocument(); renderDocumentEvidence();
+    if (proof.format === 'myplan-non-endorsement') alert(`Imported ${proof.signerName || 'participant'}’s signed non-endorsement statement. This verifies the statement and key, not the truth of the claim that no signature exists.`);
+    else {
+      const prior = activeDoc.evidence.filter(item => item.format === 'myplan-document-state-proof' && item.signature !== proof.signature).at(-1);
+      storeCurrentChapterText();
+      const current = composeDocumentMarkdown(activeDoc);
+      if (current !== proof.markdown && confirm(`Verified proof from ${proof.signerName || 'participant'}. Replace this document's current text with the signed state?`)) {
+        showVersionDiff(current, proof.markdown, 'Imported signed state changes');
+        activeDoc.title = proof.title; el('documentTitle').value = proof.title;
+        applyChapterSnapshot([{ id: crypto.randomUUID(), title: 'Imported signed state', markdown: proof.markdown }]);
+        await saveDocument();
+      } else if (prior) showVersionDiff(prior.markdown, proof.markdown, 'Imported signed state changes');
+      else alert(`Imported and verified ${proof.signerName || 'participant'}’s signed state.`);
+    }
+  } catch (error) { alert(`Could not import proof: ${error.message}`); }
+}
+
+function renderDocumentEvidence() {
+  const list = el('documentEvidenceList');
+  if (!list) return;
+  list.replaceChildren();
+  (activeDoc?.evidence || []).forEach(proof => {
+    const row = document.createElement('article'); row.className = 'collaboration-message';
+    const label = document.createElement('small'); label.textContent = `${proof.signerName || 'Unknown signer'} · ${proof.signedAt} · ${proof.format === 'myplan-non-endorsement' ? 'non-endorsement statement' : proof.role || 'owner'}`;
+    const digest = document.createElement('p'); digest.textContent = proof.stateHash;
+    row.append(label, digest); list.append(row);
+  });
+}
+
+async function exportNonEndorsement() {
+  const proof = [...(activeDoc?.evidence || [])].reverse().find(item => item.format === 'myplan-document-state-proof');
+  if (!proof) return alert('Import the completed signed document proof first.');
+  await validateDocumentProof(proof);
+  const signer = await getDocumentSigningIdentity();
+  const statement = { format: 'myplan-non-endorsement', version: 1, documentId: proof.documentId, stateHash: proof.stateHash, reviewedSignature: proof.signature, claim: 'This key does not endorse the referenced state and did not sign the included proof.', signerName: isCollaboratorSession ? activeSessionName : activeDoc.localSessionIdentity?.name || 'Owner', connectionReceipt: activeConnectionReceipt || activeDoc.connectionReceipts?.at(-1) || null, signedAt: new Date().toISOString(), publicKey: signer.publicKey };
+  const signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, new TextEncoder().encode(canonicalJson(statement)))));
+  downloadBlob(new Blob([JSON.stringify({ ...statement, signature }, null, 2)], { type: 'application/json' }), `myplan-non-endorsement-${proof.stateHash.slice(0, 12)}.json`);
+}
+
+async function validateNonEndorsement(item) {
+  const { signature, ...statement } = item;
+  if (item.version !== 1 || !item.documentId || !item.stateHash || !item.reviewedSignature || !item.publicKey || !signature) throw new Error('Incomplete non-endorsement statement.');
+  const hasReferencedProof = activeDoc?.evidence?.some(proof => proof.format === 'myplan-document-state-proof' && proof.signature === item.reviewedSignature && proof.stateHash === item.stateHash);
+  if (!hasReferencedProof) throw new Error('Import the referenced signed document proof before its non-endorsement statement.');
+  const key = await crypto.subtle.importKey('jwk', item.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64(signature), new TextEncoder().encode(canonicalJson(statement)))) throw new Error('Non-endorsement signature is invalid.');
+  if (item.connectionReceipt) await verifyConnectionReceipt(item.connectionReceipt, item.publicKey, item.signerName, item.connectionReceipt.reply?.signerPublicKey === item.publicKey ? item.connectionReceipt.reply.signerName === item.signerName ? item.connectionReceipt.invite.role : '' : 'host');
+}
+
+async function verifyDocumentProofFile(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const proof = JSON.parse(await file.text());
+    if (proof.format === 'myplan-non-endorsement') {
+      await validateNonEndorsement(proof);
+      alert(`Valid signed non-endorsement statement from ${proof.signerName || 'participant'}. It verifies the claim and key, not whether an undisclosed signature exists.`);
+      return;
+    }
+    await validateDocumentProof(proof);
+    alert(`Valid signed document state from ${proof.signedAt}. Digest: ${proof.stateHash}`);
+  } catch (error) { alert(`Proof verification failed: ${error.message}`); }
+}
+
+async function verifyCommitChain() {
+  const versions = activeDoc?.versions || [];
+  const indexed = new Map(versions.map(version => [version.id, version]));
+  let checked = 0;
+  for (const version of versions) {
+    if (!version.commitHash || !version.signature || !version.signerPublicKey) continue;
+    const parent = version.parentId ? indexed.get(version.parentId) : null;
+    if (version.parentId && !parent) throw new Error(`Commit ${version.id} refers to a missing parent.`);
+    if (parent?.commitHash && version.parentHash !== parent.commitHash) throw new Error(`Commit ${version.id} has a broken parent link.`);
+    const body = { id: version.id, parentId: version.parentId, parentHash: version.parentHash || null, branch: version.branch, at: version.at, title: version.title, markdown: version.markdown, note: version.note || '' };
+    if (await sha256Hex(canonicalJson(body)) !== version.commitHash) throw new Error(`Commit ${version.id} content or hash was changed.`);
+    const key = await crypto.subtle.importKey('jwk', version.signerPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64(version.signature), new TextEncoder().encode(version.commitHash))) throw new Error(`Commit ${version.id} signature is invalid.`);
+    checked += 1;
+  }
+  if (!checked) return alert('No signed commits were found. Existing older commits are not retroactively signed.');
+  alert(`Verified ${checked} signed commit${checked === 1 ? '' : 's'}. Older unsigned history, if any, is outside this cryptographic chain.`);
 }
 
 async function encryptPayload(value, id) {
@@ -323,8 +614,10 @@ async function handleVaultSubmit(event) {
   error.hidden = true;
   try {
     assertVaultPlatform();
+    const username = el('vaultUsername').value.trim();
     const passphrase = el('vaultPassword').value;
     const existing = await getMeta('vault');
+    if (!username || username.length > 80) return showVaultError('Enter a vault username of 1 to 80 characters.');
     if (!existing) {
       if (!passphrase) return showVaultError('Enter a passphrase to protect this vault.');
       if (passphrase !== el('vaultPasswordConfirm').value) return showVaultError('The passphrases do not match.');
@@ -332,7 +625,7 @@ async function handleVaultSubmit(event) {
         const salt = crypto.getRandomValues(new Uint8Array(16));
         vaultKey = await deriveVaultKey(passphrase, salt);
         const marker = await encryptPayload({ check: 'myplan-local-document-vault-v1' }, 'vault-check');
-        await putMeta({ key: 'vault', salt: toBase64(salt), ...marker });
+        await putMeta({ key: 'vault', username, salt: toBase64(salt), ...marker });
         hasLocalVault = true;
       } catch (error) {
         vaultKey = null;
@@ -340,9 +633,13 @@ async function handleVaultSubmit(event) {
       }
     } else {
       try {
+      if (existing.username && existing.username.toLocaleLowerCase() !== username.toLocaleLowerCase()) {
+        return showVaultError('That username does not match the local vault on this device.');
+      }
       vaultKey = await deriveVaultKey(passphrase, fromBase64(existing.salt));
       const check = await decryptPayload({ id: 'vault-check', iv: existing.iv, ciphertext: existing.ciphertext });
       if (check.check !== 'myplan-local-document-vault-v1') throw new Error('Incorrect passphrase.');
+      if (!existing.username) await putMeta({ ...existing, username });
       } catch (error) {
         vaultKey = null;
         return showVaultError(describeVaultError(error, 'unlock'));
@@ -350,6 +647,7 @@ async function handleVaultSubmit(event) {
     }
     el('vaultPassword').value = '';
     el('vaultPasswordConfirm').value = '';
+    el('vaultUsername').value = '';
     el('vaultGate').hidden = true;
     el('documentsApp').hidden = false;
     el('documentStatus').textContent = 'Encrypted local vault unlocked';
@@ -388,7 +686,7 @@ async function lockVault() {
   if (activeDoc) await saveDocument();
   await stopCollaboration();
   if (ydoc) ydoc.destroy();
-  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null;
+  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null; sharedChapterTexts = null; sharedParticipants = null; sharedFiles = null; sharedCallStates = null;
   activeDoc = null; cachedDocs.clear(); vaultKey = null; guestSession = false;
   isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; hostSeen = false; hostPeerId = null; collaboratorSessionEnded = false;
   el('documentsApp').hidden = true; el('vaultGate').hidden = false;
@@ -403,6 +701,8 @@ async function lockVault() {
     : 'Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.';
   el('vaultConfirmWrap').hidden = hasLocalVault;
   el('vaultPassword').autocomplete = hasLocalVault ? 'current-password' : 'new-password';
+  el('startNewVault').hidden = !hasLocalVault;
+  el('startNewVaultHint').hidden = !hasLocalVault;
   el('activeDocument').hidden = true; el('emptyDocumentState').hidden = false;
   el('sessionClosedState').hidden = true; el('sessionConnectionNotice').hidden = true;
   el('vaultPassword').value = ''; el('vaultPasswordConfirm').value = '';
@@ -447,7 +747,63 @@ function showLibraryNotice(message) {
 
 function showCollaborationDialog() {
   const dialog = el('collaborationDialog');
+  renderRecentContacts();
   if (dialog && !dialog.open) dialog.showModal();
+}
+
+function renderRecentContacts() {
+  const list = el('recentContactsList');
+  if (!list) return;
+  list.replaceChildren();
+  const contacts = [...(activeDoc?.recentContacts || [])].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  if (!contacts.length) { list.textContent = 'No saved collaborator codes for this document yet.'; return; }
+  for (const contact of contacts) {
+    const row = document.createElement('div'); row.className = 'recent-contact-row';
+    const name = document.createElement('strong'); name.className = 'recent-contact-name'; name.textContent = `${contact.name || 'Collaborator'} · ${contact.role || 'edit'}`;
+    const actions = document.createElement('div'); actions.className = 'recent-contact-actions';
+    for (const [action, label] of [['invite', 'Copy invite'], ['reply', 'Copy reply'], ['fresh-invite', 'New invite'], ['remove', 'Remove']]) {
+      if (action === 'fresh-invite' && !isSessionHost) continue;
+      const button = document.createElement('button'); button.type = 'button'; button.className = action === 'remove' ? 'btn-danger' : 'btn-secondary'; button.dataset.contactRoom = contact.room; button.dataset.contactAction = action; button.textContent = label;
+      actions.append(button);
+    }
+    row.append(name, actions); list.append(row);
+  }
+}
+
+async function rememberRecentContact(receipt) {
+  if (!activeDoc || !vaultKey || (isCollaboratorSession && !offlineCopyApproved) || !receipt?.invite?.room || !receipt.reply) return;
+  activeDoc.recentContacts ||= [];
+  const name = isSessionHost ? receipt.reply.signerName : receipt.invite.hostName;
+  const role = isSessionHost ? receipt.invite.role : 'host';
+  activeDoc.recentContacts = [
+    ...activeDoc.recentContacts.filter(contact => contact.room !== receipt.invite.room),
+    { room: receipt.invite.room, name: String(name || 'Collaborator').slice(0, 80), role, invite: receipt.invite, reply: receipt.reply, updatedAt: Date.now() }
+  ].slice(-50);
+  await saveDocument(); renderRecentContacts();
+}
+
+async function handleRecentContactAction(event) {
+  const button = event.target.closest('[data-contact-action]');
+  if (!button || !activeDoc) return;
+  const contact = (activeDoc.recentContacts || []).find(item => item.room === button.dataset.contactRoom);
+  if (!contact) return;
+  if (button.dataset.contactAction === 'remove') {
+    activeDoc.recentContacts = activeDoc.recentContacts.filter(item => item.room !== contact.room);
+    await saveDocument(); renderRecentContacts(); return;
+  }
+  if (button.dataset.contactAction === 'fresh-invite') {
+    if (!isSessionHost) return;
+    el('inviteRole').value = ['view', 'comment', 'edit'].includes(contact.role) ? contact.role : 'view';
+    el('collaborationHostName').value ||= activeDoc.title || 'Document host';
+    await createPeerInvite(); return;
+  }
+  const code = button.dataset.contactAction === 'invite' ? encodeCode(contact.invite) : encodeCode(contact.reply);
+  const text = button.dataset.contactAction === 'invite'
+    ? `${location.origin}/documents.html?invite=${encodeURIComponent(code)}`
+    : code;
+  const label = button.dataset.contactAction === 'invite' ? 'Invite link' : 'Reply code';
+  try { await navigator.clipboard.writeText(text); el('peerStatus').textContent = `${label} copied. If the room ended, ask the collaborator to use a fresh invite.`; }
+  catch { prompt(`Copy ${label.toLowerCase()}:`, text); }
 }
 
 function toggleLibrary() {
@@ -561,7 +917,7 @@ async function persistOfflineCopy() {
   offlineCopySaved = true;
   activeDoc.offlineCopyApproved = true;
   activeDoc.offlineCopySaved = true;
-  try { await saveDocument(); }
+  try { await rememberRecentContact(activeConnectionReceipt); await saveDocument(); }
   catch (error) {
     offlineCopySaved = false;
     activeDoc.offlineCopySaved = false;
@@ -667,6 +1023,24 @@ function renderCollaborationRoleControls() {
   el('copyReply').hidden = host;
   el('exportMarkdown').hidden = collaborator && !offlineCopyApproved;
   el('deleteDocument').hidden = collaborator;
+  el('finishCollaboration').hidden = !host;
+  el('saveCheckpoint').hidden = collaborator;
+  el('createBranch').hidden = collaborator;
+  el('mergeBranch').hidden = collaborator;
+}
+
+function applyCollaboratorRole() {
+  const readOnly = isCollaboratorSession && collaboratorRole === 'view';
+  const commenter = isCollaboratorSession && collaboratorRole === 'comment';
+  el('documentTitle').readOnly = readOnly || commenter;
+  el('visualEditor').contentEditable = String(!readOnly && !commenter);
+  el('markdownSource').readOnly = readOnly || commenter;
+  el('documentFormattingToolbar').hidden = readOnly || commenter || editorMode !== 'document';
+  el('showMarkdownSource').hidden = readOnly || commenter;
+  el('sharedRoleNotice').hidden = !readOnly && !commenter;
+  el('sharedRoleNotice').textContent = readOnly
+    ? 'You have view access. Editing is disabled for this session.'
+    : commenter ? 'You have comment access. Document editing is disabled for this session.' : '';
 }
 
 async function verifyOfflineCopyApproval(request) {
@@ -695,36 +1069,64 @@ async function handleOfflineCopyApproval(event) {
   if (approved) updatePeerStatus('Offline copy approved and signed for this collaborator.');
 }
 
-async function showOfflineMergeChoices() {
+async function showOfflineMergeChoices(choices = null) {
   await refreshLibrary();
-  const choices = [...cachedDocs.entries()].filter(([id, doc]) => id !== activeDoc?.id && typeof doc.forkBaseMarkdown === 'string');
+  choices ||= [...cachedDocs.entries()].filter(([id, doc]) => id !== activeDoc?.id && doc.sharedDocumentId === activeDoc?.id && typeof doc.forkBaseMarkdown === 'string');
   const select = el('localMergeSelect');
   select.replaceChildren(...choices.map(([id, doc]) => new Option(doc.title || 'Offline copy', id)));
   el('mergeOfflineNotice').textContent = choices.length
     ? 'The selected copy is merged against the shared version it was originally copied from.'
     : 'No saved offline copies with a merge base were found in this vault.';
   el('confirmMergeOffline').disabled = !choices.length;
+  el('closeMergeOffline').textContent = inviteMergePromptActive ? 'Skip merge and continue' : 'Cancel';
   el('mergeOfflineDialog').showModal();
 }
 
 async function mergeOfflineDocument() {
   const local = cachedDocs.get(el('localMergeSelect').value);
   if (!local || !activeDoc) return;
-  const shared = el('markdownSource').value;
-  const base = local.forkBaseMarkdown || '';
-  const offline = local.markdown || '';
+  storeCurrentChapterText();
+  const baseChapters = Array.isArray(local.forkBaseChapters) && local.forkBaseChapters.length
+    ? local.forkBaseChapters
+    : [{ id: local.chapters?.[0]?.id || activeDoc.chapters[0].id, title: activeDoc.chapters[0].title, markdown: local.forkBaseMarkdown || '' }];
+  const base = serializeChaptersForMerge(baseChapters);
+  const shared = serializeChaptersForMerge(activeDoc.chapters);
+  const offline = serializeChaptersForMerge(local.chapters?.length ? local.chapters : [{ id: baseChapters[0].id, title: local.title || 'Chapter 1', markdown: local.markdown || '' }]);
   const merged = mergeThreeWayText(base, shared, offline);
+  continueInviteAfterMergeReview = inviteMergePromptActive;
+  inviteMergePromptActive = false;
   el('mergeOfflineDialog').close();
   pendingOfflineMerge = {
     title: local.title || 'Offline copy',
     current: shared,
     base,
     offline,
+    chapterMerge: true,
     note: `Merge offline copy: ${local.title || 'Untitled document'}`,
     segments: splitMergeConflictMarkers(merged)
   };
   renderOfflineMergeReview();
   el('mergeReviewDialog').showModal();
+}
+
+function serializeChaptersForMerge(chapters) {
+  return chapters.map(chapter => `<!-- MYPLAN_CHAPTER:${chapter.id} -->\n${String(chapter.title || 'Untitled chapter').replace(/[\r\n]/g, ' ')}\n\n${chapter.markdown || ''}`).join('\n\n');
+}
+
+function parseChaptersFromMerge(text, previousChapters = []) {
+  const marker = /<!-- MYPLAN_CHAPTER:([A-Za-z0-9-]{1,100}) -->\n/g;
+  const matches = [...text.matchAll(marker)];
+  if (!matches.length || matches.length > 200) return [];
+  const previous = new Map(previousChapters.map(chapter => [chapter.id, chapter]));
+  return matches.map((match, index) => {
+    const start = match.index + match[0].length;
+    const end = index + 1 < matches.length ? matches[index + 1].index : text.length;
+    const chunk = text.slice(start, end).replace(/^\s*\n/, '').replace(/\n+$/, '');
+    const lineBreak = chunk.indexOf('\n');
+    const title = (lineBreak < 0 ? chunk : chunk.slice(0, lineBreak)).trim() || previous.get(match[1])?.title || 'Untitled chapter';
+    const markdown = lineBreak < 0 ? '' : chunk.slice(lineBreak + 1).replace(/^\n/, '');
+    return { id: match[1], title: title.slice(0, 160), markdown };
+  });
 }
 
 function splitMergeConflictMarkers(markdown) {
@@ -811,7 +1213,8 @@ function refreshOfflineMergePreview() {
 
 async function applyOfflineMergeReview() {
   if (!pendingOfflineMerge || el('applyOfflineMerge').disabled) return;
-  const liveCurrent = el('markdownSource').value;
+  if (pendingOfflineMerge.chapterMerge) storeCurrentChapterText();
+  const liveCurrent = pendingOfflineMerge.chapterMerge ? serializeChaptersForMerge(activeDoc.chapters) : el('markdownSource').value;
   if (liveCurrent !== pendingOfflineMerge.current) {
     pendingOfflineMerge.current = liveCurrent;
     pendingOfflineMerge.segments = splitMergeConflictMarkers(mergeThreeWayText(pendingOfflineMerge.base, liveCurrent, pendingOfflineMerge.offline));
@@ -820,13 +1223,19 @@ async function applyOfflineMergeReview() {
     return;
   }
   const merged = composeOfflineMerge();
-  el('markdownSource').value = merged;
-  updateMarkdown();
+  if (pendingOfflineMerge.chapterMerge) {
+    const chapters = parseChaptersFromMerge(merged, activeDoc.chapters);
+    if (!chapters.length) { el('mergeReviewSummary').textContent = 'Could not read the merged chapter layout. The document was not changed.'; return; }
+    applyChapterSnapshot(chapters, activeDoc.activeChapterId);
+  } else { el('markdownSource').value = merged; updateMarkdown(); }
   el('versionNote').value = pendingOfflineMerge.note || `Merge offline copy: ${pendingOfflineMerge.title}`;
   await createCheckpoint();
+  const createInviteAfterMerge = continueInviteAfterMergeReview;
+  continueInviteAfterMergeReview = false;
   el('mergeReviewDialog').close();
   el('saveState').textContent = 'Offline copy merged';
   pendingOfflineMerge = null;
+  if (createInviteAfterMerge) createPeerInvite({ skipMergeCheck: true }).catch(error => updatePeerStatus(`Could not create the invite: ${error.message}`));
 }
 
 function resolveExistingMergeMarkers() {
@@ -844,13 +1253,179 @@ async function createDocument() {
   await stopCollaboration();
   isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
   const id = crypto.randomUUID();
-  activeDoc = { id, title: 'Untitled document', markdown: '', updatedAt: Date.now(), versions: [] };
+  activeDoc = { id, title: 'Untitled document', markdown: '', chapters: [{ id: crypto.randomUUID(), title: 'Chapter 1', markdown: '' }], pageSettings: defaultPageSettings(), updatedAt: Date.now(), versions: [] };
   normalizeBranches(activeDoc);
   cachedDocs.set(id, activeDoc);
   await attachEditor();
   closeMobileLibrary();
   if (guestSession) el('saveState').textContent = 'Temporary session · not saved on this device';
   await saveDocument();
+}
+
+function defaultPageSettings() {
+  return { paper: 'letter', orientation: 'portrait', margins: { top: 1, right: 1, bottom: 1, left: 1 }, fontSize: 11, lineSpacing: '1.15', pageNumbers: 'bottom-center', header: '', footer: '' };
+}
+
+function normalizeDocumentStructure(doc) {
+  if (!Array.isArray(doc.chapters) || !doc.chapters.length) {
+    doc.chapters = [{ id: crypto.randomUUID(), title: 'Chapter 1', markdown: typeof doc.markdown === 'string' ? doc.markdown : '' }];
+  }
+  doc.chapters = doc.chapters.filter(chapter => chapter && typeof chapter === 'object').slice(0, 200).map((chapter, index) => ({
+    id: typeof chapter.id === 'string' && chapter.id ? chapter.id : crypto.randomUUID(),
+    title: String(chapter.title || `Chapter ${index + 1}`).slice(0, 160),
+    markdown: typeof chapter.markdown === 'string' ? chapter.markdown : ''
+  }));
+  if (!doc.chapters.length) doc.chapters = [{ id: crypto.randomUUID(), title: 'Chapter 1', markdown: '' }];
+  if (!doc.chapters.some(chapter => chapter.id === doc.activeChapterId)) doc.activeChapterId = doc.chapters[0].id;
+  const defaults = defaultPageSettings();
+  const current = doc.pageSettings && typeof doc.pageSettings === 'object' ? doc.pageSettings : {};
+  doc.pageSettings = { ...defaults, ...current, margins: { ...defaults.margins, ...(current.margins || {}) } };
+  if (!['letter', 'a4', 'legal', 'a5'].includes(doc.pageSettings.paper)) doc.pageSettings.paper = 'letter';
+  if (!['portrait', 'landscape'].includes(doc.pageSettings.orientation)) doc.pageSettings.orientation = 'portrait';
+  for (const edge of ['top', 'right', 'bottom', 'left']) doc.pageSettings.margins[edge] = Math.min(3, Math.max(0, Number(doc.pageSettings.margins[edge]) || 0));
+  doc.pageSettings.fontSize = Math.min(24, Math.max(8, Number(doc.pageSettings.fontSize) || defaults.fontSize));
+  if (!['1', '1.15', '1.5', '2'].includes(String(doc.pageSettings.lineSpacing))) doc.pageSettings.lineSpacing = defaults.lineSpacing;
+  if (!['none', 'bottom-center', 'bottom-right'].includes(doc.pageSettings.pageNumbers)) doc.pageSettings.pageNumbers = defaults.pageNumbers;
+  doc.markdown = composeDocumentMarkdown(doc);
+}
+
+function composeDocumentMarkdown(doc = activeDoc) {
+  if (!doc?.chapters?.length) return doc?.markdown || '';
+  if (doc.chapters.length === 1) return doc.chapters[0].markdown || '';
+  return doc.chapters.map(chapter => `# ${chapter.title}\n\n${chapter.markdown || ''}`).join('\n\n---\n\n');
+}
+
+function currentChapter() {
+  return activeDoc?.chapters?.find(chapter => chapter.id === activeDoc.activeChapterId) || activeDoc?.chapters?.[0];
+}
+
+function storeCurrentChapterText() {
+  if (!activeDoc) return;
+  const chapter = currentChapter();
+  if (chapter) chapter.markdown = el('markdownSource').value;
+  activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+}
+
+function renderChapterTabs() {
+  const nav = el('chapterTabs');
+  if (!nav || !activeDoc) return;
+  nav.replaceChildren();
+  for (const chapter of activeDoc.chapters) {
+    const tab = document.createElement('button');
+    tab.type = 'button'; tab.className = 'chapter-tab'; tab.dataset.chapterId = chapter.id;
+    tab.setAttribute('role', 'tab'); tab.setAttribute('aria-selected', String(chapter.id === activeDoc.activeChapterId));
+    tab.title = chapter.title; tab.textContent = chapter.title;
+    if (chapter.id === activeDoc.activeChapterId) tab.classList.add('active');
+    tab.addEventListener('dblclick', () => { if (!isCollaboratorSession || collaboratorRole === 'edit') renameChapter(chapter.id); });
+    if (activeDoc.chapters.length > 1 && !(isCollaboratorSession && collaboratorRole !== 'edit')) {
+      const close = document.createElement('span'); close.className = 'chapter-tab-close'; close.setAttribute('aria-hidden', 'true'); close.textContent = '×'; tab.append(close);
+    }
+    nav.append(tab);
+  }
+  const add = document.createElement('button');
+  add.type = 'button'; add.className = 'chapter-add'; add.textContent = '+ Chapter'; add.dataset.addChapter = 'true';
+  add.disabled = activeDoc.chapters.length >= 200 || (isCollaboratorSession && collaboratorRole !== 'edit');
+  nav.append(add);
+}
+
+async function handleChapterTabClick(event) {
+  const add = event.target.closest('[data-add-chapter]');
+  if (add) return addChapter();
+  const tab = event.target.closest('[data-chapter-id]');
+  if (!tab) return;
+  if (event.target.closest('.chapter-tab-close')) return removeChapter(tab.dataset.chapterId);
+  await switchChapter(tab.dataset.chapterId);
+}
+
+async function switchChapter(id) {
+  if (!activeDoc || id === activeDoc.activeChapterId) return;
+  storeCurrentChapterText();
+  activeDoc.activeChapterId = id;
+  const chapter = currentChapter();
+  if (!chapter) return;
+  if (sharedChapterTexts?.has(id)) ytext = sharedChapterTexts.get(id);
+  el('markdownSource').value = chapter.markdown || '';
+  renderVisualEditor(); renderChapterTabs(); refreshMergeMarkerButton();
+  activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+  scheduleSave();
+}
+
+async function addChapter() {
+  if (!activeDoc || activeDoc.chapters.length >= 200 || (isCollaboratorSession && collaboratorRole !== 'edit')) return;
+  const chapter = { id: crypto.randomUUID(), title: `Chapter ${activeDoc.chapters.length + 1}`, markdown: '' };
+  storeCurrentChapterText(); activeDoc.chapters.push(chapter);
+  if (sharedMeta) publishChapterList();
+  if (sharedChapterTexts && !sharedChapterTexts.has(chapter.id)) sharedChapterTexts.set(chapter.id, new Y.Text());
+  activeDoc.activeChapterId = chapter.id;
+  if (sharedChapterTexts?.has(chapter.id)) ytext = sharedChapterTexts.get(chapter.id);
+  el('markdownSource').value = ''; renderVisualEditor(); renderChapterTabs(); scheduleSave();
+}
+
+function renameChapter(id) {
+  if (isCollaboratorSession && collaboratorRole !== 'edit') return;
+  const chapter = activeDoc?.chapters.find(item => item.id === id);
+  if (!chapter) return;
+  const title = prompt('Chapter name', chapter.title)?.trim();
+  if (!title) return;
+  chapter.title = title.slice(0, 160); publishChapterList(); activeDoc.markdown = composeDocumentMarkdown(activeDoc); renderChapterTabs(); scheduleSave();
+}
+
+function removeChapter(id) {
+  if (!activeDoc || activeDoc.chapters.length <= 1 || (isCollaboratorSession && collaboratorRole !== 'edit')) return;
+  const chapter = activeDoc.chapters.find(item => item.id === id);
+  if (!chapter || !confirm(`Delete “${chapter.title}” and all of its text?`)) return;
+  activeDoc.chapters = activeDoc.chapters.filter(item => item.id !== id);
+  if (activeDoc.activeChapterId === id) activeDoc.activeChapterId = activeDoc.chapters[0].id;
+  publishChapterList();
+  sharedChapterTexts?.delete(id);
+  const next = currentChapter();
+  if (next) { if (sharedChapterTexts?.has(next.id)) ytext = sharedChapterTexts.get(next.id); el('markdownSource').value = next.markdown || ''; renderVisualEditor(); }
+  activeDoc.markdown = composeDocumentMarkdown(activeDoc); renderChapterTabs(); scheduleSave();
+}
+
+function publishChapterList() {
+  if (!sharedMeta || !activeDoc) return;
+  sharedMeta.set('chapter-list', JSON.stringify(activeDoc.chapters.map(({ id, title }) => ({ id, title }))));
+}
+
+function applyChapterSnapshot(chapters, activeChapterId = '') {
+  if (!activeDoc || !Array.isArray(chapters) || !chapters.length) return;
+  activeDoc.chapters = structuredClone(chapters);
+  activeDoc.activeChapterId = activeChapterId || activeDoc.chapters[0].id;
+  normalizeDocumentStructure(activeDoc);
+  publishChapterList();
+  if (sharedChapterTexts) {
+    const keep = new Set(activeDoc.chapters.map(chapter => chapter.id));
+    for (const [id] of sharedChapterTexts.entries()) if (!keep.has(id)) sharedChapterTexts.delete(id);
+    for (const chapter of activeDoc.chapters) {
+      let text = sharedChapterTexts.get(chapter.id);
+      if (!(text instanceof Y.Text)) { text = new Y.Text(); sharedChapterTexts.set(chapter.id, text); }
+      applyTextDifference(text, chapter.markdown || '');
+    }
+  }
+  ytext = sharedChapterTexts?.get(activeDoc.activeChapterId) || null;
+  const chapter = currentChapter();
+  el('markdownSource').value = chapter?.markdown || '';
+  renderVisualEditor(); renderChapterTabs();
+}
+
+function syncChapterListFromShared() {
+  if (!sharedMeta || !activeDoc) return;
+  const raw = sharedMeta.get('chapter-list');
+  if (typeof raw !== 'string') return;
+  try {
+    const definitions = JSON.parse(raw);
+    if (!Array.isArray(definitions) || !definitions.length) return;
+    const existing = new Map(activeDoc.chapters.map(chapter => [chapter.id, chapter]));
+    const seen = new Set();
+    activeDoc.chapters = definitions.slice(0, 200).filter(item => item && typeof item.id === 'string' && item.id.length <= 100 && !seen.has(item.id) && seen.add(item.id)).map(item => ({ id: item.id, title: String(item.title || 'Untitled chapter').slice(0, 160), markdown: existing.get(item.id)?.markdown || sharedChapterTexts?.get(item.id)?.toString() || '' }));
+    if (!activeDoc.chapters.some(chapter => chapter.id === activeDoc.activeChapterId)) activeDoc.activeChapterId = activeDoc.chapters[0].id;
+    if (sharedChapterTexts?.has(activeDoc.activeChapterId)) {
+      ytext = sharedChapterTexts.get(activeDoc.activeChapterId);
+      if (el('markdownSource').value !== ytext.toString()) { isApplyingRemoteText = true; el('markdownSource').value = ytext.toString(); isApplyingRemoteText = false; renderVisualEditor(); }
+    }
+    renderChapterTabs(); activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+  } catch { /* Ignore malformed collaborative chapter metadata. */ }
 }
 
 async function openDocumentFromList(event) {
@@ -872,6 +1447,7 @@ async function openDocumentFromList(event) {
 }
 
 async function attachEditor() {
+  decryptedChatMessages.clear();
   await ensureDocumentRuntime();
   el('emptyDocumentState').hidden = true;
   el('activeDocument').hidden = false;
@@ -884,44 +1460,76 @@ async function attachEditor() {
   el('exportMarkdown').hidden = isCollaboratorSession && !offlineCopyApproved;
   el('deleteDocument').hidden = isCollaboratorSession;
   renderCollaborationRoleControls();
+  applyCollaboratorRole();
   el('sessionClosedState').hidden = true;
   el('sessionConnectionNotice').hidden = true;
   const source = el('markdownSource');
-  source.value = activeDoc.markdown || '';
+  normalizeDocumentStructure(activeDoc);
+  source.value = currentChapter()?.markdown || '';
   renderVisualEditor();
   setEditorMode('document');
   if (ydoc) ydoc.destroy();
   ydoc = new Y.Doc();
-  ytext = ydoc.getText('markdown');
+  ytext = null;
   sharedVersions = ydoc.getArray('document-versions');
   sharedBranches = ydoc.getMap('document-branches');
   sharedMeta = ydoc.getMap('document-meta');
+  sharedChapterTexts = ydoc.getMap('document-chapter-texts');
   offlineRequests = ydoc.getMap('offline-copy-requests');
+  sharedChat = ydoc.getArray('document-chat');
+  sharedComments = ydoc.getArray('document-comments');
+  sharedParticipants = ydoc.getMap('document-direct-peer-roster');
+  sharedFiles = ydoc.getMap('document-shared-files');
+  sharedCallStates = ydoc.getMap('document-video-call-status');
+  sharedCallStates.observe(renderCallState);
+  sharedFiles.observe(() => { renderSharedFiles(); if ((isSessionHost || offlineCopySaved) && vaultKey) scheduleSave(); });
+  if (!isCollaboratorSession) {
+    if (!sharedChat.length && activeDoc.chat?.length) sharedChat.insert(0, activeDoc.chat);
+    if (!sharedComments.length && activeDoc.comments?.length) sharedComments.insert(0, activeDoc.comments);
+    if (!sharedFiles.size && Array.isArray(activeDoc.sharedFiles)) activeDoc.sharedFiles.forEach(([id, manifest]) => sharedFiles.set(id, manifest));
+  }
+  sharedChat.observe(renderCollaborationMessages);
+  sharedComments.observe(renderCollaborationMessages);
+  renderCollaborationMessages();
+  renderSharedFiles();
+  renderCallState();
   normalizeBranches(activeDoc);
   if (!sharedVersions.length && activeDoc.versions.length) sharedVersions.insert(0, activeDoc.versions);
   if (!sharedBranches.size) Object.entries(activeDoc.branches).forEach(([name, commitId]) => sharedBranches.set(name, commitId));
   if (!sharedMeta.has('title')) sharedMeta.set('title', activeDoc.title || 'Untitled document');
-  if (source.value) ytext.insert(0, source.value);
-  ytext.observe(() => {
-    const next = ytext.toString();
-    if (el('markdownSource').value !== next) {
-      isApplyingRemoteText = true;
-      el('markdownSource').value = next;
-      isApplyingRemoteText = false;
-      activeDoc.markdown = next;
-      if (!isApplyingVisualText) {
-        const caret = document.activeElement === el('visualEditor') ? getVisualCaretOffset() : null;
-        renderVisualEditor();
-        if (caret !== null) restoreVisualCaret(caret);
-      }
-      scheduleSave();
+  if (!sharedMeta.has('page-settings') && !isCollaboratorSession) sharedMeta.set('page-settings', JSON.stringify(activeDoc.pageSettings));
+  if (!isCollaboratorSession && !sharedMeta.has('document-id')) sharedMeta.set('document-id', activeDoc.id);
+  if (!isCollaboratorSession && !sharedMeta.has('chapter-list')) {
+    for (const chapter of activeDoc.chapters) {
+      const text = new Y.Text(); if (chapter.markdown) text.insert(0, chapter.markdown);
+      sharedChapterTexts.set(chapter.id, text);
     }
+    publishChapterList();
+  }
+  activeDoc.chapters.forEach(chapter => {
+    const text = sharedChapterTexts.get(chapter.id);
+    if (text instanceof Y.Text) chapter.markdown = text.toString();
   });
+  ytext = sharedChapterTexts.get(activeDoc.activeChapterId) || null;
+  attachChapterTextObservers();
+  sharedChapterTexts.observe(() => { attachChapterTextObservers(); syncChapterListFromShared(); });
+  if (ytext && !isCollaboratorSession && !ytext.length && source.value) ytext.insert(0, source.value);
+  if (ytext && ytext.toString() !== source.value) source.value = ytext.toString();
+  renderChapterTabs();
+  applyPageLayout();
   const syncHistory = () => {
+    const sharedPageSettings = sharedMeta.get('page-settings');
+    if (typeof sharedPageSettings === 'string') {
+      try { activeDoc.pageSettings = { ...defaultPageSettings(), ...JSON.parse(sharedPageSettings), margins: { ...defaultPageSettings().margins, ...(JSON.parse(sharedPageSettings).margins || {}) } }; applyPageLayout(); renderVisualEditor(); }
+      catch { /* Ignore malformed page settings from a collaborator. */ }
+    }
+    if (isSessionHost) return;
     activeDoc.versions = sharedVersions.toArray().sort((a, b) => a.at - b.at);
     activeDoc.branches = Object.fromEntries(sharedBranches.entries());
     if (!activeDoc.branches.main) activeDoc.branches.main = null;
+    syncChapterListFromShared();
     const sharedTitle = sharedMeta.get('title');
+    if (sharedMeta.get('document-id')) activeDoc.sharedDocumentId = sharedMeta.get('document-id');
     if (sharedTitle && sharedTitle !== activeDoc.title) {
       activeDoc.title = sharedTitle;
       el('documentTitle').value = sharedTitle;
@@ -931,15 +1539,35 @@ async function attachEditor() {
   sharedVersions.observe(syncHistory); sharedBranches.observe(syncHistory); sharedMeta.observe(syncHistory);
   offlineRequests.observe(renderOfflineCopyRequests);
   renderOfflineCopyRequests();
-  renderVisualEditor(); renderVersions(); renderLibrary();
+  renderVisualEditor(); renderVersions(); renderLibrary(); renderDocumentEvidence();
 }
 
 function updateMarkdown() {
   if (!activeDoc) return;
   const next = el('markdownSource').value;
   if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, next);
-  activeDoc.markdown = next;
+  storeCurrentChapterText();
   renderVisualEditor(); scheduleSave();
+}
+
+const observedChapterTexts = new WeakSet();
+function attachChapterTextObservers() {
+  if (!sharedChapterTexts) return;
+  for (const [id, text] of sharedChapterTexts.entries()) {
+    if (!(text instanceof Y.Text) || observedChapterTexts.has(text)) continue;
+    observedChapterTexts.add(text);
+    text.observe(() => {
+      const chapter = activeDoc?.chapters.find(item => item.id === id);
+      if (chapter) chapter.markdown = text.toString();
+      if (activeDoc?.activeChapterId === id && el('markdownSource').value !== text.toString()) {
+        const caret = document.activeElement === el('visualEditor') ? getVisualCaretOffset() : null;
+        isApplyingRemoteText = true; el('markdownSource').value = text.toString(); isApplyingRemoteText = false;
+        if (!isApplyingVisualText) { renderVisualEditor(); if (caret !== null) restoreVisualCaret(caret); }
+      }
+    if (activeDoc) activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+      scheduleSave();
+    });
+  }
 }
 
 function applyTextDifference(sharedText, next) {
@@ -960,8 +1588,190 @@ function applyTextDifference(sharedText, next) {
 
 function renderVisualEditor() {
   const editor = el('visualEditor');
-  if (editor) editor.innerHTML = md.render(el('markdownSource')?.value || '');
+  if (editor) {
+    const html = md.render(el('markdownSource')?.value || '');
+    if (editor.classList.contains('page-layout')) paginateRenderedDocument(editor, html);
+    else editor.innerHTML = html;
+  }
   refreshMergeMarkerButton();
+}
+
+function paginateRenderedDocument(editor, html) {
+  const settings = activeDoc?.pageSettings || defaultPageSettings();
+  const paperSizes = { letter: [8.5, 11], a4: [8.27, 11.69], legal: [8.5, 14], a5: [5.83, 8.27] };
+  const paper = paperSizes[settings.paper] || paperSizes.letter;
+  const [widthIn, heightIn] = settings.orientation === 'landscape' ? [paper[1], paper[0]] : paper;
+  const margins = settings.margins || defaultPageSettings().margins;
+  const width = Math.max(180, (widthIn - Number(margins.left || 0) - Number(margins.right || 0)) * 96);
+  const height = Math.max(240, (heightIn - Number(margins.top || 0) - Number(margins.bottom || 0)) * 96);
+  const source = document.createElement('div'); source.innerHTML = html;
+  const measure = document.createElement('div'); measure.className = 'editor-page-content editor-page-measure';
+  Object.assign(measure.style, { display: 'flow-root', position: 'fixed', left: '-100000px', top: '0', visibility: 'hidden', width: `${width}px`, height: 'auto', minHeight: '0', padding: '0', margin: '0', fontFamily: "Georgia, 'Times New Roman', serif", fontSize: `${settings.fontSize || 11}pt`, lineHeight: settings.lineSpacing || '1.15', boxSizing: 'border-box' });
+  document.body.append(measure);
+  const pages = [];
+  const makePage = () => {
+    const page = document.createElement('section'); page.className = `editor-page${settings.pageNumbers === 'none' ? '' : ` has-page-number ${settings.pageNumbers}`}`; page.style.setProperty('--page-content-height', `${height}px`); page.dataset.pageNumber = String(pages.length + 1);
+    const content = document.createElement('div'); content.className = 'editor-page-content'; content.style.height = `${height}px`;
+    page.append(content); pages.push(page); return content;
+  };
+  let pageContent = makePage();
+  for (const node of [...source.childNodes]) {
+    let blocks = [node.cloneNode(true)];
+    measure.replaceChildren(blocks[0]);
+    if (measure.scrollHeight > height) blocks = splitOversizedBlock(node, measure, height);
+    measure.replaceChildren();
+    for (const block of blocks) {
+      measure.append(block.cloneNode(true));
+      const blockHeight = measure.scrollHeight;
+      measure.replaceChildren();
+      if (pageContent.childNodes.length && blockHeight > height - pageContent.scrollHeight) pageContent = makePage();
+      pageContent.append(block);
+    }
+  }
+  measure.remove();
+  editor.replaceChildren(...pages);
+  updatePageDocumentStats(width, height, settings, pages.length);
+}
+
+function textPointAt(root, targetOffset) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let remaining = targetOffset;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (remaining <= node.length) return { node, offset: remaining };
+    remaining -= node.length;
+  }
+  return null;
+}
+
+function isSplittableParagraph(node) {
+  return node.nodeType === Node.ELEMENT_NODE && node.tagName === 'P' && !node.querySelector('[data-math-tex], [data-image-markdown], img');
+}
+
+function splitOversizedBlock(node, measure, maxHeight) {
+  if (isSplittableParagraph(node)) return splitOversizedParagraph(node, measure, maxHeight);
+  if (node.nodeType !== Node.ELEMENT_NODE) return [node.cloneNode(true)];
+  if (node.tagName === 'UL' || node.tagName === 'OL') {
+    const pages = []; let group = [], ordinal = 0;
+    const measureGroup = items => {
+      const list = node.cloneNode(false);
+      if (node.tagName === 'OL' && ordinal) list.start = ordinal + 1;
+      items.forEach(item => list.append(item.cloneNode(true)));
+      measure.replaceChildren(list); return { list, height: measure.scrollHeight };
+    };
+    for (const item of [...node.children]) {
+      const trial = measureGroup([...group, item]);
+      if (group.length && trial.height > maxHeight) {
+        pages.push(measureGroup(group).list); ordinal += group.length; group = [item];
+      } else group.push(item);
+    }
+    if (group.length) pages.push(measureGroup(group).list);
+    measure.replaceChildren(); return pages.length ? pages : [node.cloneNode(true)];
+  }
+  if (node.tagName === 'PRE') {
+    const code = node.querySelector('code');
+    const lines = (code?.textContent || node.textContent || '').split('\n');
+    const pieces = []; let group = [];
+    const makePre = content => {
+      const pre = node.cloneNode(false); const inner = code ? code.cloneNode(false) : document.createElement('code');
+      inner.textContent = content.join('\n'); pre.append(inner); measure.replaceChildren(pre); return { pre, height: measure.scrollHeight };
+    };
+    for (const line of lines) {
+      const trial = makePre([...group, line]);
+      if (group.length && trial.height > maxHeight) { pieces.push(makePre(group).pre); group = [line]; }
+      else group.push(line);
+    }
+    if (group.length) pieces.push(makePre(group).pre);
+    measure.replaceChildren(); return pieces.length ? pieces : [node.cloneNode(true)];
+  }
+  return [node.cloneNode(true)];
+}
+
+function fragmentTextRange(root, start, end) {
+  const startPoint = textPointAt(root, start), endPoint = textPointAt(root, end);
+  if (!startPoint || !endPoint) return root.cloneNode(true);
+  const range = document.createRange();
+  range.setStart(startPoint.node, startPoint.offset); range.setEnd(endPoint.node, endPoint.offset);
+  const fragment = root.cloneNode(false); fragment.append(range.cloneContents()); return fragment;
+}
+
+function splitOversizedParagraph(paragraph, measure, maxHeight) {
+  const text = paragraph.textContent || '';
+  if (text.length < 2) return [paragraph.cloneNode(true)];
+  const fragments = [];
+  let start = 0;
+  while (start < text.length) {
+    let low = start + 1, high = text.length, bestEnd = start;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      let end = mid;
+      if (mid < text.length) {
+        const boundary = text.lastIndexOf(' ', mid);
+        if (boundary >= start) end = boundary + 1;
+        else { const next = text.indexOf(' ', mid); if (next >= 0) end = next + 1; }
+      }
+      if (end <= start) end = Math.min(text.length, start + 1);
+      const fragment = fragmentTextRange(paragraph, start, end);
+      measure.replaceChildren(fragment);
+      const fits = measure.scrollHeight <= maxHeight;
+      if (fits) { bestEnd = end; low = mid + 1; }
+      else high = mid - 1;
+    }
+    if (bestEnd <= start) {
+      const nextSpace = text.indexOf(' ', start + 1);
+      bestEnd = nextSpace < 0 ? text.length : nextSpace + 1;
+    }
+    fragments.push(fragmentTextRange(paragraph, start, bestEnd));
+    start = bestEnd;
+  }
+  measure.replaceChildren();
+  return fragments;
+}
+
+function estimateHtmlPages(html, width, height, settings) {
+  const measure = document.createElement('div');
+  Object.assign(measure.style, { display: 'flow-root', position: 'fixed', left: '-100000px', top: '0', visibility: 'hidden', width: `${width}px`, height: 'auto', minHeight: '0', padding: '0', margin: '0', fontFamily: "Georgia, 'Times New Roman', serif", fontSize: `${settings.fontSize || 11}pt`, lineHeight: settings.lineSpacing || '1.15', boxSizing: 'border-box' });
+  document.body.append(measure);
+  const source = document.createElement('div'); source.innerHTML = html;
+  let pages = 1, used = 0;
+  for (const node of [...source.childNodes]) {
+    let blocks = [node.cloneNode(true)]; measure.replaceChildren(blocks[0]);
+    if (measure.scrollHeight > height) blocks = splitOversizedBlock(node, measure, height);
+    for (const block of blocks) {
+      measure.replaceChildren(block.cloneNode(true)); const blockHeight = measure.scrollHeight;
+      if (used && blockHeight > height - used) { pages++; used = 0; }
+      used += blockHeight;
+    }
+  }
+  measure.remove(); return pages;
+}
+
+function countRenderedWords(html) {
+  const container = document.createElement('div'); container.innerHTML = html;
+  return (container.textContent || '').trim().split(/\s+/u).filter(Boolean).length;
+}
+
+function updatePageDocumentStats(width, height, settings, currentPages) {
+  const stats = el('pageDocumentStats');
+  if (!stats || !activeDoc) return;
+  const current = currentChapter();
+  const currentHtml = md.render(el('markdownSource').value || '');
+  const currentWords = countRenderedWords(currentHtml);
+  let totalPages = 0, totalWords = 0;
+  for (const chapter of activeDoc.chapters) {
+    const chapterHtml = chapter.id === activeDoc.activeChapterId ? currentHtml : md.render(chapter.markdown || '');
+    totalPages += estimateHtmlPages(chapterHtml, width, height, settings);
+    totalWords += countRenderedWords(chapterHtml);
+  }
+  stats.textContent = `${current?.title || 'Chapter'}: ${currentPages} estimated page${currentPages === 1 ? '' : 's'} · ${currentWords.toLocaleString()} words. Whole book: ${totalPages} estimated page${totalPages === 1 ? '' : 's'} · ${totalWords.toLocaleString()} words.`;
+}
+
+function schedulePagePagination() {
+  const editor = el('visualEditor');
+  if (!editor?.classList.contains('page-layout')) return;
+  const caret = getVisualCaretOffset();
+  clearTimeout(pagePaginationTimer);
+  pagePaginationTimer = setTimeout(() => { renderVisualEditor(); if (caret !== null) restoreVisualCaret(caret); }, 450);
 }
 
 function refreshMergeMarkerButton() {
@@ -1006,9 +1816,10 @@ function handleVisualInput() {
   isApplyingVisualText = true;
   el('markdownSource').value = markdown;
   if (ytext) applyTextDifference(ytext, markdown);
-  activeDoc.markdown = markdown;
+  storeCurrentChapterText();
   isApplyingVisualText = false;
   refreshMergeMarkerButton();
+  schedulePagePagination();
   scheduleSave();
 }
 
@@ -1027,13 +1838,124 @@ function setEditorMode(mode) {
   el('showMarkdownSource').classList.toggle('active', mode === 'source');
   el('showDocumentView').setAttribute('aria-pressed', String(mode === 'document'));
   el('showMarkdownSource').setAttribute('aria-pressed', String(mode === 'source'));
+  applyCollaboratorRole();
   if (mode === 'document') el('visualEditor').focus(); else el('markdownSource').focus();
+}
+
+function applyPageLayout() {
+  if (!activeDoc) return;
+  const settings = activeDoc.pageSettings || defaultPageSettings();
+  const paper = { letter: [8.5, 11], a4: [8.27, 11.69], legal: [8.5, 14], a5: [5.83, 8.27] }[settings.paper] || [8.5, 11];
+  const [baseWidth, baseHeight] = settings.orientation === 'landscape' ? [paper[1], paper[0]] : paper;
+  const margins = settings.margins || defaultPageSettings().margins;
+  const editor = el('visualEditor');
+  const enabled = el('togglePageLayout').getAttribute('aria-pressed') === 'true';
+  editor.classList.toggle('page-layout', enabled);
+  el('pageDocumentStats').hidden = !enabled;
+  editor.style.setProperty('--paper-width', `${baseWidth}in`);
+  editor.style.setProperty('--paper-height', `${baseHeight}in`);
+  editor.style.setProperty('--paper-margin-top', `${Number(margins.top) || 0}in`);
+  editor.style.setProperty('--paper-margin-right', `${Number(margins.right) || 0}in`);
+  editor.style.setProperty('--paper-margin-bottom', `${Number(margins.bottom) || 0}in`);
+  editor.style.setProperty('--paper-margin-left', `${Number(margins.left) || 0}in`);
+  editor.style.setProperty('--paper-font-size', `${Number(settings.fontSize) || 11}pt`);
+  editor.style.setProperty('--paper-line-spacing', settings.lineSpacing || '1.15');
+}
+
+function togglePageLayout() {
+  const button = el('togglePageLayout');
+  const active = button.getAttribute('aria-pressed') !== 'true';
+  button.setAttribute('aria-pressed', String(active));
+  button.classList.toggle('active', active); applyPageLayout(); renderVisualEditor();
+}
+
+function openPageSetup() {
+  if (!activeDoc) return;
+  const settings = { ...defaultPageSettings(), ...(activeDoc.pageSettings || {}), margins: { ...defaultPageSettings().margins, ...(activeDoc.pageSettings?.margins || {}) } };
+  el('pagePaperSize').value = settings.paper;
+  el('pageOrientation').value = settings.orientation;
+  el('pageMarginTop').value = settings.margins.top;
+  el('pageMarginRight').value = settings.margins.right;
+  el('pageMarginBottom').value = settings.margins.bottom;
+  el('pageMarginLeft').value = settings.margins.left;
+  el('pageFontSize').value = settings.fontSize;
+  el('pageLineSpacing').value = settings.lineSpacing;
+  el('pageNumbering').value = settings.pageNumbers;
+  el('pageHeaderText').value = settings.header || '';
+  el('pageFooterText').value = settings.footer || '';
+  renderPrintChapterChoices(); el('pageSetupStatus').textContent = '';
+  el('pageSetupDialog').showModal();
+}
+
+function renderPrintChapterChoices() {
+  const list = el('printChapterList'); list.replaceChildren();
+  for (const chapter of activeDoc?.chapters || []) {
+    const label = document.createElement('label'); label.className = 'print-chapter-option';
+    const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = chapter.id; checkbox.checked = true;
+    const name = document.createElement('span'); name.textContent = chapter.title;
+    label.append(checkbox, name); list.append(label);
+  }
+}
+
+function readPageSettings() {
+  return {
+    paper: el('pagePaperSize').value,
+    orientation: el('pageOrientation').value,
+    margins: { top: Number(el('pageMarginTop').value), right: Number(el('pageMarginRight').value), bottom: Number(el('pageMarginBottom').value), left: Number(el('pageMarginLeft').value) },
+    fontSize: Number(el('pageFontSize').value), lineSpacing: el('pageLineSpacing').value,
+    pageNumbers: el('pageNumbering').value, header: el('pageHeaderText').value.trim(), footer: el('pageFooterText').value.trim()
+  };
+}
+
+async function savePageSettings() {
+  const settings = readPageSettings();
+  if (Object.values(settings.margins).some(value => !Number.isFinite(value) || value < 0 || value > 3)
+    || !Number.isFinite(settings.fontSize) || settings.fontSize < 8 || settings.fontSize > 24) {
+    el('pageSetupStatus').textContent = 'Use margins from 0 to 3 inches and a font size from 8 to 24 points.'; return;
+  }
+  activeDoc.pageSettings = settings;
+  if (sharedMeta && (!isCollaboratorSession || collaboratorRole === 'edit')) sharedMeta.set('page-settings', JSON.stringify(settings));
+  applyPageLayout(); renderVisualEditor(); await saveDocument();
+  el('pageSetupStatus').textContent = vaultKey ? 'Page settings saved with this document.' : 'Page settings applied for this session.';
+}
+
+async function printSelectedChapters() {
+  const selectedIds = [...el('printChapterList').querySelectorAll('input:checked')].map(input => input.value);
+  const chapters = (activeDoc?.chapters || []).filter(chapter => selectedIds.includes(chapter.id));
+  if (!chapters.length) { el('pageSetupStatus').textContent = 'Select at least one chapter to print.'; return; }
+  storeCurrentChapterText();
+  await savePageSettings();
+  const settings = activeDoc.pageSettings;
+  const root = document.createElement('main'); root.id = 'bookPrintRoot'; root.className = 'book-print-root';
+  chapters.forEach((chapter, index) => {
+    const section = document.createElement('section'); section.className = `print-chapter${index ? ' print-chapter-next' : ''}`;
+    const heading = document.createElement('h1'); heading.textContent = chapter.title;
+    const body = document.createElement('div'); body.innerHTML = md.render(chapter.markdown || '');
+    section.append(heading, body); root.append(section);
+  });
+  document.body.append(root); document.body.classList.add('is-printing-book');
+  const dimensions = { letter: 'Letter', a4: 'A4', legal: 'Legal', a5: 'A5' }[settings.paper] || 'Letter';
+  const margins = settings.margins;
+  const cssString = value => JSON.stringify(String(value).replace(/[\r\n]/g, ' '));
+  const pageRules = [`@page{size:${dimensions} ${settings.orientation};margin:${margins.top}in ${margins.right}in ${margins.bottom}in ${margins.left}in;}`];
+  if (settings.header) pageRules.push(`@page{@top-center{content:${cssString(settings.header)};font-size:9pt;}}`);
+  if (settings.footer) pageRules.push(`@page{@bottom-left{content:${cssString(settings.footer)};font-size:9pt;}}`);
+  if (settings.pageNumbers === 'bottom-center') pageRules.push('@page{@bottom-center{content:counter(page);font-size:9pt;}}');
+  if (settings.pageNumbers === 'bottom-right') pageRules.push('@page{@bottom-right{content:counter(page);font-size:9pt;}}');
+  const style = document.createElement('style'); style.id = 'bookPrintStyle';
+  style.textContent = `${pageRules.join('')}@media print{body.is-printing-book>*:not(#bookPrintRoot){display:none!important}#bookPrintRoot{display:block!important;color:#111;background:#fff;font-family:serif;font-size:${settings.fontSize}pt;line-height:${settings.lineSpacing}}.print-chapter{break-before:page;page-break-before:always}.print-chapter:first-child{break-before:auto;page-break-before:auto}.print-chapter h1{font-size:1.7em;margin:0 0 1.2em}#bookPrintRoot img{max-width:100%}#bookPrintRoot pre{white-space:pre-wrap;overflow-wrap:anywhere}}`;
+  document.head.append(style);
+  const cleanup = () => { document.body.classList.remove('is-printing-book'); root.remove(); style.remove(); window.removeEventListener('afterprint', cleanup); };
+  window.addEventListener('afterprint', cleanup, { once: true });
+  el('pageSetupDialog').close();
+  setTimeout(() => window.print(), 50);
 }
 
 function serializeEditorNode(node) {
   const serialize = current => {
     if (current.nodeType === Node.TEXT_NODE) return current.nodeValue.replace(/\\/g, '\\\\').replace(/([*_`])/g, '\\$1');
     if (current.nodeType !== Node.ELEMENT_NODE) return '';
+    if (current.classList.contains('editor-page') || current.classList.contains('editor-page-content')) return [...current.childNodes].map(serialize).join('');
     const tag = current.tagName.toLowerCase();
     if (current.dataset.mathTex !== undefined) return current.dataset.mathDisplay === 'block' ? `\n\n$$\n${current.dataset.mathTex}\n$$\n\n` : `\\(${current.dataset.mathTex}\\)`;
     if (current.dataset.imageMarkdown !== undefined) return current.dataset.imageMarkdown;
@@ -1053,7 +1975,9 @@ function serializeEditorNode(node) {
     if (tag === 'li') {
       const task = current.querySelector(':scope > input[type="checkbox"]');
       const body = task ? [...current.childNodes].filter(child => child !== task).map(serialize).join('').trim() : children.trim();
-      const prefix = task ? `- [${task.checked ? 'x' : ' '}] ` : current.parentElement?.tagName === 'OL' ? '1. ' : '- ';
+      const orderedParent = current.parentElement?.tagName === 'OL' ? current.parentElement : null;
+      const orderedNumber = orderedParent ? (current.hasAttribute('value') ? Number(current.getAttribute('value')) : Number(orderedParent.getAttribute('start') || 1) + [...orderedParent.children].indexOf(current)) : 0;
+      const prefix = task ? `- [${task.checked ? 'x' : ' '}] ` : orderedParent ? `${orderedNumber}. ` : '- ';
       return `${prefix}${body}\n`;
     }
     if (tag === 'ul' || tag === 'ol') return `\n${children}\n`;
@@ -1092,7 +2016,12 @@ async function saveDocument() {
   if (!activeDoc || !vaultKey) return;
   if (isCollaboratorSession && !offlineCopyApproved) return;
   activeDoc.title = el('documentTitle').value.trim() || 'Untitled document';
-  activeDoc.markdown = el('markdownSource').value;
+  storeCurrentChapterText();
+  activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+  if (activeConnectionReceipt && (!isCollaboratorSession || offlineCopySaved)) activeDoc.connectionReceipts = [...(activeDoc.connectionReceipts || []).filter(item => item.invite?.room !== activeConnectionReceipt.invite?.room), activeConnectionReceipt];
+  if (sharedChat) activeDoc.chat = sharedChat.toArray();
+  if (sharedComments) activeDoc.comments = sharedComments.toArray();
+  if (sharedFiles) activeDoc.sharedFiles = Array.from(sharedFiles.entries());
   if (sharedMeta && sharedMeta.get('title') !== activeDoc.title) sharedMeta.set('title', activeDoc.title);
   activeDoc.updatedAt = Date.now();
   const encrypted = await encryptPayload(activeDoc, activeDoc.id);
@@ -1102,22 +2031,386 @@ async function saveDocument() {
   renderLibrary();
 }
 
-async function createCheckpoint() {
-  if (!activeDoc) return;
-  const current = el('markdownSource').value;
+function renderCollaborationMessages() {
+  for (const [listId, entries, prefix] of [
+    ['documentChatMessages', sharedChat?.toArray() || activeDoc?.chat || [], ''],
+    ['documentCommentsList', sharedComments?.toArray() || activeDoc?.comments || [], '']
+  ]) {
+    const list = el(listId);
+    if (!list) continue;
+    list.replaceChildren();
+    entries.slice(-200).forEach(entry => {
+      const item = document.createElement('article');
+      item.className = 'collaboration-message';
+      const meta = document.createElement('small');
+      meta.textContent = `${entry.role || 'Guest'} · ${new Date(entry.at).toLocaleString()}`;
+      const body = document.createElement('p');
+      if (listId === 'documentChatMessages' && entry.encryptedPayload) {
+        const revealed = decryptedChatMessages.get(entry.id);
+        body.textContent = revealed || 'Encrypted message. Enter the passphrase shared by the sender to view it.';
+        item.append(meta, body);
+        if (!revealed) {
+          const unlock = document.createElement('button'); unlock.type = 'button'; unlock.className = 'btn-secondary'; unlock.textContent = 'Decrypt'; unlock.dataset.decryptChatMessage = entry.id;
+          item.append(unlock);
+        }
+      } else { body.textContent = entry.text || ''; item.append(meta, body); }
+      if (listId === 'documentCommentsList' && entry.quote) {
+        const quote = document.createElement('blockquote'); quote.textContent = entry.quote; item.insertBefore(quote, body);
+      }
+      list.append(item);
+    });
+  }
+}
+
+async function sendDocumentChatMessage(event) {
+  event.preventDefault();
+  if (!sharedChat) return;
+  const text = el('documentChatInput').value.trim();
+  const passphrase = el('documentChatPassphrase').value;
+  if (!text) return;
+  const message = { id: crypto.randomUUID(), at: Date.now(), role: isSessionHost ? 'Host' : isCollaboratorSession ? collaboratorRole : 'Owner' };
+  if (passphrase) {
+    if (passphrase.length < 12) return alert('Use at least 12 characters for an encrypted chat passphrase.');
+    const documentId = sharedMeta?.get('document-id') || activeDoc?.id || 'document';
+    try { message.encryptedPayload = await encryptCustomPayload({ text }, passphrase, `chat:${documentId}:${message.id}`); }
+    catch (error) { return alert(`Could not encrypt this message: ${error.message}`); }
+  } else message.text = text;
+  sharedChat.push([message]);
+  el('documentChatInput').value = '';
+  el('documentChatPassphrase').value = '';
+  renderCollaborationMessages();
+}
+
+async function handleEncryptedChatAction(event) {
+  const button = event.target.closest('[data-decrypt-chat-message]');
+  if (!button) return;
+  const entry = sharedChat?.toArray().find(item => item.id === button.dataset.decryptChatMessage);
+  if (!entry?.encryptedPayload) return;
+  const passphrase = prompt('Enter the message passphrase shared by the sender.');
+  if (passphrase === null) return;
+  try {
+    const documentId = sharedMeta?.get('document-id') || activeDoc?.id || 'document';
+    const decoded = await decryptCustomPayload(entry.encryptedPayload, passphrase, `chat:${documentId}:${entry.id}`);
+    if (typeof decoded.text !== 'string') throw new Error('Invalid encrypted chat content.');
+    decryptedChatMessages.set(entry.id, decoded.text);
+    renderCollaborationMessages();
+  } catch { alert('Could not decrypt this chat message. Check the passphrase and try again.'); }
+}
+
+function setFileShareStatus(message) { el('fileShareStatus').textContent = message; }
+
+function filePieceKey(fileId, index) { return `${fileId}:${index}`; }
+
+async function encryptSharedPiece(keyBytes, plainBytes) {
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBytes));
+  return { iv: toBase64(iv), cipher: cipher.buffer };
+}
+
+async function decryptSharedPiece(manifest, piece) {
+  const key = await crypto.subtle.importKey('raw', fromBase64(manifest.key), 'AES-GCM', false, ['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(piece.iv) }, key, piece.cipher));
+}
+
+async function shareDocumentFile(file) {
+  if (!sharedFiles || !ydoc || !roomSynced) throw new Error('Wait for the shared document to connect before sharing a file.');
+  setFileShareStatus(`Preparing ${file.name} in encrypted pieces…`);
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+  const count = Math.ceil(file.size / FILE_PIECE_SIZE);
+  const hashes = [];
+  const id = crypto.randomUUID();
+  for (let index = 0; index < count; index++) {
+    const plain = new Uint8Array(await file.slice(index * FILE_PIECE_SIZE, Math.min(file.size, (index + 1) * FILE_PIECE_SIZE)).arrayBuffer());
+    hashes.push(await hashBytes(plain));
+    const encrypted = await encryptSharedPiece(keyBytes, plain);
+    await storeRequest('document-file-pieces', 'readwrite', store => store.put({ id: filePieceKey(id, index), fileId: id, index, iv: encrypted.iv, cipher: encrypted.cipher }));
+    if (index % 8 === 0) setFileShareStatus(`Preparing encrypted pieces: ${Math.min(file.size, (index + 1) * FILE_PIECE_SIZE).toLocaleString()} / ${file.size.toLocaleString()} bytes`);
+  }
+  const signer = await getDocumentSigningIdentity();
+  const manifest = { id, name: file.name.slice(0, 240), size: file.size, type: file.type.slice(0, 120), pieceSize: FILE_PIECE_SIZE, hashes, key: toBase64(keyBytes), uploadedBy: activeSessionName || (isSessionHost ? 'Owner' : 'Collaborator'), createdAt: Date.now(), signer: signer.publicKey };
+  manifest.signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, fileManifestSigningBytes(manifest))));
+  sharedFiles.set(id, manifest);
+  scheduleSave();
+  directPeerMeshes.forEach(mesh => mesh.start());
+  setFileShareStatus('File shared. Each peer can request or upload any missing piece directly.');
+  renderSharedFiles();
+}
+
+async function hashBytes(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return [...digest].map(value => value.toString(16).padStart(2, '0')).join('');
+}
+
+function fileManifestSigningBytes(manifest) {
+  const body = { ...manifest }; delete body.signature;
+  return new TextEncoder().encode(canonicalJson(body));
+}
+
+function connectFilePeer(connection) {
+  const peer = connection.peer;
+  if (peer._myplanFileListener) return;
+  peer._myplanFileListener = true;
+  peer.on('data', data => handleFilePeerData(peer, data).catch(error => console.warn('Peer file transfer message rejected', error)));
+  peer.on('stream', stream => { remoteMediaStreams.set(connection.id, { name: connection.record.name, stream }); renderVideoGrid(); });
+  peer.on('close', () => {
+    if (directPeerConnections.get(connection.id)?.peer === peer) directPeerConnections.delete(connection.id);
+    remoteMediaStreams.delete(connection.id);
+    renderVideoGrid();
+    const pending = pendingFilePieces.get(peer);
+    if (pending) { clearTimeout(pending.timer); pending.reject(new Error('Peer disconnected. Your completed pieces are saved; resume when a peer reconnects.')); pendingFilePieces.delete(peer); }
+  });
+}
+
+function addMediaToPeer(peer, stream) {
+  peer._myplanMediaStreams ||= new WeakSet();
+  if (peer._myplanMediaStreams.has(stream)) return;
+  try { peer.addStream(stream); peer._myplanMediaStreams.add(stream); } catch (error) { console.warn('Could not add local media to a peer', error); }
+}
+
+async function joinVideoCall() {
+  try {
+    if (!activeRoom || !directPeerMeshes.size) throw new Error('Open an active collaboration before joining a group call.');
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser does not support camera and microphone access.');
+    localVideoStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    directPeerMeshes.forEach(mesh => mesh.start());
+    directPeerConnections.forEach(connection => addMediaToPeer(connection.peer, localVideoStream));
+    if (sharedCallStates && activeRoom) {
+      const id = `${isSessionHost ? 'host' : 'guest'}:${activeRoom}`;
+      sharedCallStates.set(id, { id, name: activeSessionName || (isSessionHost ? activeConnectionReceipt?.invite?.hostName : activeConnectionReceipt?.reply?.signerName) || 'Collaborator', active: true, at: Date.now() });
+    }
+    el('joinVideoCall').hidden = true;
+    el('leaveVideoCall').hidden = false;
+    el('videoCallStatus').textContent = 'Connected peers receive your audio and video directly.';
+    renderVideoGrid();
+  } catch (error) { el('videoCallStatus').textContent = `Could not join video call: ${error.message}`; }
+}
+
+function leaveVideoCall() {
+  if (sharedCallStates && activeRoom) {
+    const id = `${isSessionHost ? 'host' : 'guest'}:${activeRoom}`;
+    sharedCallStates.set(id, { id, name: activeSessionName || 'Collaborator', active: false, at: Date.now() });
+  }
+  if (localVideoStream) {
+    directPeerConnections.forEach(connection => { try { connection.peer.removeStream(localVideoStream); connection.peer._myplanMediaStreams?.delete(localVideoStream); } catch {} });
+    localVideoStream.getTracks().forEach(track => track.stop());
+  }
+  localVideoStream = null;
+  el('joinVideoCall').hidden = false;
+  el('leaveVideoCall').hidden = true;
+  el('videoCallStatus').textContent = 'You left the group call.';
+  renderVideoGrid();
+}
+
+function renderVideoGrid() {
+  const grid = el('documentVideoGrid');
+  if (!grid) return;
+  grid.replaceChildren();
+  const streams = [...remoteMediaStreams.entries()];
+  if (localVideoStream) streams.unshift(['local', { name: activeSessionName || (isSessionHost ? 'Owner' : 'You'), stream: localVideoStream }]);
+  streams.forEach(([id, item]) => {
+    const tile = document.createElement('div'); tile.className = 'document-video-tile';
+    const video = document.createElement('video'); video.autoplay = true; video.playsInline = true; video.srcObject = item.stream; video.muted = id === 'local';
+    const label = document.createElement('span'); label.textContent = item.name || 'Collaborator';
+    tile.append(video, label); grid.appendChild(tile);
+  });
+}
+
+function renderCallState() {
+  if (!sharedCallStates) return;
+  const activeCalls = [...sharedCallStates.values()].filter(call => call?.active && Date.now() - Number(call.at || 0) < 10 * 60 * 1000);
+  const ownId = `${isSessionHost ? 'host' : 'guest'}:${activeRoom || ''}`;
+  const otherCall = activeCalls.find(call => call.id !== ownId);
+  if (!localVideoStream && otherCall) el('videoCallStatus').textContent = `${otherCall.name || 'A collaborator'} started a group call. Join when you’re ready.`;
+  else if (!localVideoStream && !otherCall && el('videoCallStatus').textContent.includes('started a group call')) el('videoCallStatus').textContent = '';
+}
+
+async function handleFilePeerData(peer, data) {
+  if (typeof data !== 'string') {
+    const pending = pendingFilePieces.get(peer);
+    if (!pending) return;
+    const bytes = new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength || data.length);
+    pending.frames.push(bytes.slice());
+    pending.received += bytes.length;
+    if (pending.received > pending.total) throw new Error('Peer sent an oversized file piece.');
+    if (pending.received === pending.total) {
+      clearTimeout(pending.timer);
+      pendingFilePieces.delete(peer);
+      const cipher = new Uint8Array(pending.total);
+      let offset = 0;
+      pending.frames.forEach(frame => { cipher.set(frame, offset); offset += frame.length; });
+      const piece = { id: filePieceKey(pending.fileId, pending.index), fileId: pending.fileId, index: pending.index, iv: pending.iv, cipher: cipher.buffer };
+      const plain = await decryptSharedPiece(pending.manifest, piece);
+      if (await hashBytes(plain) !== pending.manifest.hashes[pending.index]) throw new Error('Downloaded piece failed its integrity check.');
+      await storeRequest('document-file-pieces', 'readwrite', store => store.put(piece));
+      pending.resolve(plain);
+    }
+    return;
+  }
+  let message;
+  try { message = JSON.parse(data); } catch { return; }
+  if (message.type === 'piece-request') {
+    const piece = await storeRequest('document-file-pieces', 'readonly', store => store.get(filePieceKey(message.fileId, message.index)));
+    if (!piece) return peer.send(JSON.stringify({ type: 'piece-missing', requestId: message.requestId }));
+    peer.send(JSON.stringify({ type: 'piece-start', requestId: message.requestId, fileId: message.fileId, index: message.index, iv: piece.iv, total: piece.cipher.byteLength }));
+    const bytes = new Uint8Array(piece.cipher);
+    for (let offset = 0; offset < bytes.length; offset += FILE_FRAME_SIZE) peer.send(bytes.subarray(offset, Math.min(bytes.length, offset + FILE_FRAME_SIZE)));
+  } else if (message.type === 'piece-missing') {
+    const pending = pendingFilePieces.get(peer);
+    if (pending?.requestId === message.requestId) { clearTimeout(pending.timer); pendingFilePieces.delete(peer); pending.reject(new Error('This peer does not have that piece.')); }
+  } else if (message.type === 'piece-start') {
+    const pending = pendingFilePieces.get(peer);
+    if (!pending || pending.requestId !== message.requestId || !Number.isSafeInteger(message.total) || message.total <= 16 || message.total > FILE_PIECE_SIZE + 32 || message.index !== pending.index || message.fileId !== pending.fileId) return;
+    pending.total = message.total;
+    pending.iv = message.iv;
+  }
+}
+
+async function requestFilePiece(peer, manifest, index) {
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const pending = { requestId: id, fileId: manifest.id, index, manifest, frames: [], received: 0, total: null, iv: null, resolve, reject, timer: null };
+    pending.timer = setTimeout(() => { pendingFilePieces.delete(peer); reject(new Error('Peer piece request timed out.')); }, 15000);
+    pendingFilePieces.set(peer, pending);
+    try { peer.send(JSON.stringify({ type: 'piece-request', requestId: id, fileId: manifest.id, index })); }
+    catch (error) { clearTimeout(pending.timer); pendingFilePieces.delete(peer); reject(error); }
+  });
+}
+
+function localFilePieceCount(fileId, count) {
+  return storeRequest('document-file-pieces', 'readonly', store => store.index('fileId').count(fileId));
+}
+
+function renderSharedFiles() {
+  const list = el('sharedFilesList');
+  if (!list || !sharedFiles) return;
+  list.replaceChildren();
+  const manifests = [...sharedFiles.values()].filter(isValidFileManifest);
+  if (manifests.length) directPeerMeshes.forEach(mesh => mesh.start());
+  if (!manifests.length) { list.textContent = 'No files shared in this session.'; return; }
+  manifests.forEach(manifest => {
+    const row = document.createElement('div');
+    row.className = 'shared-file-row';
+    const info = document.createElement('div');
+    const title = document.createElement('strong'); title.textContent = manifest.name;
+    const detail = document.createElement('small'); detail.textContent = `${formatFileSize(manifest.size)} · shared by ${manifest.uploadedBy || 'Collaborator'}`;
+    const progress = document.createElement('small');
+    info.append(title, detail, progress);
+    const download = document.createElement('button'); download.type = 'button'; download.className = 'btn-secondary'; download.textContent = 'Download / resume';
+    download.addEventListener('click', () => downloadSharedFile(manifest).catch(error => setFileShareStatus(error.message)));
+    row.append(info, download); list.appendChild(row);
+    localFilePieceCount(manifest.id, manifest.hashes.length).then(count => { progress.textContent = `Saved pieces: ${count} / ${manifest.hashes.length}`; });
+  });
+}
+
+function isValidFileManifest(item) {
+  return item && typeof item.id === 'string' && item.id.length <= 80
+    && typeof item.name === 'string' && item.name.length <= 240
+    && Number.isSafeInteger(item.size) && item.size >= 0
+    && item.pieceSize === FILE_PIECE_SIZE
+    && Array.isArray(item.hashes) && item.hashes.length === Math.ceil(item.size / FILE_PIECE_SIZE)
+    && item.hashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))
+    && typeof item.key === 'string' && /^[A-Za-z0-9+/]+=*$/.test(item.key)
+    && item.signer && typeof item.signer === 'object' && typeof item.signature === 'string';
+}
+
+async function verifySharedFileManifest(manifest) {
+  if (!isValidFileManifest(manifest) || !sharedParticipants || !activeConnectionReceipt) throw new Error('This file manifest is invalid.');
+  const participant = [...sharedParticipants.values()].find(record => canonicalJson(record.publicKey) === canonicalJson(manifest.signer));
+  if (!participant) throw new Error('The file sender is not in the approved collaboration roster.');
+  const role = participant.role === 'host' ? 'host' : participant.role;
+  await verifyConnectionReceipt(participant.receipt, participant.publicKey, participant.name, role);
+  const approval = participant.approvalSignatures?.find(item => item.room === activeRoom);
+  if (!approval) throw new Error('The owner did not approve this sender for the current session.');
+  const approvalKey = await crypto.subtle.importKey('jwk', activeConnectionReceipt.invite.approvalPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, approvalKey, fromBase64(approval.signature), participantApprovalBytes(participant))) throw new Error('The owner approval for this sender is invalid.');
+  const senderKey = await crypto.subtle.importKey('jwk', participant.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, senderKey, fromBase64(manifest.signature), fileManifestSigningBytes(manifest))) throw new Error('The file manifest signature is invalid.');
+}
+
+function formatFileSize(size) {
+  if (!Number.isFinite(size) || size < 0) return 'Unknown size';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let amount = size; let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit++; }
+  return `${amount.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+}
+
+async function downloadSharedFile(manifest) {
+  await verifySharedFileManifest(manifest);
+  directPeerMeshes.forEach(mesh => mesh.start());
+  await new Promise((resolve, reject) => {
+    const started = Date.now();
+    const check = () => {
+      const peers = [...directPeerConnections.values()].map(item => item.peer).filter(peer => peer.connected);
+      if (peers.length) return resolve(peers);
+      if (Date.now() - started > 20000) return reject(new Error('No direct peer connection is ready. Retry when collaborators are online.'));
+      setTimeout(check, 250);
+    };
+    check();
+  }).then(async peers => {
+    let output = null;
+    if ('showSaveFilePicker' in window) {
+      const handle = await window.showSaveFilePicker({ suggestedName: manifest.name });
+      output = await handle.createWritable();
+    }
+    const parts = output ? null : [];
+    try {
+      for (let index = 0; index < manifest.hashes.length; index++) {
+        let stored = await storeRequest('document-file-pieces', 'readonly', store => store.get(filePieceKey(manifest.id, index)));
+        let plain;
+        if (stored) {
+          plain = await decryptSharedPiece(manifest, stored);
+          if (await hashBytes(plain) !== manifest.hashes[index]) throw new Error('A saved piece failed its integrity check.');
+        } else {
+          let lastError = null;
+          for (const peer of peers) {
+            try { plain = await requestFilePiece(peer, manifest, index); break; }
+            catch (error) { lastError = error; }
+          }
+          if (!plain) throw lastError || new Error('No connected peer has the next piece. Reconnect and resume this download.');
+        }
+        if (output) await output.write({ type: 'write', position: index * manifest.pieceSize, data: plain });
+        else parts.push(plain);
+        setFileShareStatus(`Downloading ${manifest.name}: ${index + 1} / ${manifest.hashes.length} pieces`);
+      }
+      if (output) await output.close();
+      else {
+        const blob = new Blob(parts, { type: manifest.type || 'application/octet-stream' });
+        const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = manifest.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
+      setFileShareStatus(`Downloaded ${manifest.name}.`);
+    } catch (error) { await output?.abort().catch(() => {}); throw error; }
+  });
+}
+
+async function createCheckpoint({ force = false, localOnly = false } = {}) {
+  if (!activeDoc || (isCollaboratorSession && !offlineCopySaved)) return;
+  storeCurrentChapterText();
+  const current = composeDocumentMarkdown(activeDoc);
   const title = el('documentTitle').value.trim() || 'Untitled document';
   normalizeBranches(activeDoc);
   const latest = activeDoc.versions.find(version => version.id === activeDoc.branches[activeDoc.currentBranch]);
-  if (latest?.markdown === current && latest.title === title) return;
+  if (!force && latest?.markdown === current && latest.title === title) return;
   activeDoc.title = title; activeDoc.markdown = current;
-  const version = { id: crypto.randomUUID(), parentId: activeDoc.branches[activeDoc.currentBranch] || null, branch: activeDoc.currentBranch, at: Date.now(), title, markdown: current, note: el('versionNote').value.trim() };
-  if (sharedVersions) sharedVersions.push([version]); else activeDoc.versions.push(version);
-  if (sharedBranches) sharedBranches.set(activeDoc.currentBranch, version.id); else activeDoc.branches[activeDoc.currentBranch] = version.id;
-  if (sharedVersions) activeDoc.versions = sharedVersions.toArray();
-  activeDoc.branches[activeDoc.currentBranch] = version.id;
-  activeDoc.versions = activeDoc.versions.slice(-40);
+  const identity = await getDocumentSigningIdentity();
+  const body = { id: crypto.randomUUID(), parentId: activeDoc.branches[activeDoc.currentBranch] || null, parentHash: latest?.commitHash || null, branch: activeDoc.currentBranch, at: Date.now(), title, markdown: current, chapters: structuredClone(activeDoc.chapters), activeChapterId: activeDoc.activeChapterId, note: el('versionNote').value.trim() };
+  body.commitHash = await sha256Hex(canonicalJson(body));
+  body.signerPublicKey = identity.publicKey;
+  body.signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, identity.privateKey, new TextEncoder().encode(body.commitHash))));
+  const version = body;
+  const keepLocal = localOnly || isSessionHost || !isCollaboratorSession;
+  if (keepLocal) {
+    activeDoc.versions.push(version);
+    activeDoc.branches[activeDoc.currentBranch] = version.id;
+  } else {
+    if (sharedVersions) sharedVersions.push([version]); else activeDoc.versions.push(version);
+    if (sharedBranches) sharedBranches.set(activeDoc.currentBranch, version.id); else activeDoc.branches[activeDoc.currentBranch] = version.id;
+    if (sharedVersions) activeDoc.versions = sharedVersions.toArray();
+  }
   el('versionNote').value = '';
   await saveDocument(); renderVersions();
+  if (latest) showVersionDiff(latest.markdown, current, 'Changes since the previous commit');
 }
 
 function renderVersions() {
@@ -1160,10 +2453,31 @@ async function createBranch() {
   const name = rawName.trim().replace(/[^\p{L}\p{N}._ -]/gu, '').slice(0, 40);
   if (!name || activeDoc.branches[name]) return alert('Enter a new branch name.');
   await createCheckpoint();
-  if (sharedBranches) sharedBranches.set(name, activeDoc.branches[activeDoc.currentBranch] || null);
+  if (sharedBranches && !isSessionHost) sharedBranches.set(name, activeDoc.branches[activeDoc.currentBranch] || null);
   activeDoc.branches[name] = activeDoc.branches[activeDoc.currentBranch] || null;
   activeDoc.currentBranch = name;
   await saveDocument(); renderVersions();
+}
+
+async function finishCollaboration() {
+  if (!isSessionHost || !activeDoc || !collaborationBranch || !collaborationParentBranch) return;
+  el('versionNote').value = 'After collaboration';
+  await createCheckpoint({ force: true, localOnly: true });
+  const collabHead = activeDoc.versions.find(version => version.id === activeDoc.branches[collaborationBranch]);
+  const parentHead = activeDoc.versions.find(version => version.id === activeDoc.branches[collaborationParentBranch]);
+  if (collabHead && parentHead) showVersionDiff(parentHead.markdown, collabHead.markdown, 'Collaboration branch changes');
+  const pullIn = confirm('The collaboration branch is saved locally. Pull its changes into the previous branch now? Choose Cancel to keep the branch for later.');
+  if (pullIn && collabHead) {
+    activeDoc.currentBranch = collaborationParentBranch;
+    if (Array.isArray(collabHead.chapters) && collabHead.chapters.length) applyChapterSnapshot(collabHead.chapters, collabHead.activeChapterId);
+    else { const merged = mergeThreeWayText(parentHead?.markdown || '', parentHead?.markdown || '', collabHead.markdown, collaborationParentBranch, collaborationBranch); el('markdownSource').value = merged; updateMarkdown(); }
+    el('versionNote').value = `Merge ${collaborationBranch} into ${collaborationParentBranch}`;
+    await createCheckpoint({ localOnly: true });
+  }
+  collaborationBranch = null; collaborationParentBranch = null;
+  await stopCollaboration();
+  isSessionHost = false;
+  renderCollaborationRoleControls();
 }
 
 async function switchBranch() {
@@ -1171,16 +2485,26 @@ async function switchBranch() {
   const target = el('branchSelect').value;
   if (target === activeDoc.currentBranch) return;
   const currentHead = activeDoc.versions.find(version => version.id === activeDoc.branches[activeDoc.currentBranch]);
-  const hasUncommittedChanges = el('markdownSource').value !== (currentHead?.markdown ?? '');
+  storeCurrentChapterText();
+  const hasUncommittedChanges = composeDocumentMarkdown(activeDoc) !== (currentHead?.markdown ?? '');
   if (hasUncommittedChanges && !confirm('Discard uncommitted edits when switching branches?')) {
     el('branchSelect').value = activeDoc.currentBranch; return;
   }
   const commit = activeDoc.versions.find(version => version.id === activeDoc.branches[target]);
   activeDoc.currentBranch = target;
   if (commit) {
-    el('documentTitle').value = commit.title; el('markdownSource').value = commit.markdown;
-    applyTextDifference(ytext, commit.markdown);
-    activeDoc.title = commit.title; activeDoc.markdown = commit.markdown;
+    activeDoc.title = commit.title;
+    if (Array.isArray(commit.chapters) && commit.chapters.length) {
+      applyChapterSnapshot(commit.chapters, commit.activeChapterId);
+    } else {
+      activeDoc.chapters = [{ id: currentChapter()?.id || crypto.randomUUID(), title: 'Chapter 1', markdown: commit.markdown || '' }];
+      activeDoc.activeChapterId = activeDoc.chapters[0].id;
+      ytext = sharedChapterTexts?.get(activeDoc.activeChapterId) || ytext;
+      el('markdownSource').value = commit.markdown;
+      if (ytext) applyTextDifference(ytext, commit.markdown);
+    }
+    activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+    el('documentTitle').value = commit.title;
     renderVisualEditor();
   }
   await saveDocument(); renderVersions();
@@ -1192,8 +2516,23 @@ async function mergeBranch() {
   const source = activeDoc.versions.find(version => version.id === activeDoc.branches[sourceBranch]);
   const target = activeDoc.versions.find(version => version.id === activeDoc.branches[activeDoc.currentBranch]);
   if (!source || !target) return alert('Commit both branches before merging.');
-  const merged = mergeCommittedText(target.markdown, source.markdown);
-  el('markdownSource').value = merged; updateMarkdown();
+  if (Array.isArray(target.chapters) && Array.isArray(source.chapters)) {
+    const base = findCommonAncestor(activeDoc, activeDoc.branches[activeDoc.currentBranch], activeDoc.branches[sourceBranch]);
+    const baseById = new Map((base?.chapters || []).map(chapter => [chapter.id, chapter]));
+    const targetById = new Map(target.chapters.map(chapter => [chapter.id, chapter]));
+    const sourceById = new Map(source.chapters.map(chapter => [chapter.id, chapter]));
+    const mergedChapters = [];
+    for (const id of new Set([...targetById.keys(), ...sourceById.keys()])) {
+      const left = targetById.get(id), right = sourceById.get(id), ancestor = baseById.get(id);
+      if (!left) { mergedChapters.push(structuredClone(right)); continue; }
+      if (!right) { mergedChapters.push(structuredClone(left)); continue; }
+      mergedChapters.push({ ...left, title: left.title === ancestor?.title ? right.title : left.title, markdown: mergeThreeWayText(ancestor?.markdown || '', left.markdown || '', right.markdown || '', activeDoc.currentBranch, sourceBranch) });
+    }
+    applyChapterSnapshot(mergedChapters, activeDoc.activeChapterId);
+  } else {
+    const merged = mergeCommittedText(target.markdown, source.markdown);
+    el('markdownSource').value = merged; updateMarkdown();
+  }
   el('versionNote').value = `Merge ${sourceBranch} into ${activeDoc.currentBranch}`;
   await createCheckpoint();
 }
@@ -1328,7 +2667,9 @@ async function handleVersionAction(event) {
   }
   if (!confirm(`Restore “${version.title}” from ${new Date(version.at).toLocaleString()}? Current text will be saved as a new version first.`)) return;
   await createCheckpoint();
-  el('documentTitle').value = version.title; el('markdownSource').value = version.markdown; updateMarkdown();
+  el('documentTitle').value = version.title;
+  if (Array.isArray(version.chapters) && version.chapters.length) applyChapterSnapshot(version.chapters, version.activeChapterId);
+  else { el('markdownSource').value = version.markdown; updateMarkdown(); }
   await saveDocument();
 }
 
@@ -1498,8 +2839,120 @@ function insertNodeAtSelection(node) {
 async function exportMarkdown() {
   if (!activeDoc) return;
   if (isCollaboratorSession && !offlineCopyApproved) return alert('The document owner must approve an offline copy before you can export this shared document.');
-  const blob = new Blob([el('markdownSource').value], { type: 'text/markdown;charset=utf-8' });
+  storeCurrentChapterText();
+  const blob = new Blob([composeDocumentMarkdown(activeDoc)], { type: 'text/markdown;charset=utf-8' });
   downloadBlob(blob, `${safeFilename(el('documentTitle').value || 'document')}.md`);
+}
+
+function openEncryptedDocumentExport() {
+  if (!activeDoc) return;
+  if (isCollaboratorSession && !offlineCopyApproved) return alert('The document owner must approve an offline copy before you can export it.');
+  if (!vaultKey || guestSession) return alert('Create or unlock a local vault before exporting an encrypted document.');
+  el('encryptedDocumentForm').reset();
+  el('encryptedDocumentError').hidden = true;
+  el('encryptedDocumentDialog').showModal();
+}
+
+async function exportEncryptedDocument(event) {
+  event.preventDefault();
+  const passphrase = el('encryptedDocumentPassphrase').value;
+  const error = el('encryptedDocumentError');
+  error.hidden = true;
+  if (passphrase.length < 12) { error.textContent = 'Use a passphrase with at least 12 characters.'; error.hidden = false; return; }
+  if (passphrase !== el('encryptedDocumentPassphraseConfirm').value) { error.textContent = 'The passphrases do not match.'; error.hidden = false; return; }
+  try {
+    const copy = structuredClone(activeDoc);
+    storeCurrentChapterText();
+    copy.chapters = structuredClone(activeDoc.chapters);
+    copy.activeChapterId = activeDoc.activeChapterId;
+    copy.pageSettings = structuredClone(activeDoc.pageSettings);
+    copy.title = el('documentTitle').value.trim() || 'Untitled document';
+    copy.markdown = composeDocumentMarkdown(activeDoc);
+    if (sharedVersions) copy.versions = sharedVersions.toArray().sort((a, b) => a.at - b.at);
+    if (sharedBranches) copy.branches = Object.fromEntries(sharedBranches.entries());
+    if (sharedChat) copy.chat = sharedChat.toArray();
+    if (sharedComments) copy.comments = sharedComments.toArray();
+    if (sharedFiles) copy.sharedFiles = Array.from(sharedFiles.entries());
+    const envelope = await encryptCustomPayload(copy, passphrase, `document:${copy.id}`);
+    const exported = { format: 'myplan-encrypted-document', version: 1, documentId: copy.id, kdf: 'PBKDF2-SHA-256', iterations: PBKDF2_ITERATIONS, ...envelope };
+    downloadBlob(new Blob([JSON.stringify(exported)], { type: 'application/json' }), `${safeFilename(copy.title)}.myplan`);
+    el('encryptedDocumentDialog').close();
+    showLibraryNotice('Encrypted document downloaded. Send the passphrase to the recipient separately.');
+  } catch (err) { error.textContent = err.message || 'Could not encrypt this document.'; error.hidden = false; }
+  finally { el('encryptedDocumentPassphrase').value = ''; el('encryptedDocumentPassphraseConfirm').value = ''; }
+}
+
+function chooseEncryptedDocumentImport(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  if (file.size > 100 * 1024 * 1024) return showLibraryNotice('This encrypted document is larger than the 100 MB import limit.');
+  selectedEncryptedDocumentFile = file;
+  el('importEncryptedDocumentName').textContent = file.name;
+  el('importEncryptedDocumentPassphrase').value = '';
+  el('importEncryptedDocumentError').hidden = true;
+  el('importEncryptedDocumentDialog').showModal();
+}
+
+async function importEncryptedDocument(event) {
+  event.preventDefault();
+  const error = el('importEncryptedDocumentError');
+  error.hidden = true;
+  const passphrase = el('importEncryptedDocumentPassphrase').value;
+  if (!selectedEncryptedDocumentFile) { error.textContent = 'Choose an encrypted document first.'; error.hidden = false; return; }
+  if (!vaultKey || guestSession) { error.textContent = 'Create or unlock a local vault before importing an encrypted document.'; error.hidden = false; return; }
+  try {
+    const envelope = JSON.parse(await selectedEncryptedDocumentFile.text());
+    if (envelope?.format !== 'myplan-encrypted-document' || envelope.version !== 1
+      || envelope.kdf !== 'PBKDF2-SHA-256' || envelope.iterations !== PBKDF2_ITERATIONS
+      || typeof envelope.documentId !== 'string' || !envelope.salt || !envelope.iv || !envelope.ciphertext) {
+      throw new Error('This is not a supported MyPlan encrypted document file.');
+    }
+    let imported;
+    try { imported = await decryptCustomPayload(envelope, passphrase, `document:${envelope.documentId}`); }
+    catch { throw new Error('The passphrase is incorrect, or the document file is damaged.'); }
+    if (!imported || imported.id !== envelope.documentId || typeof imported.title !== 'string' || typeof imported.markdown !== 'string') throw new Error('The passphrase is incorrect, or the document file is damaged.');
+    if (await getStoredDocument(imported.id)) imported.id = crypto.randomUUID();
+    imported.updatedAt = Date.now();
+    normalizeBranches(imported);
+    await stopCollaboration();
+    isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
+    activeDoc = imported;
+    cachedDocs.set(imported.id, imported);
+    await attachEditor();
+    await saveDocument();
+    closeMobileLibrary();
+    el('importEncryptedDocumentDialog').close();
+    selectedEncryptedDocumentFile = null;
+    showLibraryNotice('Encrypted document imported into this vault.');
+  } catch (err) { error.textContent = err instanceof SyntaxError ? 'The selected file is not valid JSON.' : err.message || 'Could not decrypt this document.'; error.hidden = false; }
+  finally { el('importEncryptedDocumentPassphrase').value = ''; }
+}
+
+function generateMemorablePassphrase() {
+  // Five pronounceable CVCVCV words provide about 80 bits of entropy while
+  // remaining easier to read aloud than a random character string.
+  const consonants = ['b', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'm', 'n', 'p', 'r', 's', 't', 'v', 'z', 'ch', 'sh', 'th', 'br'];
+  const vowels = ['a', 'e', 'i', 'o', 'u'];
+  const random = new Uint32Array(1);
+  const choose = list => { crypto.getRandomValues(random); return list[random[0] % list.length]; };
+  return Array.from({ length: 5 }, () => `${choose(consonants)}${choose(vowels)}${choose(consonants)}${choose(vowels)}${choose(consonants)}${choose(vowels)}`).join('-');
+}
+
+async function encryptCustomPayload(value, passphrase, additionalData) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveVaultKey(passphrase, salt);
+  const plaintext = new TextEncoder().encode(JSON.stringify(value));
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(additionalData) }, key, plaintext);
+  return { kdf: 'PBKDF2-SHA-256', iterations: PBKDF2_ITERATIONS, salt: toBase64(salt), iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) };
+}
+
+async function decryptCustomPayload(envelope, passphrase, additionalData) {
+  if (envelope.kdf !== 'PBKDF2-SHA-256' || envelope.iterations !== PBKDF2_ITERATIONS) throw new Error('Unsupported encryption settings.');
+  const key = await deriveVaultKey(passphrase, fromBase64(envelope.salt));
+  const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(envelope.iv), additionalData: new TextEncoder().encode(additionalData) }, key, fromBase64(envelope.ciphertext));
+  return JSON.parse(new TextDecoder().decode(plaintext));
 }
 
 async function downloadVaultBackup() {
@@ -1629,14 +3082,36 @@ async function importMarkdown(event) {
     const markdown = await file.text();
     await createDocument();
     activeDoc.title = file.name.replace(/\.(md|markdown|txt)$/i, '') || 'Imported document';
+    currentChapter().title = activeDoc.title;
+    renderChapterTabs();
     el('documentTitle').value = activeDoc.title;
     el('markdownSource').value = markdown; updateMarkdown(); await saveDocument();
   } catch (error) { alert(`Could not import Markdown: ${error.message}`); }
   finally { event.target.value = ''; }
 }
 
-async function createPeerInvite() {
+async function createPeerInvite({ skipMergeCheck = false } = {}) {
   if (!activeDoc || isCollaboratorSession) return updatePeerStatus('Only the document owner can invite collaborators.');
+  if (!collaborationBranch && !skipMergeCheck) {
+    await refreshLibrary();
+    const localCopies = [...cachedDocs.entries()].filter(([id, doc]) => id !== activeDoc.id && doc.sharedDocumentId === activeDoc.id && typeof doc.forkBaseMarkdown === 'string');
+    if (localCopies.length) {
+      inviteMergePromptActive = true;
+      el('closeMergeOffline').textContent = 'Skip merge and continue';
+      await showOfflineMergeChoices(localCopies);
+      return;
+    }
+  }
+  if (!collaborationBranch) {
+    normalizeBranches(activeDoc);
+    collaborationParentBranch = activeDoc.currentBranch;
+    el('versionNote').value = 'Before collaboration';
+    await createCheckpoint({ force: true, localOnly: true });
+    collaborationBranch = `collaboration-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    activeDoc.branches[collaborationBranch] = activeDoc.branches[collaborationParentBranch] || null;
+    activeDoc.currentBranch = collaborationBranch;
+    await saveDocument(); renderVersions();
+  }
   await ensureCollaborationRuntime();
   isSessionHost = true;
   renderCollaborationRoleControls();
@@ -1646,8 +3121,17 @@ async function createPeerInvite() {
     crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
   ]);
   const approvalPublicKey = await crypto.subtle.exportKey('jwk', approvalKeys.publicKey);
-  const invite = { v: 2, room: crypto.randomUUID(), publicKey: toBase64(handshake.publicKey), approvalPublicKey };
+  const role = ['view', 'comment', 'edit'].includes(el('inviteRole').value) ? el('inviteRole').value : 'view';
+  const hostName = el('collaborationHostName').value.trim().slice(0, 80) || 'Document host';
+  const invite = { v: 2, room: crypto.randomUUID(), publicKey: toBase64(handshake.publicKey), approvalPublicKey, role, hostName };
+  invite.signature = toBase64(new Uint8Array(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, approvalKeys.privateKey, inviteSigningBytes(invite)
+  )));
   handshake.room = invite.room;
+  handshake.invite = invite;
+  // Keep the role on the host side as well as in the invitation. The host's
+  // local record is the source used when approving this room's reply code.
+  handshake.role = role;
   handshake.approvalPrivateKey = approvalKeys.privateKey;
   hostApprovalPrivateKeys.set(invite.room, approvalKeys.privateKey);
   pendingHostHandshakes.set(invite.room, handshake);
@@ -1656,9 +3140,36 @@ async function createPeerInvite() {
   const shareUrl = new URL('/documents.html', location.origin);
   shareUrl.searchParams.set('invite', code);
   el('inviteLinkOutput').value = shareUrl.toString();
+  el('inviteShareExtras').hidden = false;
+  el('shareInviteLink').hidden = typeof navigator.share !== 'function';
+  el('emailInviteLink').href = `mailto:?subject=${encodeURIComponent(`MyPlan document invite: ${activeDoc.title || 'Document'}`)}&body=${encodeURIComponent(`Join this MyPlan document collaboration:\n\n${shareUrl.toString()}`)}`;
+  await renderInviteQr(shareUrl.toString());
   showCollaborationDialog();
   await copyCode(el('inviteLinkOutput'));
   updatePeerStatus('Invite link created and copied. Send it to one person; approve their reply code to connect.');
+}
+
+async function renderInviteQr(inviteUrl) {
+  const canvas = el('inviteQrCanvas');
+  try {
+    await QRCode.toCanvas(canvas, inviteUrl, { errorCorrectionLevel: 'L', margin: 2, width: 280, color: { dark: '#111827', light: '#ffffff' } });
+    el('inviteQrStatus').textContent = 'Scan this code with a camera to open the invite. The QR code is generated on this device.';
+  } catch (error) {
+    el('inviteQrStatus').textContent = `Could not fit this invite in a QR code: ${error.message}. Copy the link instead.`;
+  }
+}
+
+function downloadInviteQr() {
+  const canvas = el('inviteQrCanvas');
+  if (!canvas || !el('inviteLinkOutput').value) return;
+  const link = document.createElement('a'); link.href = canvas.toDataURL('image/png'); link.download = `${safeFilename(activeDoc?.title || 'document')}-invite-qr.png`; link.click();
+}
+
+async function shareInviteLink() {
+  const url = el('inviteLinkOutput').value;
+  if (!url || typeof navigator.share !== 'function') return;
+  try { await navigator.share({ title: `MyPlan document invite: ${activeDoc?.title || 'Document'}`, text: 'Join this MyPlan document collaboration.', url }); }
+  catch (error) { if (error.name !== 'AbortError') el('inviteQrStatus').textContent = `Could not open the share sheet: ${error.message}`; }
 }
 
 async function joinFromInviteLink() {
@@ -1682,6 +3193,12 @@ async function answerPeerInvite() {
     const invite = decodeCode(el('inviteInput').value);
     if (![1, 2].includes(invite.v) || !isRoomId(invite.room) || !invite.publicKey) throw new Error('That invite code is not valid.');
     if (invite.v === 2 && (!invite.approvalPublicKey || invite.approvalPublicKey.kty !== 'EC' || invite.approvalPublicKey.crv !== 'P-256')) throw new Error('This invite is missing its host approval key. Ask the owner for a new invite.');
+    if (invite.role && !invite.signature) throw new Error('This invite has no role signature. Ask the owner to create a fresh invite.');
+    if (invite.signature) {
+      const hostKey = await crypto.subtle.importKey('jwk', invite.approvalPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      const valid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, hostKey, fromBase64(invite.signature), inviteSigningBytes(invite));
+      if (!valid) throw new Error('Invite signature check failed. The role or connection details may have been changed. Ask the owner for a fresh invite.');
+    }
     const publicKey = fromBase64(invite.publicKey);
     if (publicKey.length !== 1184) throw new Error('Invite has an invalid ML-KEM-768 public key.');
     // Keep the collaborator's existing documents untouched: each invite gets a fresh local replica.
@@ -1689,6 +3206,7 @@ async function answerPeerInvite() {
     await stopCollaboration();
     isSessionHost = false;
     isCollaboratorSession = true;
+    collaboratorRole = ['view', 'comment', 'edit'].includes(invite.role) ? invite.role : 'edit';
     collaboratorSessionEnded = false;
     offlineCopyApproved = false;
     offlineCopySaved = false;
@@ -1701,7 +3219,12 @@ async function answerPeerInvite() {
     normalizeBranches(activeDoc);
     await attachEditor();
     const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey);
-    el('replyOutput').value = encodeCode({ v: 1, room: invite.room, cipherText: toBase64(cipherText) });
+    activeSessionName = el('collaboratorDisplayName').value.trim().slice(0, 80) || 'Collaborator';
+    const signer = await getDocumentSigningIdentity();
+    const reply = { v: 2, room: invite.room, cipherText: toBase64(cipherText), signerPublicKey: signer.publicKey, signerName: activeSessionName };
+    reply.signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, replySigningBytes(reply))));
+    activeConnectionReceipt = { invite, reply };
+    el('replyOutput').value = encodeCode(reply);
     el('sessionConnectionNotice').textContent = 'Connecting to the document owner… Your edits are temporary until the owner connection is confirmed.';
     el('sessionConnectionNotice').hidden = false;
     await connectToRoom(invite.room, sharedSecret);
@@ -1710,20 +3233,74 @@ async function answerPeerInvite() {
   } catch (error) { alert(`Could not accept invite: ${error.message}`); }
 }
 
+function inviteSigningBytes(invite) {
+  return new TextEncoder().encode(JSON.stringify({
+    v: invite.v, room: invite.room, publicKey: invite.publicKey,
+    approvalPublicKey: invite.approvalPublicKey, role: invite.role || 'edit', hostName: invite.hostName || 'Document host'
+  }));
+}
+
 async function acceptPeerReply() {
   try {
     await ensureCollaborationRuntime();
     const reply = decodeCode(el('replyInput').value);
     const handshake = pendingHostHandshakes.get(reply.room);
-    if (reply.v !== 1 || !handshake || !reply.cipherText) throw new Error('Create an invite for this collaborator first, then paste the reply code from that invite.');
+    if (reply.v !== 2 || !handshake || !reply.cipherText) throw new Error('Create an invite for this collaborator first, then paste the reply code from that invite.');
     const cipherText = fromBase64(reply.cipherText);
     if (cipherText.length !== 1088) throw new Error('Reply has an invalid ML-KEM-768 ciphertext.');
+    if (reply.v !== 2 || !reply.signerPublicKey || !reply.signature || typeof reply.signerName !== 'string' || !reply.signerName.trim()) throw new Error('This reply has no signed collaborator identity. Ask them to rejoin with the current page.');
+    const peerKey = await crypto.subtle.importKey('jwk', reply.signerPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, peerKey, fromBase64(reply.signature), replySigningBytes(reply))) throw new Error('Collaborator identity signature is invalid.');
+    roomPeerIdentity.set(reply.room, { publicKey: reply.signerPublicKey, name: reply.signerName.trim().slice(0, 80) });
+    activeConnectionReceipt = { invite: handshake.invite, reply };
+    await rememberRecentContact(activeConnectionReceipt);
+    if (sharedParticipants) {
+      const hostRecord = { id: `host:${reply.room}`, room: reply.room, role: 'host', name: handshake.invite.hostName, publicKey: handshake.invite.approvalPublicKey, receipt: activeConnectionReceipt };
+      const guestRecord = { id: `guest:${reply.room}`, room: reply.room, role: handshake.invite.role, name: reply.signerName, publicKey: reply.signerPublicKey, receipt: activeConnectionReceipt };
+      sharedParticipants.set(hostRecord.id, await addOwnerApprovals(hostRecord));
+      sharedParticipants.set(guestRecord.id, await addOwnerApprovals(guestRecord));
+      for (const [participantId, record] of sharedParticipants.entries()) {
+        if (record.role !== 'host') sharedParticipants.set(participantId, await addOwnerApprovals(record));
+      }
+    }
     const sharedSecret = ml_kem768.decapsulate(cipherText, handshake.secretKey);
+    handshake.approvedRole = handshake.role;
     await connectToRoom(reply.room, sharedSecret);
     pendingHostHandshakes.delete(reply.room);
     el('replyInput').value = '';
     updatePeerStatus('Approval sent. Waiting for this collaborator to connect.');
   } catch (error) { alert(`Could not accept reply: ${error.message}`); }
+}
+
+function replySigningBytes(reply) {
+  return new TextEncoder().encode(JSON.stringify({ v: reply.v, room: reply.room, cipherText: reply.cipherText, signerPublicKey: reply.signerPublicKey, signerName: reply.signerName }));
+}
+
+function participantApprovalBytes(record) {
+  return new TextEncoder().encode(canonicalJson({ id: record.id, room: record.room, role: record.role, name: record.name, publicKey: record.publicKey, receipt: record.receipt }));
+}
+
+async function addOwnerApprovals(record) {
+  const approvalSignatures = [];
+  for (const [room, privateKey] of hostApprovalPrivateKeys) {
+    const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, participantApprovalBytes(record));
+    approvalSignatures.push({ room, signature: toBase64(new Uint8Array(signature)) });
+  }
+  return { ...record, approvalSignatures };
+}
+
+async function verifyConnectionReceipt(receipt, proofKey, proofName, proofRole) {
+  const invite = receipt?.invite, reply = receipt?.reply;
+  if (!invite?.signature || !reply?.signature || invite.room !== reply.room) throw new Error('The proof has no complete signed connection receipt.');
+  const hostKey = await crypto.subtle.importKey('jwk', invite.approvalPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, hostKey, fromBase64(invite.signature), inviteSigningBytes(invite))) throw new Error('Host connection signature is invalid.');
+  const peerKey = await crypto.subtle.importKey('jwk', reply.signerPublicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, peerKey, fromBase64(reply.signature), replySigningBytes(reply))) throw new Error('Collaborator connection signature is invalid.');
+  if (proofRole === 'host' && (canonicalJson(proofKey) !== canonicalJson(invite.approvalPublicKey) || proofName !== invite.hostName)) throw new Error('The proof signer does not match the acknowledged host identity.');
+  if (proofRole === 'comment' || proofRole === 'view' || proofRole === 'edit') {
+    if (proofRole !== invite.role) throw new Error('The proof role does not match the signed invite.');
+    if (canonicalJson(proofKey) !== canonicalJson(reply.signerPublicKey) || proofName !== reply.signerName) throw new Error('The proof signer does not match the acknowledged collaborator identity.');
+  }
 }
 
 async function connectToRoom(room, sharedSecret) {
@@ -1735,7 +3312,49 @@ async function connectToRoom(room, sharedSecret) {
   providers.get(room)?.destroy();
   const provider = new WebrtcProvider(room, ydoc, { password, signaling: SIGNALING_SERVERS });
   providers.set(room, provider);
-  provider.awareness.setLocalState({ ...(provider.awareness.getLocalState() || {}), myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? 'collaborator' : 'editor' });
+  const localReceipt = activeConnectionReceipt;
+  const trustedOwnerKeyJwk = localReceipt?.invite?.approvalPublicKey;
+  const localId = isSessionHost ? `host:${room}` : `guest:${room}`;
+  const localSigner = await getDocumentSigningIdentity();
+  const mesh = new DocumentPeerMesh(ydoc, {
+    id: localId,
+    publicKey: localSigner.publicKey,
+    sign: async envelope => toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, localSigner.privateKey, new TextEncoder().encode(canonicalJson(envelope)))))
+  }, async record => {
+    try {
+      if (!record?.receipt?.invite || record.room !== record.receipt.invite.room
+        || record.id !== `${record.role === 'host' ? 'host' : 'guest'}:${record.room}`) return false;
+      const role = record.role === 'host' ? 'host' : record.role;
+      await verifyConnectionReceipt(record.receipt, record.publicKey, record.name, role);
+      const approved = record.approvalSignatures?.find(item => item.room === room);
+      if (!approved || !trustedOwnerKeyJwk) return false;
+      const ownerKey = await crypto.subtle.importKey('jwk', trustedOwnerKeyJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, ownerKey, fromBase64(approved.signature), participantApprovalBytes(record))) return false;
+      if (record.role === 'host' && record.room !== room) return false;
+      return true;
+    } catch { return false; }
+  }, async (record, envelope, signature) => {
+    try {
+      const key = await crypto.subtle.importKey('jwk', record.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64(signature), new TextEncoder().encode(canonicalJson(envelope)));
+    } catch { return false; }
+  }, connection => {
+    directPeerConnections.set(connection.id, connection);
+    connectFilePeer(connection);
+    if (localVideoStream) addMediaToPeer(connection.peer, localVideoStream);
+    renderPeerStatus();
+  }, record => isSessionHost
+    ? record.role !== 'host' && record.room === room
+    : record.id === `host:${room}` || (record.role !== 'host' && record.id !== localId));
+  directPeerMeshes.set(room, mesh);
+  if (sharedFiles?.size) mesh.start();
+  if (isSessionHost && localReceipt) {
+    const hostRecord = { id: localId, room, role: 'host', name: localReceipt.invite.hostName, publicKey: localReceipt.invite.approvalPublicKey, receipt: localReceipt };
+    const guestRecord = { id: `guest:${room}`, room, role: localReceipt.invite.role, name: localReceipt.reply.signerName, publicKey: localReceipt.reply.signerPublicKey, receipt: localReceipt };
+    sharedParticipants.set(localId, await addOwnerApprovals(hostRecord));
+    sharedParticipants.set(guestRecord.id, await addOwnerApprovals(guestRecord));
+  }
+  provider.awareness.setLocalState({ ...(provider.awareness.getLocalState() || {}), myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? collaboratorRole : 'editor' });
   const advertiseSessionRole = () => {
     if (!provider.room) return;
     const state = provider.awareness.getLocalState() || {};
@@ -1772,7 +3391,8 @@ async function connectToRoom(room, sharedSecret) {
       el('requestOfflineCopy').disabled = false;
       renderOfflineCopyRequests();
       if (isCollaboratorSession && activeDoc && !Object.hasOwn(activeDoc, 'forkBaseMarkdown')) {
-        activeDoc.forkBaseMarkdown = ytext.toString();
+        activeDoc.forkBaseMarkdown = composeDocumentMarkdown(activeDoc);
+        activeDoc.forkBaseChapters = structuredClone(activeDoc.chapters);
         scheduleSave();
       }
     }
@@ -1907,12 +3527,18 @@ async function deleteDocument() {
   cachedDocs.delete(activeDoc.id);
   activeDoc = null;
   if (ydoc) ydoc.destroy();
-  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null;
+  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null; sharedChapterTexts = null; sharedParticipants = null; sharedFiles = null; sharedCallStates = null;
   el('activeDocument').hidden = true; el('emptyDocumentState').hidden = false;
   renderLibrary();
 }
 
 async function stopCollaboration() {
+  if (localVideoStream) leaveVideoCall();
+  remoteMediaStreams.clear();
+  renderVideoGrid();
+  for (const mesh of directPeerMeshes.values()) mesh.destroy();
+  directPeerMeshes.clear();
+  directPeerConnections.clear();
   for (const provider of providers.values()) provider.destroy();
   providers.clear();
   for (const timer of peerDiagnosticTimers.values()) clearTimeout(timer);
@@ -1924,6 +3550,8 @@ async function stopCollaboration() {
   pendingHostHandshakes.clear();
   hostApprovalPrivateKeys.clear();
   expectedHostApprovalKeys.clear();
+  roomPeerIdentity.clear();
+  activeConnectionReceipt = null;
   renderPeerStatus();
 }
 

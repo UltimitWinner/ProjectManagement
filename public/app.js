@@ -2,6 +2,7 @@ import { sortTasks, excludeDoneTasks, buildGanttDependencyEdges, ganttDependency
 import { parseCsv, serializeCsv, detectCsvProfile, normalizeImportRow, normalizeHeader, getCsvProfile, parseTransferDateValue, parseTransferTimeValue } from './transfer-utils.js';
 import { parseLearningSuiteHtml, previewLearningSuiteMatches, normalizeTaskMatchTitle } from './learning-suite-utils.js';
 import { canvasCourseToBackup, canvasCourseLabel, parseCanvasAssignmentsHtml, detectCanvasAssignmentsHtml } from './canvas-utils.js';
+import { startAuthentication, startRegistration, browserSupportsWebAuthn } from './passkeys.bundle.js';
 
 // State
 let currentUser = null; // { id, username, name, systemRole }
@@ -42,6 +43,11 @@ const timePieCalloutsVisible = new Set();
 let listSortState = [{ key: 'status', dir: 'asc' }];
 let excludeDoneFromList = false;
 let onlyActiveTasks = false;
+let hiddenListColumns = [];
+let listPriorityFilter = '';
+let listSearchFilter = '';
+let personalLists = [];
+let activePersonalListId = '';
 let ganttShowTrackedTime = false;
 let ganttTimeDataLoaded = false;
 let activeListEditor = null; // { taskId, field } keeps list edits isolated to one cell.
@@ -116,6 +122,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function setupEventListeners() {
+  document.getElementById('btnPersonalLists').addEventListener('click', openPersonalLists);
+  document.getElementById('closePersonalLists').addEventListener('click', () => document.getElementById('personalListsModal').classList.add('hidden'));
+  document.getElementById('createPersonalListForm').addEventListener('submit', createPersonalList);
+  document.getElementById('personalListSelect').addEventListener('change', event => { activePersonalListId = event.target.value; renderPersonalListEditor(); });
+  document.getElementById('addPersonalListItemForm').addEventListener('submit', addPersonalListItem);
+  document.getElementById('personalListTitle').addEventListener('change', saveActivePersonalList);
+  document.getElementById('personalListItems').addEventListener('change', handlePersonalListItemChange);
+  document.getElementById('personalListItems').addEventListener('click', event => { if (event.target.closest('[data-remove-item-id]')) handlePersonalListItemChange(event).catch(error => { document.getElementById('personalListStatus').textContent = error.message; }); });
+  document.getElementById('deletePersonalList').addEventListener('click', deletePersonalList);
   document.getElementById('btnToggleProjectsSidebar').addEventListener('click', toggleProjectsSidebar);
   document.querySelectorAll('[data-theme-toggle]').forEach(button => button.addEventListener('click', toggleTheme));
   const topbarMoreActions = document.querySelector('.topbar-more-actions');
@@ -249,6 +264,7 @@ function setupEventListeners() {
   gateLoginForm.addEventListener('submit', handleGateLogin);
   document.getElementById('gateRegisterForm').addEventListener('submit', handleRegister);
   document.getElementById('toggleAuthMode').addEventListener('click', toggleAuthMode);
+  document.getElementById('gatePasskeyLogin').addEventListener('click', handlePasskeyLogin);
   gateLoginForm.querySelectorAll('input').forEach(input => input.addEventListener('keydown', event => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -260,7 +276,9 @@ function setupEventListeners() {
     document.getElementById('changePasswordForm').reset();
     document.getElementById('changePasswordError').classList.add('hidden');
     document.getElementById('changePasswordModal').classList.remove('hidden');
+    refreshPasskeyList();
   });
+  document.getElementById('addPasskey').addEventListener('click', addPasskey);
   document.getElementById('btnCloseChangePassword').addEventListener('click', closeChangePasswordModal);
   document.getElementById('btnCancelChangePassword').addEventListener('click', closeChangePasswordModal);
   document.getElementById('changePasswordForm').addEventListener('submit', handleChangePassword);
@@ -422,7 +440,16 @@ function setupEventListeners() {
   listTableBody.addEventListener('dragleave', handleListDragLeave);
   listTableBody.addEventListener('drop', handleListDrop);
   document.getElementById('excludeDoneTasks').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
-  document.getElementById('onlyActiveTasks').addEventListener('change', event => { onlyActiveTasks = event.target.checked; renderListView(); });
+  document.getElementById('onlyActiveTasks').addEventListener('change', event => { onlyActiveTasks = event.target.checked; saveListPreferences(); renderListView(); });
+  document.getElementById('listPriorityFilter').addEventListener('change', event => { listPriorityFilter = event.target.value; saveListPreferences(); renderListView(); });
+  document.getElementById('listSearchFilter').addEventListener('input', event => { listSearchFilter = event.target.value; saveListPreferences(); renderListView(); });
+  document.getElementById('listColumnOptions').addEventListener('change', event => {
+    const input = event.target.closest('[data-list-column-toggle]');
+    if (!input) return;
+    const key = input.dataset.listColumnToggle;
+    hiddenListColumns = input.checked ? hiddenListColumns.filter(item => item !== key) : [...new Set([...hiddenListColumns, key])];
+    saveListPreferences(); renderListView();
+  });
   document.getElementById('excludeDoneTasksGantt').addEventListener('change', event => setExcludeDoneFilter(event.target.checked));
   document.getElementById('ganttShowTrackedTime').addEventListener('change', async event => {
     ganttShowTrackedTime = event.target.checked;
@@ -452,6 +479,169 @@ function setupEventListeners() {
   ganttViewport.addEventListener('dragover', handleGanttDragOver);
   ganttViewport.addEventListener('dragleave', handleGanttDragLeave);
   ganttViewport.addEventListener('drop', handleGanttDrop);
+}
+
+async function handlePasskeyLogin() {
+  const error = gateLoginError;
+  error.classList.add('hidden');
+  try {
+    if (!browserSupportsWebAuthn()) throw new Error('This browser does not support passkeys. Use your password to sign in.');
+    const username = document.getElementById('gateUsername').value.trim();
+    const { challengeId, options } = await api('/api/auth/passkeys/login/options', { method: 'POST', body: JSON.stringify({ username }) });
+    const response = await startAuthentication({ optionsJSON: options });
+    const result = await api('/api/auth/passkeys/login/verify', { method: 'POST', body: JSON.stringify({ challengeId, response }) });
+    currentUser = result.user;
+    userDisplayName.textContent = currentUser.name;
+    userRoleSubtext.textContent = currentUser.systemRole === 'admin' ? '(System Admin)' : '';
+    syncAccountControls();
+    hideAuthGate();
+    gateLoginForm.reset();
+    await loadProjects();
+  } catch (err) {
+    error.textContent = err.message || 'Passkey sign-in failed.';
+    error.classList.remove('hidden');
+  }
+}
+
+async function refreshPasskeyList() {
+  const list = document.getElementById('passkeyList');
+  const status = document.getElementById('passkeyStatus');
+  if (!list || !currentUser) return;
+  try {
+    const passkeys = await api('/api/auth/passkeys');
+    list.replaceChildren();
+    if (!passkeys.length) list.textContent = 'No passkeys added yet.';
+    passkeys.forEach(passkey => {
+      const row = document.createElement('div');
+      row.className = 'passkey-row';
+      const label = document.createElement('span');
+      label.textContent = `${passkey.name}${passkey.backed_up ? ' · synced' : ''}`;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-secondary';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', async () => {
+        if (!confirm(`Remove passkey “${passkey.name}”?`)) return;
+        const password = prompt('Enter your current password to remove this passkey.');
+        if (password === null) return;
+        try { await api(`/api/auth/passkeys/${encodeURIComponent(passkey.id)}`, { method: 'DELETE', body: JSON.stringify({ password }) }); await refreshPasskeyList(); }
+        catch (err) { status.textContent = err.message; }
+      });
+      row.append(label, remove);
+      list.appendChild(row);
+    });
+  } catch (err) { status.textContent = err.message; }
+}
+
+async function addPasskey() {
+  const status = document.getElementById('passkeyStatus');
+  status.textContent = '';
+  try {
+    if (!browserSupportsWebAuthn()) throw new Error('This browser does not support passkeys.');
+    const passwordInput = document.getElementById('passkeyCurrentPassword');
+    const password = passwordInput.value;
+    if (!password) throw new Error('Enter your current password to continue.');
+    const name = prompt('Name this passkey (for example, “Laptop”):', 'My passkey');
+    if (name === null) return;
+    const { challengeId, options } = await api('/api/auth/passkeys/register/options', { method: 'POST', body: JSON.stringify({ password }) });
+    const response = await startRegistration({ optionsJSON: options });
+    await api('/api/auth/passkeys/register/verify', { method: 'POST', body: JSON.stringify({ challengeId, response, name }) });
+    passwordInput.value = '';
+    status.textContent = 'Passkey added.';
+    await refreshPasskeyList();
+  } catch (err) { status.textContent = err.message || 'Could not add passkey.'; }
+  finally { document.getElementById('passkeyCurrentPassword').value = ''; }
+}
+
+async function openPersonalLists() {
+  const modal = document.getElementById('personalListsModal');
+  modal.classList.remove('hidden');
+  document.getElementById('personalListStatus').textContent = 'Loading lists…';
+  try {
+    personalLists = await api('/api/personal-lists');
+    if (!personalLists.some(list => list.id === activePersonalListId)) activePersonalListId = personalLists[0]?.id || '';
+    renderPersonalLists();
+    document.getElementById('personalListStatus').textContent = personalLists.length ? '' : 'Create a to-do or shopping list to get started.';
+  } catch (error) { document.getElementById('personalListStatus').textContent = error.message; }
+}
+
+function renderPersonalLists() {
+  const select = document.getElementById('personalListSelect');
+  select.replaceChildren(new Option('Choose a list', ''), ...personalLists.map(list => new Option(`${list.title} · ${list.list_type === 'shopping' ? 'Shopping' : 'To-do'}`, list.id)));
+  select.value = activePersonalListId;
+  renderPersonalListEditor();
+}
+
+function renderPersonalListEditor() {
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  const editor = document.getElementById('personalListEditor');
+  editor.hidden = !list;
+  if (!list) return;
+  document.getElementById('personalListTitle').value = list.title;
+  const items = document.getElementById('personalListItems');
+  items.replaceChildren();
+  [...list.items].sort((a, b) => a.position - b.position).forEach(item => {
+    const row = document.createElement('div'); row.className = 'personal-list-item';
+    const checked = document.createElement('input'); checked.type = 'checkbox'; checked.checked = item.checked; checked.dataset.itemId = item.id; checked.setAttribute('aria-label', `Mark ${item.title} complete`);
+    const title = document.createElement('input'); title.type = 'text'; title.value = item.title; title.maxLength = 200; title.dataset.itemId = item.id; title.setAttribute('aria-label', 'List item');
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.textContent = 'Remove'; remove.dataset.removeItemId = item.id;
+    row.append(checked, title, remove); items.append(row);
+  });
+}
+
+async function createPersonalList(event) {
+  event.preventDefault();
+  const titleInput = document.getElementById('newPersonalListTitle');
+  try {
+    const created = await api('/api/personal-lists', { method: 'POST', body: JSON.stringify({ title: titleInput.value.trim(), list_type: document.getElementById('newPersonalListType').value }) });
+    personalLists.push(created); activePersonalListId = created.id; titleInput.value = ''; renderPersonalLists();
+    document.getElementById('personalListStatus').textContent = 'List created and synced to your account.';
+  } catch (error) { document.getElementById('personalListStatus').textContent = error.message; }
+}
+
+async function saveActivePersonalList() {
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  if (!list) return;
+  list.title = document.getElementById('personalListTitle').value.trim() || list.title;
+  try {
+    const result = await api(`/api/personal-lists/${encodeURIComponent(list.id)}`, { method: 'PUT', body: JSON.stringify({ title: list.title, items: list.items, revision: list.revision }) });
+    list.revision = result.revision; renderPersonalLists(); document.getElementById('personalListStatus').textContent = 'Saved.';
+  } catch (error) {
+    document.getElementById('personalListStatus').textContent = `${error.message} Reload the lists to get the latest copy.`;
+  }
+}
+
+async function addPersonalListItem(event) {
+  event.preventDefault();
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  const input = document.getElementById('newPersonalListItem');
+  if (!list || !input.value.trim()) return;
+  list.items.push({ id: crypto.randomUUID(), title: input.value.trim(), checked: false, position: list.items.length }); input.value = '';
+  renderPersonalListEditor(); await saveActivePersonalList();
+}
+
+async function handlePersonalListItemChange(event) {
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  const itemId = event.target.dataset.itemId || event.target.dataset.removeItemId;
+  if (!list || !itemId) return;
+  const row = event.target.closest('.personal-list-item');
+  if (event.target.dataset.removeItemId) list.items = list.items.filter(item => item.id !== itemId);
+  else {
+    const item = list.items.find(entry => entry.id === itemId);
+    if (item && event.target.type === 'checkbox') item.checked = event.target.checked;
+    else if (item) item.title = event.target.value.trim() || item.title;
+  }
+  renderPersonalListEditor(); await saveActivePersonalList();
+}
+
+async function deletePersonalList() {
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  if (!list || !confirm(`Delete “${list.title}” and its items?`)) return;
+  try {
+    await api(`/api/personal-lists/${encodeURIComponent(list.id)}`, { method: 'DELETE' });
+    personalLists = personalLists.filter(item => item.id !== list.id); activePersonalListId = personalLists[0]?.id || ''; renderPersonalLists();
+    document.getElementById('personalListStatus').textContent = 'List deleted.';
+  } catch (error) { document.getElementById('personalListStatus').textContent = error.message; }
 }
 
 function handleModalKeyboardShortcuts(event) {
@@ -488,6 +678,7 @@ function handleModalKeyboardShortcuts(event) {
 
 function closeChangePasswordModal() {
   document.getElementById('changePasswordModal').classList.add('hidden');
+  document.getElementById('passkeyCurrentPassword').value = '';
 }
 
 function closeEmailPreferencesModal() {
@@ -949,6 +1140,10 @@ function loadListPreferences() {
   activeListEditor = null;
   listSortState = [{ key: 'status', dir: 'asc' }];
   excludeDoneFromList = false;
+  onlyActiveTasks = false;
+  hiddenListColumns = [];
+  listPriorityFilter = '';
+  listSearchFilter = '';
   try {
     const saved = JSON.parse(localStorage.getItem(listPreferencesKey()) || 'null');
     if (saved && Array.isArray(saved.sort)) {
@@ -960,13 +1155,23 @@ function loadListPreferences() {
         .slice(0, 20);
     }
     excludeDoneFromList = saved?.excludeDone === true;
+    onlyActiveTasks = saved?.onlyActive === true;
+    hiddenListColumns = Array.isArray(saved?.hiddenColumns) ? saved.hiddenColumns.filter(key => typeof key === 'string').slice(0, 100) : [];
+    listPriorityFilter = ['urgent', 'high', 'medium', 'low', 'none'].includes(saved?.priority) ? saved.priority : '';
+    listSearchFilter = typeof saved?.search === 'string' ? saved.search.slice(0, 120) : '';
   } catch {
     // Keep defaults when browser storage is unavailable or malformed.
   }
   const listFilter = document.getElementById('excludeDoneTasks');
   const ganttFilter = document.getElementById('excludeDoneTasksGantt');
   if (listFilter) listFilter.checked = excludeDoneFromList;
+  const activeFilter = document.getElementById('onlyActiveTasks');
+  if (activeFilter) activeFilter.checked = onlyActiveTasks;
   if (ganttFilter) ganttFilter.checked = excludeDoneFromList;
+  const priorityFilter = document.getElementById('listPriorityFilter');
+  const searchFilter = document.getElementById('listSearchFilter');
+  if (priorityFilter) priorityFilter.value = listPriorityFilter;
+  if (searchFilter) searchFilter.value = listSearchFilter;
 }
 
 function saveListPreferences() {
@@ -974,7 +1179,11 @@ function saveListPreferences() {
   try {
     localStorage.setItem(listPreferencesKey(), JSON.stringify({
       sort: listSortState,
-      excludeDone: excludeDoneFromList
+      excludeDone: excludeDoneFromList,
+      onlyActive: onlyActiveTasks,
+      hiddenColumns: hiddenListColumns,
+      priority: listPriorityFilter,
+      search: listSearchFilter
     }));
   } catch {
     // The current session still uses the selected options if storage is unavailable.
@@ -4249,11 +4458,12 @@ function renderFolderView() {
     generalBlock.className = 'folder-node root-folder';
     generalBlock.innerHTML = `
       <div class="folder-header-row">
-        <div class="folder-title-left">
+        <div class="folder-name-cell folder-title-left">
           <span class="folder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg></span>
-          <strong>General Tasks (Unfiled)</strong>
-          <span class="badge badge-dep">${pluralize(unassignedTasks.length, 'task')}</span>
+          <strong class="folder-title-text" title="General Tasks (Unfiled)">General Tasks (Unfiled)</strong>
         </div>
+        <div class="folder-weight-cell"><span class="grid-placeholder">—</span></div><div class="folder-rules-cell"><span class="grid-placeholder">—</span></div><div class="folder-grade-cell"><span class="grid-placeholder">—</span></div>
+        <div class="folder-count-cell">${pluralize(unassignedTasks.length, 'task')}</div><div class="folder-actions-right"></div>
       </div>
       <div class="folder-content-area" id="tasks-unfiled"></div>
     `;
@@ -4287,7 +4497,7 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
   node.dataset.folderId = folder.id;
   const isRoot = depth === 0;
   node.className = `folder-node ${isRoot ? 'root-folder' : 'sub-folder'}`;
-  node.style.marginLeft = `${depth * 20}px`;
+  node.style.setProperty('--folder-depth', depth);
   node.style.setProperty('--folder-color', getFolderDisplayColor(folder));
 
   const folderIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>';
@@ -4311,15 +4521,15 @@ function renderFolderNode(folder, depth, gradeData, folderIndex) {
 
   node.innerHTML = `
     <div class="folder-header-row">
-      <div class="folder-title-left">
+      <div class="folder-name-cell folder-title-left">
         <button type="button" class="folder-collapse-toggle" aria-expanded="true" aria-label="Collapse ${escapeHtml(folder.name)}">▾</button>
         <span class="folder-icon">${folderIcon}</span>
-        <strong>${escapeHtml(folder.name)}</strong>
-        ${weightBadge}
-        ${dropRuleBadges}
-        ${gradeBadge}
-        <span class="task-count">${pluralize(folderStats.totalCount, 'task')}</span>
+        <strong class="folder-title-text" title="${escapeHtml(folder.name)}">${escapeHtml(folder.name)}</strong>
       </div>
+      <div class="folder-weight-cell">${weightBadge || '<span class="grid-placeholder">—</span>'}</div>
+      <div class="folder-rules-cell">${dropRuleBadges || '<span class="grid-placeholder">—</span>'}</div>
+      <div class="folder-grade-cell">${gradeBadge || '<span class="grid-placeholder">—</span>'}</div>
+      <div class="folder-count-cell">${pluralize(folderStats.totalCount, 'task')}</div>
       <div class="folder-actions-right">
         <button class="btn-icon-subtle edit-required" title="Add Task in this Folder" data-action="add-task">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="w-4 h-4"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
@@ -4572,19 +4782,15 @@ function createTaskTreeRow(task) {
 
   row.innerHTML = `
     <div class="tree-task-main">
-      <input type="checkbox" class="tree-task-select" aria-label="Select ${escapeHtml(task.title)}" ${selectedTaskIds.has(task.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}>
-      <span class="badge badge-${task.status}">${escapeHtml(getTaskStatusLabel(task))}</span>
-      <span class="tree-task-title">${escapeHtml(task.title)}</span>
-      <span class="badge badge-${task.priority}">${task.priority}</span>
-      ${taskIsGraded && task.never_drop ? '<span class="badge badge-custom">Never drop</span>' : ''}
-      ${cfChips}
+      <div class="tree-task-status"><input type="checkbox" class="tree-task-select" aria-label="Select ${escapeHtml(task.title)}" ${selectedTaskIds.has(task.id) ? 'checked' : ''} ${currentProjectAccess === 'none' ? 'disabled' : ''}><span class="badge badge-${task.status}">${escapeHtml(getTaskStatusLabel(task))}</span></div>
+      <span class="tree-task-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
+      <span class="tree-task-priority"><span class="badge badge-${task.priority}">${task.priority}</span>${taskIsGraded && task.never_drop ? '<span class="badge badge-custom">Never drop</span>' : ''}${cfChips ? `<span class="tree-task-custom-fields" title="Custom fields">${cfChips}</span>` : ''}</span>
     </div>
     <div class="tree-task-meta">
-      ${taskIsGraded ? `<span class="tree-task-grade">Score: <strong>${gradeText}</strong></span>` : ''}
-      <span class="tree-task-date">Due: ${escapeHtml(displayTask.due_date ? formatTaskDateAndTime(displayTask.due_date, displayTask.due_time) : 'No due date')}</span>
-      <span class="tree-task-progress">${task.progress}%</span>
-      ${hasProjectEditAccess() ? `<button class="btn-secondary start-task-time" type="button" data-start-task-time="${escapeHtml(task.id)}" aria-label="Start tracking ${escapeHtml(task.title)}">Track</button>` : ''}
-      <button class="btn-secondary edit-required" style="padding: 2px 8px; font-size: 0.75rem;" data-action="edit-task">Edit</button>
+      <span class="tree-task-grade">${taskIsGraded ? `Score: <strong>${gradeText}</strong>` : '<span class="grid-placeholder">—</span>'}</span>
+      <span class="tree-task-date" title="${escapeHtml(displayTask.due_date ? formatTaskDateAndTime(displayTask.due_date, displayTask.due_time) : 'No due date')}">${escapeHtml(displayTask.due_date ? formatTaskDateAndTime(displayTask.due_date, displayTask.due_time) : 'No due date')}</span>
+      <span class="tree-task-progress">${Number(task.progress) || 0}%</span>
+      <span class="tree-task-actions">${hasProjectEditAccess() ? `<button class="btn-secondary start-task-time" type="button" data-start-task-time="${escapeHtml(task.id)}" aria-label="Start tracking ${escapeHtml(task.title)}">Track</button>` : ''}<button class="btn-secondary edit-required" style="padding: 2px 8px; font-size: 0.75rem;" data-action="edit-task">Edit</button></span>
     </div>
   `;
 
@@ -4890,6 +5096,18 @@ function renderListView() {
     ['Grade / Score', 'grade'], ['Dependencies', null], ['Progress', 'progress'],
     ...customFields.map(field => [field.name, `custom:${field.id}`]), ['Actions', null]
   ].filter(([label]) => label !== 'Grade / Score' || hasGradedCategories());
+  const columnKey = ([label, key]) => key || `label:${label}`;
+  const hiddenColumns = new Set(hiddenListColumns);
+  const columnOptions = document.getElementById('listColumnOptions');
+  columnOptions.replaceChildren();
+  cols.forEach(column => {
+    const [label] = column;
+    const id = `list-column-${columnKey(column).replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+    const option = document.createElement('label');
+    option.className = 'list-column-option';
+    option.innerHTML = `<input id="${escapeHtml(id)}" type="checkbox" data-list-column-toggle="${escapeHtml(columnKey(column))}" ${hiddenColumns.has(columnKey(column)) ? '' : 'checked'} ${['Select', 'Task Title', 'Actions'].includes(label) ? 'disabled' : ''}><span>${escapeHtml(label)}</span>`;
+    columnOptions.append(option);
+  });
   const columnLabels = new Map(cols.filter(([, key]) => key).map(([label, key]) => [key, label]));
   columnLabels.set('manual_order', 'Saved order');
   sortSummary.textContent = listSortState.length
@@ -4900,12 +5118,20 @@ function renderListView() {
   const existingTaskIds = new Set(tasks.map(task => task.id));
   if (activeListEditor && !existingTaskIds.has(activeListEditor.taskId)) activeListEditor = null;
   selectedTaskIds = new Set([...selectedTaskIds].filter(id => existingTaskIds.has(id)));
-  const visibleTasks = sortedTasks();
+  const searchNeedle = listSearchFilter.trim().toLocaleLowerCase();
+  const visibleTasks = sortedTasks().filter(task => {
+    if (listPriorityFilter && task.priority !== listPriorityFilter) return false;
+    if (!searchNeedle) return true;
+    const searchText = `${task.title || ''} ${getFolderPath(task.folder_id, folders) || ''}`.toLocaleLowerCase();
+    return searchText.includes(searchNeedle);
+  });
   const isEditing = (taskId, field) => activeListEditor?.taskId === taskId && activeListEditor.field === field;
 
   theadRow.innerHTML = '';
   cols.forEach(([label, key]) => {
     const th = document.createElement('th');
+    th.dataset.listColumnKey = columnKey([label, key]);
+    th.hidden = hiddenColumns.has(th.dataset.listColumnKey);
     if (label === 'Select') {
       const selectAll = document.createElement('input');
       selectAll.type = 'checkbox';
@@ -4994,6 +5220,7 @@ function renderListView() {
         ? `<button class="btn-primary edit-required" type="button" title="Save this list edit" data-action="save-list-edit">Save</button>`
         : `<button class="btn-secondary edit-required" type="button" title="Edit task details" data-action="open-task-details">Details</button>`) : '-'}</td>
     `;
+    row.querySelectorAll(':scope > td').forEach((cell, index) => { cell.hidden = hiddenColumns.has(columnKey(cols[index])); });
     row.addEventListener('keydown', event => handleListEditKeydown(event, item.id));
     row.querySelector('.task-select-checkbox').addEventListener('change', event => {
       if (event.target.checked) selectedTaskIds.add(item.id);

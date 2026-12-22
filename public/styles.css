@@ -1227,8 +1227,9 @@ body {
 }
 
 .folder-header-row {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 1rem;
   align-items: center;
   padding: 0.75rem 1rem;
   background: var(--surface-highlight);
@@ -1260,6 +1261,8 @@ body {
   align-items: center;
   gap: 0.6rem;
   font-size: 0.95rem;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .folder-icon {
@@ -1278,7 +1281,15 @@ body {
   display: flex;
   align-items: center;
   gap: 0.4rem;
+  justify-self: end;
 }
+
+.personal-lists-card { width: min(42rem, calc(100vw - 1.5rem)); max-height: min(85vh, 52rem); overflow: auto; }
+.personal-list-create, .personal-list-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.75rem 0; }
+.personal-list-create input, .personal-list-title-row input { flex: 1 1 12rem; min-width: 0; }
+.personal-list-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.5rem; padding: 0.45rem 0; border-bottom: 1px solid var(--border-color); }
+.personal-list-item input[type="checkbox"] { width: 1.15rem; height: 1.15rem; }
+.personal-list-item input[type="checkbox"]:checked + input { text-decoration: line-through; opacity: 0.65; }
 
 .folder-content-area {
   padding: 0.6rem 0.85rem;
@@ -1649,6 +1660,23 @@ body {
   align-items: center;
   gap: 0.4rem;
   white-space: nowrap;
+}
+
+.list-column-options {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 11rem;
+  padding: 0.55rem;
+}
+.list-column-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  white-space: nowrap;
+}
+.task-table th[hidden],
+.task-table td[hidden] {
+  display: none;
 }
 
 .list-sort-summary {
@@ -2783,6 +2811,10 @@ textarea:focus {
     top: calc(100% + 5.35rem);
   }
 
+  .topbar-more-actions[open]>button:nth-of-type(4) {
+    top: calc(100% + 7.9rem);
+  }
+
   .view-switcher {
     grid-column: 1 / -1;
     grid-row: 2;
@@ -3041,6 +3073,57 @@ textarea:focus {
 .time-business-form .schedule-repeat-weekdays label{display:flex;flex-direction:row;align-items:center;gap:.25rem}
 .billing-rate-list{display:grid;grid-template-columns:minmax(0,1fr);gap:.75rem;width:100%}
 .billing-rate-list>label{width:100%;min-width:0;align-items:stretch;overflow-wrap:anywhere}
+
+/* Dense folder and task grids keep every label on a predictable vertical track. */
+.folder-content-area { padding-inline: 0; }
+.folder-header-row {
+  grid-template-columns: minmax(10rem, 2fr) minmax(7rem, 1fr) minmax(7rem, 1fr) minmax(7rem, 1fr) 5.5rem auto;
+  gap: .7rem;
+}
+.folder-title-left { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: .5rem; min-width: 0; flex-wrap: nowrap; }
+.folder-name-cell { padding-left: calc(var(--folder-depth, 0) * 1.15rem); }
+.folder-title-text, .folder-weight-cell, .folder-rules-cell, .folder-grade-cell, .folder-count-cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-title-text { display: block; }
+.folder-weight-cell, .folder-rules-cell, .folder-grade-cell { font-size: .78rem; }
+.folder-weight-cell .badge, .folder-rules-cell .badge, .folder-grade-cell .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-count-cell { text-align: right; color: var(--text-secondary); font-size: .78rem; }
+.folder-actions-right { justify-self: end; white-space: nowrap; }
+.grid-placeholder { visibility: hidden; }
+.tree-task-row { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1.4fr); gap: .7rem; min-width: 0; }
+.tree-task-main { display: grid; grid-template-columns: minmax(6.5rem, .72fr) minmax(0, 1.5fr) minmax(5rem, .65fr); gap: .5rem; min-width: 0; }
+.tree-task-status, .tree-task-priority, .tree-task-actions { display: flex; align-items: center; gap: .35rem; min-width: 0; overflow: hidden; white-space: nowrap; }
+.tree-task-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-task-custom-fields { display: none; }
+.tree-task-meta { display: grid; grid-template-columns: minmax(6.5rem, .8fr) minmax(7rem, 1.2fr) 3.2rem minmax(6rem, auto); gap: .45rem; align-items: center; min-width: 0; }
+.tree-task-grade, .tree-task-date, .tree-task-progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-task-date { text-align: center; }
+.tree-task-progress { text-align: center; }
+.tree-task-actions { justify-content: flex-end; }
+.passkey-manager { border-top: 1px solid var(--border-color); margin-top: 1rem; padding-top: .75rem; }
+.passkey-manager h3 { margin: 0 0 .4rem; }
+.passkey-list { display: grid; gap: .4rem; margin: .6rem 0; }
+.passkey-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+@media (max-width: 900px) {
+  .folder-header-row { grid-template-columns: minmax(8rem, 1.5fr) minmax(5rem, .8fr) minmax(5rem, .8fr) minmax(5rem, .8fr) 4rem auto; gap: .35rem; padding-inline: .55rem; }
+  .folder-name-cell { padding-left: calc(var(--folder-depth, 0) * .55rem); }
+  .folder-actions-right { gap: .1rem; }
+  .tree-task-row { grid-template-columns: minmax(0, 1fr); }
+  .tree-task-main { grid-template-columns: minmax(6rem, .7fr) minmax(0, 1.4fr) minmax(4rem, .5fr); }
+  .tree-task-meta { grid-template-columns: minmax(5rem, .8fr) minmax(7rem, 1.2fr) 3rem minmax(6rem, auto); }
+}
+@media (max-width: 600px) {
+  .folder-header-row { grid-template-columns: minmax(6rem, 1.35fr) minmax(4rem, .75fr) minmax(4rem, .75fr) minmax(4rem, .75fr) 3.3rem auto; gap: .2rem; padding: .55rem .35rem; }
+  .folder-title-left { gap: .2rem; font-size: .8rem; }
+  .folder-icon { width: .9rem; height: .9rem; }
+  .folder-weight-cell, .folder-rules-cell, .folder-grade-cell, .folder-count-cell { font-size: .66rem; }
+  .folder-actions-right { gap: 0; }
+  .folder-actions-right .btn-icon-subtle { padding: .15rem; }
+  .tree-task-row { padding-inline: .45rem; }
+  .tree-task-main { grid-template-columns: 5.5rem minmax(0, 1fr) 3.8rem; gap: .25rem; }
+  .tree-task-status { gap: .15rem; font-size: .72rem; }
+  .tree-task-meta { grid-template-columns: minmax(4rem, .8fr) minmax(6rem, 1.2fr) 2.5rem minmax(5rem, auto); gap: .25rem; font-size: .68rem; }
+  .tree-task-actions button { padding-inline: .35rem !important; }
+}
 .billing-rate-list input{width:100%;max-width:24rem}
 .billing-rate-list input{max-width:10rem}
 .time-billable{align-self:end}

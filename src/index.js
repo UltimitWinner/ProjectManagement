@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { getNextTaskOccurrence } from '../public/task-utils.js';
 
 const app = new Hono();
@@ -1083,6 +1084,29 @@ async function initializeTables(db) {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS user_passkeys (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      credential_id TEXT NOT NULL UNIQUE,
+      public_key TEXT NOT NULL,
+      counter INTEGER NOT NULL DEFAULT 0,
+      transports_json TEXT NOT NULL DEFAULT '[]',
+      device_type TEXT NOT NULL DEFAULT 'singleDevice',
+      backed_up INTEGER NOT NULL DEFAULT 0,
+      name TEXT NOT NULL DEFAULT 'Passkey',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_user_passkeys_user ON user_passkeys(user_id)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS webauthn_challenges (
+      id TEXT PRIMARY KEY,
+      user_id TEXT DEFAULT NULL,
+      challenge TEXT NOT NULL,
+      flow TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expiry ON webauthn_challenges(expires_at)'),
     db.prepare(`CREATE TABLE IF NOT EXISTS auth_rate_limits (
       id TEXT PRIMARY KEY,
       window_start_ms INTEGER NOT NULL,
@@ -1776,6 +1800,211 @@ app.get('/api/auth/me', async (c) => {
     return c.json({ error: 'Unauthenticated. Login required.' }, 401);
   }
   return c.json({ user });
+});
+
+function getWebAuthnContext(c) {
+  const url = new URL(c.req.url);
+  return { rpID: url.hostname, origin: url.origin };
+}
+
+function randomWebAuthnToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function saveWebAuthnChallenge(db, id, userId, flow, challenge) {
+  await db.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ?').bind(Date.now()).run();
+  await db.prepare('INSERT INTO webauthn_challenges (id, user_id, challenge, flow, expires_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(id, userId, challenge, flow, Date.now() + 5 * 60 * 1000).run();
+}
+
+async function consumeWebAuthnChallenge(db, id, flow) {
+  return db.prepare('DELETE FROM webauthn_challenges WHERE id = ? AND flow = ? AND expires_at > ? RETURNING *')
+    .bind(id, flow, Date.now()).first();
+}
+
+app.get('/api/auth/passkeys', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const { results = [] } = await c.env.DB.prepare('SELECT id, name, created_at, device_type, backed_up FROM user_passkeys WHERE user_id = ? ORDER BY created_at DESC').bind(user.id).all();
+  return c.json(results);
+});
+
+app.post('/api/auth/passkeys/register/options', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Sign in with your password before adding a passkey.' }, 401);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Passkey setup is not configured.' }, 503);
+  const body = await c.req.json().catch(() => ({}));
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!password || password.length > 1024) return c.json({ error: 'Confirm your current password before adding a passkey.' }, 400);
+  const enrollmentKey = await rateLimitKey(`passkey-enroll:${user.id}`, c.env.APP_PEPPER);
+  if (await recordLoginAttempt(c.env.DB, `user:${enrollmentKey}`, 8)) return c.json({ error: 'Too many passkey setup attempts. Please wait a minute and try again.' }, 429);
+  const account = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
+  if (!account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+    return c.json({ error: 'Current password is incorrect.' }, 403);
+  }
+  const { rpID } = getWebAuthnContext(c);
+  const { results = [] } = await c.env.DB.prepare('SELECT credential_id, transports_json FROM user_passkeys WHERE user_id = ?').bind(user.id).all();
+  const options = await generateRegistrationOptions({
+    rpName: 'MyPlan', rpID, userName: user.username, userDisplayName: user.name,
+    userID: new TextEncoder().encode(user.id), attestationType: 'none',
+    authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+    excludeCredentials: results.map(row => ({ id: row.credential_id, transports: JSON.parse(row.transports_json || '[]') }))
+  });
+  const challengeId = randomWebAuthnToken();
+  await saveWebAuthnChallenge(c.env.DB, challengeId, user.id, 'register', options.challenge);
+  return c.json({ challengeId, options });
+});
+
+app.post('/api/auth/passkeys/register/verify', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body.challengeId !== 'string' || !body.response || typeof body.name !== 'string') return c.json({ error: 'Invalid passkey response' }, 400);
+  const challenge = await consumeWebAuthnChallenge(c.env.DB, body.challengeId, 'register');
+  if (!challenge || challenge.user_id !== user.id) return c.json({ error: 'Passkey setup expired. Please try again.' }, 400);
+  try {
+    const { rpID, origin } = getWebAuthnContext(c);
+    const verification = await verifyRegistrationResponse({ response: body.response, expectedChallenge: challenge.challenge, expectedOrigin: origin, expectedRPID: rpID, requireUserVerification: true });
+    if (!verification.verified || !verification.registrationInfo) return c.json({ error: 'Passkey verification failed.' }, 400);
+    const info = verification.registrationInfo;
+    const id = crypto.randomUUID();
+    await c.env.DB.prepare(`INSERT INTO user_passkeys (id, user_id, credential_id, public_key, counter, transports_json, device_type, backed_up, name)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, user.id, info.credential.id,
+      Array.from(info.credential.publicKey).join(','), info.credential.counter,
+      JSON.stringify(body.response.response?.transports || []), info.credentialDeviceType,
+      info.credentialBackedUp ? 1 : 0, sanitizeString(body.name, 80) || 'Passkey').run();
+    return c.json({ success: true });
+  } catch (error) {
+    console.error('Passkey registration verification failed', error);
+    return c.json({ error: 'Could not verify or save this passkey.' }, 400);
+  }
+});
+
+app.delete('/api/auth/passkeys/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const password = typeof body.password === 'string' ? body.password : '';
+  const account = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
+  if (!password || !account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+    return c.json({ error: 'Confirm your current password to remove a passkey.' }, 403);
+  }
+  await c.env.DB.prepare('DELETE FROM user_passkeys WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
+  return c.json({ success: true });
+});
+
+app.post('/api/auth/passkeys/login/options', async c => {
+  const db = c.env.DB;
+  await initTables(db);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Passkey sign-in is not configured.' }, 503);
+  const body = await c.req.json().catch(() => ({}));
+  const username = typeof body.username === 'string' ? body.username.trim().slice(0, 80) : '';
+  if (!username) return c.json({ error: 'Enter your username first.' }, 400);
+  const clientIp = c.req.header('cf-connecting-ip') || 'local-client';
+  const ipKey = await rateLimitKey(`ip:${clientIp}`, c.env.APP_PEPPER);
+  const usernameKey = await rateLimitKey(`username:${username.toLowerCase()}`, c.env.APP_PEPPER);
+  const ipLimited = await recordLoginAttempt(db, `ip:${ipKey}`, 20);
+  const userLimited = await recordLoginAttempt(db, `user:${usernameKey}`, 10);
+  if (ipLimited || userLimited) return c.json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' }, 429);
+  const user = await db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').bind(username).first();
+  const creds = user ? await db.prepare('SELECT credential_id, transports_json FROM user_passkeys WHERE user_id = ?').bind(user.id).all() : { results: [] };
+  if (!user || !creds.results.length) return c.json({ error: 'Unable to continue with those account details. Check the username or use password sign-in.' }, 404);
+  const { rpID } = getWebAuthnContext(c);
+  const options = await generateAuthenticationOptions({
+    rpID, userVerification: 'required',
+    allowCredentials: creds.results.map(row => ({ id: row.credential_id, transports: JSON.parse(row.transports_json || '[]') }))
+  });
+  const challengeId = randomWebAuthnToken();
+  await saveWebAuthnChallenge(db, challengeId, user.id, 'login', options.challenge);
+  return c.json({ challengeId, options });
+});
+
+app.post('/api/auth/passkeys/login/verify', async c => {
+  const db = c.env.DB;
+  await initTables(db);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Passkey sign-in is not configured.' }, 503);
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body.challengeId !== 'string' || !body.response) return c.json({ error: 'Invalid passkey response' }, 400);
+  const challenge = await consumeWebAuthnChallenge(db, body.challengeId, 'login');
+  if (!challenge?.user_id) return c.json({ error: 'Passkey sign-in expired. Please try again.' }, 400);
+  try {
+    const row = await db.prepare('SELECT * FROM user_passkeys WHERE credential_id = ? AND user_id = ?').bind(body.response.id, challenge.user_id).first();
+    if (!row) return c.json({ error: 'Passkey not found for this account.' }, 401);
+    const { rpID, origin } = getWebAuthnContext(c);
+    const verification = await verifyAuthenticationResponse({
+      response: body.response, expectedChallenge: challenge.challenge, expectedOrigin: origin, expectedRPID: rpID, requireUserVerification: true,
+      credential: { id: row.credential_id, publicKey: new Uint8Array(row.public_key.split(',').map(Number)), counter: Number(row.counter), transports: JSON.parse(row.transports_json || '[]') }
+    });
+    if (!verification.verified) return c.json({ error: 'Passkey sign-in could not be verified.' }, 401);
+    const authUser = await db.prepare('SELECT id, username, name, system_role FROM users WHERE id = ?').bind(challenge.user_id).first();
+    if (!authUser) return c.json({ error: 'Account not found.' }, 401);
+    await db.prepare('UPDATE user_passkeys SET counter = ?, backed_up = ? WHERE id = ?').bind(verification.authenticationInfo.newCounter, verification.authenticationInfo.credentialBackedUp ? 1 : 0, row.id).run();
+    const token = await signStatelessToken({ id: authUser.id, username: authUser.username, name: authUser.name, systemRole: authUser.system_role || 'user', exp: Date.now() + 7 * 86400000 }, c.env.APP_PEPPER);
+    writeSessionCookie(c, token, 7 * 86400);
+    return c.json({ user: { id: authUser.id, username: authUser.username, name: authUser.name, systemRole: authUser.system_role || 'user' } });
+  } catch (error) {
+    console.error('Passkey login verification failed', error);
+    return c.json({ error: 'Passkey sign-in could not be verified.' }, 401);
+  }
+});
+
+app.get('/api/personal-lists', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const { results = [] } = await c.env.DB.prepare(`SELECT id, title, list_type, items_json, position, revision, updated_at
+    FROM personal_lists WHERE user_id = ? ORDER BY position ASC, updated_at DESC`).bind(user.id).all();
+  return c.json(results.map(row => {
+    let items = [];
+    try { items = JSON.parse(row.items_json); } catch { /* Invalid legacy content is shown as an empty list. */ }
+    return { ...row, items: Array.isArray(items) ? items : [] };
+  }));
+});
+
+app.post('/api/personal-lists', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const title = sanitizeString(body.title || '', 120);
+  const listType = body.list_type === 'shopping' ? 'shopping' : body.list_type === 'tasks' ? 'tasks' : null;
+  if (!title || !listType) return c.json({ error: 'A title and valid list type are required' }, 400);
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM personal_lists WHERE user_id = ?').bind(user.id).first();
+  if (Number(count?.count || 0) >= 100) return c.json({ error: 'You have reached the 100-list limit.' }, 400);
+  const id = crypto.randomUUID();
+  await c.env.DB.prepare('INSERT INTO personal_lists (id, user_id, title, list_type) VALUES (?, ?, ?, ?)').bind(id, user.id, title, listType).run();
+  return c.json({ id, title, list_type: listType, items: [], position: 0, revision: 1 }, 201);
+});
+
+app.put('/api/personal-lists/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const current = await c.env.DB.prepare('SELECT id, revision FROM personal_lists WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).first();
+  if (!current) return c.json({ error: 'List not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const title = sanitizeString(body.title || '', 120);
+  if (!title || !Array.isArray(body.items) || body.items.length > 500 || Number(body.revision) !== Number(current.revision)) {
+    return c.json({ error: Number(body.revision) !== Number(current.revision) ? 'This list changed on another device. Reload before saving.' : 'Invalid list update' }, Number(body.revision) !== Number(current.revision) ? 409 : 400);
+  }
+  const items = [];
+  for (const item of body.items) {
+    if (!item || typeof item.id !== 'string' || typeof item.title !== 'string') return c.json({ error: 'Invalid list item' }, 400);
+    const itemTitle = sanitizeString(item.title, 200);
+    if (!itemTitle) continue;
+    items.push({ id: item.id.slice(0, 80), title: itemTitle, checked: item.checked === true, position: Number.isFinite(Number(item.position)) ? Math.max(0, Math.floor(Number(item.position))) : items.length });
+  }
+  const updated = await c.env.DB.prepare(`UPDATE personal_lists SET title = ?, items_json = ?, revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND user_id = ? AND revision = ?`).bind(title, JSON.stringify(items), current.id, user.id, current.revision).run();
+  if (!updated.meta?.changes) return c.json({ error: 'This list changed on another device. Reload before saving.' }, 409);
+  return c.json({ success: true, revision: Number(current.revision) + 1 });
+});
+
+app.delete('/api/personal-lists/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const deleted = await c.env.DB.prepare('DELETE FROM personal_lists WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
+  if (!deleted.meta?.changes) return c.json({ error: 'List not found' }, 404);
+  return c.json({ success: true });
 });
 
 app.get('/api/notifications/preferences', async (c) => {
