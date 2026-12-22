@@ -193,6 +193,8 @@ async function initialize() {
     el('answerInvite').addEventListener('click', answerPeerInvite);
     el('acceptReply').addEventListener('click', acceptPeerReply);
     el('copyReply').addEventListener('click', copyReplyCode);
+    el('shareReplyCode').addEventListener('click', shareReplyCode);
+    el('shareReplyCode').hidden = typeof navigator.share !== 'function';
     el('documentFormattingToolbar').addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });
     el('documentFormattingToolbar').addEventListener('click', applyDocumentToolbar);
     document.addEventListener('selectionchange', updateToolbarState);
@@ -1043,6 +1045,7 @@ function renderCollaborationRoleControls() {
   el('acceptReply').hidden = collaborator;
   el('replyOutput').closest('label').hidden = host;
   el('copyReply').hidden = host;
+  el('shareReplyCode').hidden = host || typeof navigator.share !== 'function';
   el('exportMarkdown').hidden = collaborator && !offlineCopyApproved;
   el('deleteDocument').hidden = collaborator;
   el('finishCollaboration').hidden = !host;
@@ -3509,7 +3512,8 @@ async function connectToRoom(room, sharedSecret) {
   const diagnosticTimer = setTimeout(() => {
     diagnostics.timedOut = true;
     if (isCollaboratorSession && !hostSeen) {
-      handleCollaboratorConnectionEnd('CONNECTION-FAILED-001', 'The owner could not be reached. The shared editor has been closed because changes cannot be delivered.');
+      diagnostics.waitingForHost = true;
+      renderPeerStatus();
       return;
     }
     renderPeerStatus();
@@ -3683,7 +3687,8 @@ function renderPeerStatus() {
         try { host = new URL(connection.url).host; } catch { /* Keep the raw endpoint for diagnostics. */ }
         return `${host} ${connection.connected ? 'connected' : 'unreachable'}`;
       }).join(', ');
-      return `SIGNAL-001: No signaling WebSocket is connected. Endpoints: ${endpoints || 'none reported'}. Check the browser console for a Content Security Policy or network error; try another network or disable VPN/firewall filtering for these hosts.`;
+      const waitNote = item.waitingForHost ? ' The guest session is still open; share the reply code and wait for host approval.' : '';
+      return `SIGNAL-001: No signaling WebSocket is connected. Endpoints: ${endpoints || 'none reported'}. Check the browser console for a Content Security Policy or network error; try another network or disable VPN/firewall filtering for these hosts.${waitNote}`;
     }
     if (item.announcedPeers === 0) return 'SIGNAL-002: Signaling is reachable, but no peer was discovered. Confirm the guest is still connected and the reply matches this invite; otherwise create a fresh invite and reply.';
     return 'WEBRTC-ICE-001: A peer was discovered, but the direct channel did not open. The network may block WebRTC/UDP; this beta has no TURN relay.';
@@ -3694,6 +3699,16 @@ function renderPeerStatus() {
 
 async function copyReplyCode() {
   await copyCode(el('replyOutput'));
+}
+async function shareReplyCode() {
+  const code = el('replyOutput').value;
+  if (!code) return updatePeerStatus('Join an invite first to create a reply code.');
+  if (typeof navigator.share !== 'function') return copyReplyCode();
+  try {
+    await navigator.share({ title: 'MyPlan collaboration reply code', text: code });
+  } catch (error) {
+    if (error.name !== 'AbortError') updatePeerStatus(`Could not open the share sheet: ${error.message}. Use Copy reply code instead.`);
+  }
 }
 async function copyCode(field) {
   try {
