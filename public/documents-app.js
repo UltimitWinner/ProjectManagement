@@ -243,8 +243,8 @@ async function initialize() {
     el('vaultDescription').textContent = pendingPeerInvite
       ? 'This invitation can be joined as a temporary guest. No long-term encrypted storage is needed; only the document owner keeps the saved copy.'
       : vaultMeta
-      ? 'Enter your vault passphrase to unlock documents stored only in this browser.'
-      : 'Create an encrypted vault. Document content and titles are encrypted before they are saved on this device.';
+      ? 'Enter the vault username and password created for this browser. These credentials are separate from your MyPlan account.'
+      : 'Create a local username and password for an encrypted vault. These credentials are separate from your MyPlan account.';
     el('vaultForm').hidden = Boolean(pendingPeerInvite);
     el('joinInviteAsGuest').hidden = !pendingPeerInvite;
     el('guestSessionHint').hidden = !pendingPeerInvite;

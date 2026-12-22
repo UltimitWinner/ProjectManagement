@@ -44,6 +44,8 @@
     </section>
   </main>
 
+  <input id="vaultBackupFile" type="file" accept=".json,application/json" hidden>
+
   <main id="documentsApp" class="documents-layout" hidden>
     <div id="libraryBackdrop" class="library-backdrop" hidden></div>
     <aside id="documentsLibrary" class="documents-library" aria-label="Local documents">
@@ -55,7 +57,6 @@
         <button class="btn-secondary" id="downloadVaultBackup" type="button">Download encrypted backup</button>
         <button class="btn-secondary" id="restoreBackupLibrary" type="button">Restore backup</button>
       </div>
-      <input id="vaultBackupFile" type="file" accept=".json,application/json" hidden>
       <label class="document-import-button">Import Markdown<input id="importMarkdown" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain"></label>
       <label class="document-import-button">Import encrypted document<input id="importEncryptedDocument" type="file" accept=".myplan,application/json" hidden></label>
       <p id="libraryEmptyState" class="library-empty-state" hidden>No saved documents yet. Create one or import a Markdown file.</p>
