@@ -143,6 +143,8 @@
 .documents-dialog { position: fixed; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: min(46rem, calc(100vw - 2rem)); max-width: none; max-height: min(88dvh, 58rem); margin: 0; box-sizing: border-box; padding: 1.1rem; overflow: auto; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-secondary); color: var(--text-primary); box-shadow: 0 1rem 4rem #0005; }
 .documents-dialog::backdrop { background: #0008; backdrop-filter: blur(2px); }
 .compact-dialog { width: min(32rem, calc(100vw - 2rem)); }
+.secret-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.secret-actions span { flex: 1 1 100%; color: var(--text-secondary); font-size: .82rem; }
 .dialog-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
 .dialog-heading h2 { margin: 0 0 .25rem; font-size: 1.2rem; }
 .dialog-heading p { margin: 0; color: var(--text-secondary); font-size: .88rem; line-height: 1.45; }
@@ -162,9 +164,9 @@
 .recent-contact-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recent-contact-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
 .recent-contact-actions button { min-height: 2.1rem; padding: .25rem .5rem; font-size: .76rem; }
-.invite-share-extras { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr); align-items: center; gap: .7rem; padding: .6rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-primary); }
+.invite-share-extras { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: .7rem; padding: .6rem; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-primary); }
 .invite-qr-wrap { display: grid; justify-items: center; min-width: 0; }
-.invite-qr-wrap canvas { width: min(100%, 17rem); height: auto; padding: .35rem; border-radius: .4rem; background: #fff; image-rendering: pixelated; }
+.invite-qr-wrap img { display: block; width: min(100%, 26rem); height: auto; padding: .35rem; border-radius: .4rem; background: #fff; image-rendering: crisp-edges; }
 .invite-qr-wrap p { margin: .2rem 0; color: var(--text-secondary); font-size: .76rem; text-align: center; }
 .invite-share-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 .invite-share-actions a { display: inline-flex; align-items: center; padding: .35rem .65rem; text-decoration: none; }

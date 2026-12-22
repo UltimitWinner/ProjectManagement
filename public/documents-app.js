@@ -89,6 +89,7 @@ let offlineStorageAction = null;
 let roomSynced = false;
 let selectedBackupFile = null;
 let selectedEncryptedDocumentFile = null;
+let currentInviteQrSvg = '';
 const decryptedChatMessages = new Map();
 let sessionSigningIdentity = null;
 
@@ -159,9 +160,24 @@ async function initialize() {
       const passphrase = generateMemorablePassphrase();
       el('encryptedDocumentPassphrase').value = passphrase;
       el('encryptedDocumentPassphraseConfirm').value = passphrase;
+      el('encryptedDocumentPassphrase').type = 'text';
+      el('toggleDocumentPassphrase').textContent = 'Hide passphrase';
+      el('toggleDocumentPassphrase').setAttribute('aria-pressed', 'true');
+      el('documentPassphraseStatus').textContent = 'Generated passphrase is visible. Copy and save it before downloading.';
     });
+    el('toggleDocumentPassphrase').addEventListener('click', toggleDocumentPassphraseVisibility);
+    el('copyDocumentPassphrase').addEventListener('click', () => copyDocumentPassphrase().catch(() => {
+      el('documentPassphraseStatus').textContent = 'Could not copy automatically. Select the visible passphrase and copy it manually.';
+    }));
     el('closeEncryptedDocument').addEventListener('click', () => el('encryptedDocumentDialog').close());
-    el('encryptedDocumentDialog').addEventListener('close', () => { el('encryptedDocumentForm').reset(); el('encryptedDocumentError').hidden = true; });
+    el('encryptedDocumentDialog').addEventListener('close', () => {
+      el('encryptedDocumentForm').reset();
+      el('encryptedDocumentPassphrase').type = 'password';
+      el('toggleDocumentPassphrase').textContent = 'Show passphrase';
+      el('toggleDocumentPassphrase').setAttribute('aria-pressed', 'false');
+      el('documentPassphraseStatus').textContent = '';
+      el('encryptedDocumentError').hidden = true;
+    });
     el('importEncryptedDocument').addEventListener('change', chooseEncryptedDocumentImport);
     el('importEncryptedDocumentForm').addEventListener('submit', importEncryptedDocument);
     el('closeImportEncryptedDocument').addEventListener('click', () => el('importEncryptedDocumentDialog').close());
@@ -2859,6 +2875,38 @@ function openEncryptedDocumentExport() {
   el('encryptedDocumentDialog').showModal();
 }
 
+function toggleDocumentPassphraseVisibility() {
+  const input = el('encryptedDocumentPassphrase');
+  const visible = input.type === 'text';
+  input.type = visible ? 'password' : 'text';
+  el('toggleDocumentPassphrase').textContent = visible ? 'Show passphrase' : 'Hide passphrase';
+  el('toggleDocumentPassphrase').setAttribute('aria-pressed', String(!visible));
+}
+
+async function copyDocumentPassphrase() {
+  const input = el('encryptedDocumentPassphrase');
+  if (!input.value) {
+    el('documentPassphraseStatus').textContent = 'Generate or enter a passphrase first.';
+    return;
+  }
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
+    await navigator.clipboard.writeText(input.value);
+    el('documentPassphraseStatus').textContent = 'Passphrase copied. Save it somewhere safe before sharing the encrypted file.';
+  } catch {
+    input.type = 'text';
+    el('toggleDocumentPassphrase').textContent = 'Hide passphrase';
+    el('toggleDocumentPassphrase').setAttribute('aria-pressed', 'true');
+    input.focus();
+    input.select();
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch { /* Manual copy remains available from the selected field. */ }
+    el('documentPassphraseStatus').textContent = copied
+      ? 'Passphrase copied. Save it somewhere safe before sharing the encrypted file.'
+      : 'Passphrase selected. Press Ctrl+C or use Copy from the context menu.';
+  }
+}
+
 async function exportEncryptedDocument(event) {
   event.preventDefault();
   const passphrase = el('encryptedDocumentPassphrase').value;
@@ -3181,19 +3229,31 @@ async function createPeerInvite({ skipMergeCheck = false } = {}) {
 }
 
 async function renderInviteQr(inviteUrl) {
-  const canvas = el('inviteQrCanvas');
+  const image = el('inviteQrImage');
   try {
-    await QRCode.toCanvas(canvas, inviteUrl, { errorCorrectionLevel: 'L', margin: 2, width: 280, color: { dark: '#111827', light: '#ffffff' } });
-    el('inviteQrStatus').textContent = 'Scan this code with a camera to open the invite. The QR code is generated on this device.';
+    currentInviteQrSvg = await QRCode.toString(inviteUrl, {
+      type: 'svg', errorCorrectionLevel: 'L', margin: 4, width: 600,
+      color: { dark: '#111827', light: '#ffffff' }
+    });
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(currentInviteQrSvg)}`;
+    image.hidden = false;
+    const version = QRCode.create(inviteUrl, { errorCorrectionLevel: 'L' }).version;
+    el('inviteQrStatus').textContent = `Scan this QR version ${version} code with a camera to open the invite. It is generated on this device.`;
   } catch (error) {
+    currentInviteQrSvg = '';
+    image.removeAttribute('src');
     el('inviteQrStatus').textContent = `Could not fit this invite in a QR code: ${error.message}. Copy the link instead.`;
   }
 }
 
 function downloadInviteQr() {
-  const canvas = el('inviteQrCanvas');
-  if (!canvas || !el('inviteLinkOutput').value) return;
-  const link = document.createElement('a'); link.href = canvas.toDataURL('image/png'); link.download = `${safeFilename(activeDoc?.title || 'document')}-invite-qr.png`; link.click();
+  if (!currentInviteQrSvg || !el('inviteLinkOutput').value) return;
+  const blob = new Blob([currentInviteQrSvg], { type: 'image/svg+xml;charset=utf-8' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `${safeFilename(activeDoc?.title || 'document')}-invite-qr.svg`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 async function shareInviteLink() {

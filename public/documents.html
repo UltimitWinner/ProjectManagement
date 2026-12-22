@@ -213,6 +213,7 @@
       <div class="dialog-heading"><div><h2 id="encryptedDocumentTitle">Export encrypted document</h2><p>Choose a memorable passphrase and share it separately with the recipient.</p></div><button id="closeEncryptedDocument" class="btn-secondary dialog-close" type="button">Cancel</button></div>
       <label>Passphrase<input id="encryptedDocumentPassphrase" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
       <button id="generateDocumentPassphrase" class="btn-secondary" type="button">Generate memorable passphrase</button>
+      <div class="secret-actions"><button id="toggleDocumentPassphrase" class="btn-secondary" type="button" aria-pressed="false">Show passphrase</button><button id="copyDocumentPassphrase" class="btn-secondary" type="button">Copy passphrase</button><span id="documentPassphraseStatus" role="status" aria-live="polite"></span></div>
       <label>Confirm passphrase<input id="encryptedDocumentPassphraseConfirm" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
       <p id="encryptedDocumentError" class="vault-error" role="alert" hidden></p>
       <div class="modal-footer"><span class="footer-spacer"></span><button class="btn-primary" type="submit">Encrypt and download</button></div>
@@ -242,7 +243,7 @@
       <label>Invite link<input id="inviteLinkOutput" type="url" readonly placeholder="Create an invite first"></label>
       <button class="btn-secondary" id="copyInviteLink" type="button">Copy invite link</button>
       <div id="inviteShareExtras" class="invite-share-extras" hidden>
-        <div class="invite-qr-wrap"><canvas id="inviteQrCanvas" width="280" height="280" aria-label="QR code for the collaboration invite"></canvas><p id="inviteQrStatus" role="status"></p></div>
+        <div class="invite-qr-wrap"><img id="inviteQrImage" width="600" height="600" alt="QR code for the collaboration invite"><p id="inviteQrStatus" role="status"></p></div>
         <div class="invite-share-actions"><button id="downloadInviteQr" class="btn-secondary" type="button">Download QR image</button><button id="shareInviteLink" class="btn-secondary" type="button" hidden>Share invite…</button><a id="emailInviteLink" class="btn-secondary" href="#">Open email draft</a></div>
       </div>
       <label id="joinInviteLinkLabel">Paste an invite link<input id="joinInviteLinkInput" type="url" inputmode="url" placeholder="https://…?invite=…"></label>
