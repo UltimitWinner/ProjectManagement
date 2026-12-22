@@ -7,7 +7,7 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const esbuild = path.join(projectRoot, 'node_modules', 'esbuild', 'bin', 'esbuild');
 
 execFileSync(process.execPath, [esbuild,
-  'public/documents-app.js', '--bundle', '--format=esm', '--splitting', '--minify',
+  'public/documents-app.js', '--bundle', '--format=esm', '--splitting', '--minify', '--define:global=globalThis',
   '--outdir=public', '--entry-names=documents.bundle', '--chunk-names=chunks/[name]-[hash]',
   '--asset-names=fonts/[name]-[hash]', '--loader:.woff2=file', '--loader:.woff=file', '--loader:.ttf=file'
 ], { cwd: projectRoot, stdio: 'inherit' });
