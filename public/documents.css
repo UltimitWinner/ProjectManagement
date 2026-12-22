@@ -180,6 +180,21 @@
 .offline-copy-request-list { display: grid; gap: .45rem; }
 .offline-copy-request { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .4rem; padding: .5rem; border: 1px solid var(--border-color); border-radius: var(--radius-sm); }
 .offline-copy-request-actions { display: flex; gap: .35rem; }
+.host-collaborator-list { display: grid; gap: .5rem; }
+.host-collaborator-row { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(9rem, auto) auto; align-items: center; gap: .55rem; padding: .6rem; border: 1px solid var(--border-color); border-radius: var(--radius-sm); }
+.host-collaborator-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.host-collaborator-role { display: flex; align-items: center; gap: .35rem; }
+.host-collaborator-role select { max-width: 10rem; }
+@media (max-width: 600px) { .host-collaborator-row { grid-template-columns: minmax(0, 1fr) auto; } .host-collaborator-name { grid-column: 1 / -1; } }
+.edit-suggestion { border-left: 3px solid #d39b35; }
+.edit-suggestion-original { margin: .35rem 0; padding: .35rem .5rem; color: #ffd0d0; background: #512a2a; text-decoration: line-through; white-space: pre-wrap; overflow-wrap: anywhere; }
+.edit-suggestion-proposed { margin: .35rem 0; padding: .35rem .5rem; color: #c7f5d3; background: #1e4930; white-space: pre-wrap; overflow-wrap: anywhere; }
+.edit-suggestion-accepted { border-left-color: #42a66a; }
+.edit-suggestion-rejected { border-left-color: #75808b; opacity: .75; }
+.edit-suggestion-actions { display: flex; gap: .35rem; }
+.inline-edit-suggestion { display: inline; padding: 0 .1rem; border-radius: .2rem; white-space: pre-wrap; }
+.inline-edit-suggestion del { padding: 0 .12rem; color: #ffd0d0; background: #512a2a; text-decoration-thickness: 2px; }
+.inline-edit-suggestion ins { margin-left: .2rem; padding: 0 .12rem; color: #c7f5d3; background: #1e4930; text-decoration: none; }
 .session-closed-state { min-height: 70%; display: grid; align-content: center; justify-items: center; gap: .65rem; padding: 1rem; text-align: center; }
 .session-closed-state h1 { margin: 0; }
 .session-closed-state p { max-width: 38rem; margin: 0; color: var(--text-secondary); line-height: 1.5; }

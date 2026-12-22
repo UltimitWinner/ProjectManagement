@@ -186,7 +186,7 @@
           <details id="documentVideoPanel"><summary>Group video chat</summary><p>Direct peer connections are created when you join. Each participant sends media to the other participants in the collaboration.</p><button class="btn-secondary" id="joinVideoCall" type="button">Join video call</button><button class="btn-secondary" id="leaveVideoCall" type="button" hidden>Leave video call</button><p id="videoCallStatus" role="status"></p><div id="documentVideoGrid" class="document-video-grid"></div></details>
           <details id="documentEvidencePanel"><summary>Agreement evidence</summary><div id="documentEvidenceList" class="collaboration-message-list"></div></details>
           <details id="documentChatPanel"><summary>Chat</summary><div id="documentChatMessages" class="collaboration-message-list" aria-live="polite"></div><form id="documentChatForm"><label>Message<input id="documentChatInput" maxlength="1000" required></label><label>Optional encryption passphrase<input id="documentChatPassphrase" type="password" maxlength="256" autocomplete="new-password" placeholder="Blank sends a normal message"></label><button id="generateChatPassphrase" class="btn-secondary" type="button">Generate memorable passphrase</button><p>Share the passphrase separately. Recipients must enter it to read an encrypted message.</p><button class="btn-secondary" type="submit">Send</button></form></details>
-          <details id="documentCommentsPanel"><summary>Comments</summary><p>Select text in the document to attach a comment, or leave the selection empty for a general comment.</p><div id="documentCommentsList" class="collaboration-message-list" aria-live="polite"></div><form id="documentCommentForm"><label>Comment<textarea id="documentCommentInput" maxlength="4000" required></textarea></label><button class="btn-secondary" type="submit">Add comment</button></form></details>
+          <details id="documentCommentsPanel"><summary>Comments and suggestions</summary><p>Select text before adding a comment or suggesting an edit. Comments and suggestions remain separate from the document until an owner or editor accepts a suggestion.</p><div id="documentCommentsList" class="collaboration-message-list" aria-live="polite"></div><form id="documentCommentForm"><label>Comment<textarea id="documentCommentInput" maxlength="4000" required></textarea></label><button class="btn-secondary" type="submit">Add comment</button></form><form id="suggestEditForm"><label>Suggested replacement for selected text<textarea id="suggestEditInput" maxlength="4000" required></textarea></label><button class="btn-secondary" type="submit">Suggest edit</button></form><div id="suggestedChangesList" class="collaboration-message-list" aria-live="polite"></div></details>
         </section>
       </div>
 
@@ -236,7 +236,7 @@
     <div class="collaboration-grid">
       <label>Host name for this session<input id="collaborationHostName" maxlength="80" placeholder="Name others will acknowledge"></label>
       <label>Your name in this session<input id="collaboratorDisplayName" maxlength="80" placeholder="Name to sign with"></label>
-      <label for="inviteRole">Invite permission<select id="inviteRole"><option value="view">Can view (default)</option><option value="comment">Can comment</option><option value="edit">Can edit</option></select></label>
+      <label for="inviteRole">Invite permission<select id="inviteRole"><option value="view">Can view</option><option value="comment">Can comment and suggest edits</option><option value="edit">Can edit and comment</option></select></label>
       <p class="offline-copy-note">View access disables MyPlan editing controls, but a browser cannot prevent screenshots or copying displayed text.</p>
       <button class="btn-primary" id="createInvite" type="button">Create invite for one person</button>
       <label>Invite link<input id="inviteLinkOutput" type="url" readonly placeholder="Create an invite first"></label>
@@ -270,8 +270,11 @@
         <button class="btn-secondary" id="makeOfflineCopy" type="button" hidden>Save approved local copy</button>
       </div>
       <div id="hostOfflineControls" class="offline-copy-controls" hidden>
+        <h3>Connected collaborator permissions</h3>
+        <p class="offline-copy-note">Change a connected collaborator’s role or grant offline-copy access directly. A copy already saved by a collaborator cannot be remotely removed.</p>
+        <div id="hostCollaboratorList" class="host-collaborator-list"></div>
         <h3>Offline copy requests</h3>
-        <p class="offline-copy-note">Approve a request to record consent for that collaborator's built-in encrypted offline copy. This cannot prevent a connected collaborator from copying content by other means.</p>
+        <p class="offline-copy-note">Collaborators can also request permission while connected.</p>
         <div id="offlineCopyRequestList" class="offline-copy-request-list"></div>
       </div>
       <button class="btn-secondary" id="mergeOfflineCopy" type="button">Merge an offline copy</button>

@@ -52,6 +52,8 @@ let sharedChapters;
 let sharedChapterTexts;
 let sharedChat;
 let sharedComments;
+let sharedSuggestions;
+let sharedEvidence;
 let sharedParticipants;
 let sharedFiles;
 let sharedCallStates;
@@ -66,6 +68,8 @@ let pendingProofReviewHash = null;
 let isSessionHost = false;
 let isCollaboratorSession = false;
 let collaboratorRole = 'edit';
+let selectedDocumentQuote = '';
+let selectedDocumentChapterId = '';
 let collaborationParentBranch = null;
 let collaborationBranch = null;
 let offlineCopyApproved = false;
@@ -120,7 +124,7 @@ async function initialize() {
     el('newDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
     el('emptyNewDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
     el('emptyToggleLibrary').addEventListener('click', toggleLibrary);
-    el('documentTitle').addEventListener('input', () => { if (!activeDoc) return; activeDoc.title = el('documentTitle').value; scheduleSave(); renderLibrary(); });
+    el('documentTitle').addEventListener('input', () => { if (!activeDoc || !canEditDocument()) return; activeDoc.title = el('documentTitle').value; scheduleSave(); renderLibrary(); });
     el('markdownSource').addEventListener('input', updateMarkdown);
     el('chapterTabs').addEventListener('click', handleChapterTabClick);
     el('visualEditor').addEventListener('input', handleVisualInput);
@@ -139,10 +143,12 @@ async function initialize() {
     el('documentChatForm').addEventListener('submit', sendDocumentChatMessage);
     el('generateChatPassphrase').addEventListener('click', () => { el('documentChatPassphrase').value = generateMemorablePassphrase(); el('documentChatPassphrase').focus(); });
     el('documentChatMessages').addEventListener('click', handleEncryptedChatAction);
+    el('suggestedChangesList').addEventListener('click', handleSuggestionAction);
+    el('documentCommentForm').addEventListener('submit', addDocumentComment);
+    el('suggestEditForm').addEventListener('submit', addEditSuggestion);
     el('shareDocumentFile').addEventListener('change', event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) shareDocumentFile(file).catch(error => setFileShareStatus(error.message)); });
     el('joinVideoCall').addEventListener('click', joinVideoCall);
     el('leaveVideoCall').addEventListener('click', leaveVideoCall);
-    el('documentCommentForm').addEventListener('submit', event => { event.preventDefault(); if (!sharedComments || !el('documentCommentInput').value.trim()) return; const selection = window.getSelection()?.toString().trim() || ''; sharedComments.push([{ id: crypto.randomUUID(), text: el('documentCommentInput').value.trim(), quote: selection.slice(0, 500), at: Date.now(), role: isSessionHost ? 'Host' : isCollaboratorSession ? collaboratorRole : 'Owner' }]); el('documentCommentInput').value = ''; renderCollaborationMessages(); });
     el('resolveMergeMarkers').addEventListener('click', resolveExistingMergeMarkers);
     el('deleteDocument').addEventListener('click', deleteDocument);
     el('versionList').addEventListener('click', handleVersionAction);
@@ -199,6 +205,13 @@ async function initialize() {
     el('documentFormattingToolbar').addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });
     el('documentFormattingToolbar').addEventListener('click', applyDocumentToolbar);
     document.addEventListener('selectionchange', updateToolbarState);
+    document.addEventListener('selectionchange', () => {
+      const selection = window.getSelection();
+      if (selection?.rangeCount && el('visualEditor').contains(selection.anchorNode)) {
+        const quote = selection.toString().trim();
+        if (quote) { selectedDocumentQuote = quote; selectedDocumentChapterId = activeDoc?.activeChapterId || ''; }
+      }
+    });
     el('visualEditor').addEventListener('keyup', updateToolbarState);
     el('visualEditor').addEventListener('mouseup', updateToolbarState);
     el('showDocumentView').addEventListener('click', () => setEditorMode('document'));
@@ -233,6 +246,8 @@ async function initialize() {
     el('joinInviteLink').addEventListener('click', joinFromInviteLink);
     el('requestOfflineCopy').addEventListener('click', requestOfflineCopyApproval);
     el('offlineCopyRequestList').addEventListener('click', handleOfflineCopyApproval);
+    el('hostCollaboratorList').addEventListener('change', handleCollaboratorRoleChange);
+    el('hostCollaboratorList').addEventListener('click', handleCollaboratorAccessAction);
     el('recentContactsList').addEventListener('click', handleRecentContactAction);
     document.addEventListener('click', event => {
       const menu = document.querySelector('.document-more-menu');
@@ -474,7 +489,9 @@ async function sha256Hex(value) {
 
 async function signCurrentDocumentState() {
   if (!activeDoc) return;
+  if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can sign document evidence.');
   if (isCollaboratorSession && !roomSynced) return alert('Wait until the shared document has synchronized before signing its state.');
+  if (sharedEvidence) await syncAgreementEvidenceFromShare();
   storeCurrentChapterText();
   const state = { title: el('documentTitle').value.trim() || 'Untitled document', markdown: composeDocumentMarkdown(activeDoc) };
   const documentId = sharedMeta?.get('document-id') || activeDoc.sharedDocumentId || activeDoc.id;
@@ -492,9 +509,18 @@ async function signCurrentDocumentState() {
   const proofRole = isSessionHost ? 'host' : isCollaboratorSession ? collaboratorRole : activeDoc.localSessionIdentity?.role || 'owner';
   const signerName = isSessionHost ? receipt?.invite.hostName : isCollaboratorSession ? activeSessionName : activeDoc.localSessionIdentity?.name || 'Owner';
   const priorProof = [...(activeDoc.evidence || [])].reverse().find(item => item.format === 'myplan-document-state-proof') || null;
-  const statement = { format: 'myplan-document-state-proof', version: 1, documentId, sessionRoom: activeRoom || receipt?.invite.room || null, role: proofRole, signerName, connectionReceipt: receipt, priorProof, stateHash, title: state.title, markdown: state.markdown, signedAt: new Date().toISOString(), publicKey: signer.publicKey };
+  const roleApproval = isCollaboratorSession && activeRoom ? sharedParticipants?.get(`guest:${activeRoom}`) || null : null;
+  const statement = { format: 'myplan-document-state-proof', version: 1, documentId, sessionRoom: activeRoom || receipt?.invite.room || null, role: proofRole, signerName, connectionReceipt: receipt, roleApproval, priorProof, stateHash, title: state.title, markdown: state.markdown, signedAt: new Date().toISOString(), publicKey: signer.publicKey };
   const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, new TextEncoder().encode(canonicalJson(statement))));
-  downloadBlob(new Blob([JSON.stringify({ ...statement, signature: toBase64(signature) }, null, 2)], { type: 'application/json' }), `myplan-state-proof-${stateHash.slice(0, 12)}.json`);
+  const proof = { ...statement, signature: toBase64(signature) };
+  if (isSessionHost || isCollaboratorSession) {
+    if (!sharedEvidence) throw new Error('The collaboration evidence stream is unavailable. Reconnect and try again.');
+    if (!sharedEvidence.toArray().some(item => item.signature === proof.signature)) sharedEvidence.push([proof]);
+    await syncAgreementEvidenceFromShare();
+    updatePeerStatus('Signed state added to the shared agreement evidence.');
+    return;
+  }
+  downloadBlob(new Blob([JSON.stringify(proof, null, 2)], { type: 'application/json' }), `myplan-state-proof-${stateHash.slice(0, 12)}.json`);
 }
 
 async function validateDocumentProof(proof, depth = 0) {
@@ -504,7 +530,13 @@ async function validateDocumentProof(proof, depth = 0) {
   if (await sha256Hex(canonicalJson({ documentId: proof.documentId, title: proof.title, markdown: proof.markdown })) !== proof.stateHash) throw new Error('The document content does not match the signed digest.');
   const key = await crypto.subtle.importKey('jwk', proof.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
   if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, fromBase64(proof.signature), new TextEncoder().encode(canonicalJson(statement)))) throw new Error('The proof signature is invalid.');
-  if (proof.connectionReceipt) await verifyConnectionReceipt(proof.connectionReceipt, proof.publicKey, proof.signerName, proof.role);
+  if (proof.connectionReceipt) {
+    if (proof.roleApproval) {
+      await verifyParticipantRecord(proof.roleApproval, proof.sessionRoom, proof.connectionReceipt.invite.approvalPublicKey);
+      if (proof.roleApproval.role !== proof.role || proof.roleApproval.name !== proof.signerName || canonicalJson(proof.roleApproval.publicKey) !== canonicalJson(proof.publicKey)) throw new Error('The signed role approval does not match this proof signer.');
+      await verifyConnectionReceipt(proof.connectionReceipt, proof.publicKey, proof.signerName, proof.roleApproval.receipt.invite.role);
+    } else await verifyConnectionReceipt(proof.connectionReceipt, proof.publicKey, proof.signerName, proof.role);
+  }
   if (statement.priorProof) {
     await validateDocumentProof(statement.priorProof, depth + 1);
     if (statement.priorProof.documentId !== proof.documentId) throw new Error('Prior proof belongs to a different document.');
@@ -512,8 +544,26 @@ async function validateDocumentProof(proof, depth = 0) {
   return true;
 }
 
+async function syncAgreementEvidenceFromShare() {
+  if (!sharedEvidence || !activeDoc) return;
+  const documentId = sharedMeta?.get('document-id') || activeDoc.sharedDocumentId || (isSessionHost ? activeDoc.id : null);
+  if (!documentId) return;
+  activeDoc.evidence ||= [];
+  for (const proof of sharedEvidence.toArray()) {
+    if (!proof?.signature || proof.documentId !== documentId || activeDoc.evidence.some(item => item.signature === proof.signature)) continue;
+    try {
+      if (proof.format === 'myplan-non-endorsement') await validateNonEndorsement(proof);
+      else await validateDocumentProof(proof);
+      if (!activeDoc.evidence.some(item => item.signature === proof.signature)) activeDoc.evidence.push(proof);
+    } catch { /* Invalid shared evidence is not shown as an agreement record. */ }
+  }
+  renderDocumentEvidence();
+  if (isSessionHost || offlineCopyApproved || offlineCopySaved) scheduleSave();
+}
+
 async function importDocumentProofFile(event) {
   const file = event.target.files?.[0]; event.target.value = '';
+  if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before importing agreement evidence.');
   if (!file || !activeDoc) return;
   if (file.size > 25 * 1024 * 1024) return alert('Proof file is larger than the 25 MB limit.');
   try {
@@ -524,19 +574,23 @@ async function importDocumentProofFile(event) {
     if (proof.documentId !== documentId) throw new Error('This proof belongs to a different document.');
     activeDoc.evidence ||= [];
     if (activeDoc.evidence.some(item => item.signature === proof.signature)) return alert('This proof is already in the document evidence.');
-    activeDoc.evidence.push(proof);
+    if ((isSessionHost || isCollaboratorSession) && sharedEvidence) {
+      if (!sharedEvidence.toArray().some(item => item.signature === proof.signature)) sharedEvidence.push([proof]);
+      await syncAgreementEvidenceFromShare();
+    } else activeDoc.evidence.push(proof);
     await saveDocument(); renderDocumentEvidence();
     if (proof.format === 'myplan-non-endorsement') alert(`Imported ${proof.signerName || 'participant'}’s signed non-endorsement statement. This verifies the statement and key, not the truth of the claim that no signature exists.`);
     else {
       const prior = activeDoc.evidence.filter(item => item.format === 'myplan-document-state-proof' && item.signature !== proof.signature).at(-1);
       storeCurrentChapterText();
       const current = composeDocumentMarkdown(activeDoc);
-      if (current !== proof.markdown && confirm(`Verified proof from ${proof.signerName || 'participant'}. Replace this document's current text with the signed state?`)) {
+      if (current !== proof.markdown && canEditDocument() && confirm(`Verified proof from ${proof.signerName || 'participant'}. Replace this document's current text with the signed state?`)) {
         showVersionDiff(current, proof.markdown, 'Imported signed state changes');
         activeDoc.title = proof.title; el('documentTitle').value = proof.title;
         applyChapterSnapshot([{ id: crypto.randomUUID(), title: 'Imported signed state', markdown: proof.markdown }]);
         await saveDocument();
-      } else if (prior) showVersionDiff(prior.markdown, proof.markdown, 'Imported signed state changes');
+      } else if (current !== proof.markdown) showVersionDiff(current, proof.markdown, canEditDocument() ? 'Imported signed state changes' : 'Verified signed state (view only)');
+      else if (prior) showVersionDiff(prior.markdown, proof.markdown, 'Imported signed state changes');
       else alert(`Imported and verified ${proof.signerName || 'participant'}’s signed state.`);
     }
   } catch (error) { alert(`Could not import proof: ${error.message}`); }
@@ -555,13 +609,25 @@ function renderDocumentEvidence() {
 }
 
 async function exportNonEndorsement() {
-  const proof = [...(activeDoc?.evidence || [])].reverse().find(item => item.format === 'myplan-document-state-proof');
+  if (!activeDoc || !canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can sign evidence.');
+  if (isCollaboratorSession && !roomSynced) return alert('Wait until the shared document has synchronized before signing evidence.');
+  if (sharedEvidence) await syncAgreementEvidenceFromShare();
+  const evidence = sharedEvidence?.toArray() || activeDoc?.evidence || [];
+  const proof = [...evidence].reverse().find(item => item.format === 'myplan-document-state-proof');
   if (!proof) return alert('Import the completed signed document proof first.');
   await validateDocumentProof(proof);
   const signer = await getDocumentSigningIdentity();
   const statement = { format: 'myplan-non-endorsement', version: 1, documentId: proof.documentId, stateHash: proof.stateHash, reviewedSignature: proof.signature, claim: 'This key does not endorse the referenced state and did not sign the included proof.', signerName: isCollaboratorSession ? activeSessionName : activeDoc.localSessionIdentity?.name || 'Owner', connectionReceipt: activeConnectionReceipt || activeDoc.connectionReceipts?.at(-1) || null, signedAt: new Date().toISOString(), publicKey: signer.publicKey };
   const signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer.privateKey, new TextEncoder().encode(canonicalJson(statement)))));
-  downloadBlob(new Blob([JSON.stringify({ ...statement, signature }, null, 2)], { type: 'application/json' }), `myplan-non-endorsement-${proof.stateHash.slice(0, 12)}.json`);
+  const signedEvidence = { ...statement, signature };
+  if (isSessionHost || isCollaboratorSession) {
+    if (!sharedEvidence) throw new Error('The collaboration evidence stream is unavailable. Reconnect and try again.');
+    sharedEvidence.push([signedEvidence]);
+    await syncAgreementEvidenceFromShare();
+    updatePeerStatus('Signed non-endorsement statement added to the shared agreement evidence.');
+    return;
+  }
+  downloadBlob(new Blob([JSON.stringify(signedEvidence, null, 2)], { type: 'application/json' }), `myplan-non-endorsement-${proof.stateHash.slice(0, 12)}.json`);
 }
 
 async function validateNonEndorsement(item) {
@@ -577,6 +643,7 @@ async function validateNonEndorsement(item) {
 async function verifyDocumentProofFile(event) {
   const file = event.target.files?.[0];
   event.target.value = '';
+  if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before reviewing document proofs.');
   if (!file) return;
   try {
     const proof = JSON.parse(await file.text());
@@ -711,7 +778,7 @@ async function lockVault() {
   if (activeDoc) await saveDocument();
   await stopCollaboration();
   if (ydoc) ydoc.destroy();
-  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null; sharedChapterTexts = null; sharedParticipants = null; sharedFiles = null; sharedCallStates = null;
+  ydoc = null; ytext = null; sharedVersions = null; sharedBranches = null; sharedMeta = null; sharedChapterTexts = null; sharedParticipants = null; sharedFiles = null; sharedCallStates = null; sharedSuggestions = null; sharedEvidence = null;
   activeDoc = null; cachedDocs.clear(); vaultKey = null; guestSession = false;
   isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; hostSeen = false; hostPeerId = null; collaboratorSessionEnded = false;
   el('documentsApp').hidden = true; el('vaultGate').hidden = false;
@@ -876,7 +943,7 @@ async function requestOfflineSave() {
 }
 
 async function requestOfflineMerge() {
-  if (!activeDoc) return;
+  if (!canEditDocument() || !activeDoc || !canUseDocumentExport()) return;
   if (!vaultKey) {
     offlineStorageAction = 'merge';
     configureOfflineStorageDialog();
@@ -968,6 +1035,8 @@ function requestOfflineCopyApproval() {
 
 function renderOfflineCopyRequests() {
   if (!offlineRequests || !ydoc) return;
+  const activeRequest = isCollaboratorSession && activeRoom ? offlineRequests.get(`${activeRoom}:${ydoc.clientID}`) : null;
+  if (isCollaboratorSession && activeRequest?.status !== 'approved') offlineCopyApproved = false;
   renderCollaborationRoleControls();
   el('guestOfflineControls').hidden = !isCollaboratorSession;
   el('hostOfflineControls').hidden = !isSessionHost;
@@ -975,6 +1044,7 @@ function renderOfflineCopyRequests() {
     const request = offlineRequests.get(`${activeRoom}:${ydoc.clientID}`);
     if (request?.status === 'approved') {
       offlineCopyApproved = false;
+      renderCollaborationRoleControls();
       el('offlineCopyApprovalStatus').textContent = 'Verifying the document owner’s approval…';
       verifyOfflineCopyApproval(request).then(verified => {
         if (!isCollaboratorSession || activeRoom !== request.room || !ydoc || !offlineRequests) return;
@@ -989,16 +1059,18 @@ function renderOfflineCopyRequests() {
         }
         offlineCopyApproved = true;
         if (activeDoc) activeDoc.offlineCopyApproved = true;
+        renderCollaborationRoleControls();
         el('offlineCopyApprovalStatus').textContent = offlineCopySaved
           ? 'Owner approval verified. Offline copy saved on this device.'
           : 'Owner approval verified. Save the local copy below before the connection ends.';
         el('requestOfflineCopy').hidden = true;
         el('makeOfflineCopy').hidden = offlineCopySaved;
         el('makeOfflineCopy').disabled = !roomSynced;
-        el('exportMarkdown').hidden = false;
+        renderCollaborationRoleControls();
         if (vaultKey && !offlineCopySaved) persistOfflineCopy().catch(error => { el('offlineCopyApprovalStatus').textContent = `Approved, but saving failed: ${error.message}`; });
       }).catch(() => {
         offlineCopyApproved = false;
+        renderCollaborationRoleControls();
         el('offlineCopyApprovalStatus').textContent = 'Could not verify the owner approval. Reconnect and request approval again.';
       });
     } else if (request?.status === 'denied') {
@@ -1035,8 +1107,10 @@ function renderOfflineCopyRequests() {
 function renderCollaborationRoleControls() {
   const collaborator = isCollaboratorSession;
   const host = isSessionHost;
+  const offlineAccess = canUseDocumentExport();
   el('vaultBackupActions').hidden = !vaultKey || guestSession || collaborator;
   el('createInvite').hidden = collaborator;
+  el('inviteShareExtras').hidden = collaborator || !el('inviteLinkOutput').value;
   el('inviteLinkOutput').closest('label').hidden = collaborator;
   el('copyInviteLink').hidden = collaborator;
   el('joinInviteLinkLabel').hidden = collaborator;
@@ -1047,12 +1121,44 @@ function renderCollaborationRoleControls() {
   el('replyOutput').closest('label').hidden = host;
   el('copyReply').hidden = host;
   el('shareReplyCode').hidden = host || typeof navigator.share !== 'function';
-  el('exportMarkdown').hidden = collaborator && !offlineCopyApproved;
+  el('exportMarkdown').hidden = !offlineAccess;
+  el('exportEncryptedDocument').hidden = !offlineAccess;
+  el('signDocumentState').hidden = !offlineAccess;
+  el('signDocumentState').textContent = collaborator || host ? 'Sign and add to agreement' : 'Sign current state';
+  el('verifyDocumentProof').hidden = !offlineAccess;
+  el('importDocumentProof').hidden = !offlineAccess;
+  el('exportNonEndorsement').hidden = !offlineAccess;
+  el('openPageSetup').hidden = !offlineAccess;
+  el('documentProofFile').disabled = !offlineAccess;
+  el('importDocumentProofFile').disabled = !offlineAccess;
   el('deleteDocument').hidden = collaborator;
   el('finishCollaboration').hidden = !host;
   el('saveCheckpoint').hidden = collaborator;
   el('createBranch').hidden = collaborator;
   el('mergeBranch').hidden = collaborator;
+  el('documentCommentForm').hidden = !canCommentOnDocument();
+  el('suggestEditForm').hidden = !canSuggestDocumentEdits();
+  el('mergeOfflineCopy').hidden = collaborator;
+  el('documentFilePanel').hidden = collaborator && (collaboratorRole !== 'edit' || !offlineAccess);
+  el('shareDocumentFile').closest('label').hidden = collaborator && (collaboratorRole !== 'edit' || !offlineAccess);
+  el('shareDocumentFile').disabled = collaborator && (collaboratorRole !== 'edit' || !offlineAccess);
+  renderSharedFiles();
+}
+
+function canEditDocument() {
+  return !isCollaboratorSession || collaboratorRole === 'edit';
+}
+
+function canCommentOnDocument() {
+  return !isCollaboratorSession || collaboratorRole === 'comment' || collaboratorRole === 'edit';
+}
+
+function canSuggestDocumentEdits() {
+  return !isCollaboratorSession || collaboratorRole === 'comment' || collaboratorRole === 'edit';
+}
+
+function canUseDocumentExport() {
+  return !isCollaboratorSession || offlineCopyApproved;
 }
 
 function applyCollaboratorRole() {
@@ -1063,10 +1169,12 @@ function applyCollaboratorRole() {
   el('markdownSource').readOnly = readOnly || commenter;
   el('documentFormattingToolbar').hidden = readOnly || commenter || editorMode !== 'document';
   el('showMarkdownSource').hidden = readOnly || commenter;
+  el('documentCommentForm').hidden = !canCommentOnDocument();
+  el('suggestEditForm').hidden = !canSuggestDocumentEdits();
   el('sharedRoleNotice').hidden = !readOnly && !commenter;
   el('sharedRoleNotice').textContent = readOnly
-    ? 'You have view access. Editing is disabled for this session.'
-    : commenter ? 'You have comment access. Document editing is disabled for this session.' : '';
+    ? 'View access: read the document, chat, and join the call. Comments and edits are disabled.'
+    : commenter ? 'Comment access: chat, calls, comments, and suggested edits are available. The original document stays unchanged until an owner or editor accepts a suggestion.' : '';
 }
 
 async function verifyOfflineCopyApproval(request) {
@@ -1095,6 +1203,87 @@ async function handleOfflineCopyApproval(event) {
   if (approved) updatePeerStatus('Offline copy approved and signed for this collaborator.');
 }
 
+function findCollaboratorClientId(record) {
+  const provider = providers.get(record.room);
+  if (!provider) return null;
+  for (const [clientId, state] of provider.awareness.getStates()) {
+    if (state?.myplanParticipantId === record.id) return clientId;
+  }
+  return null;
+}
+
+function renderHostCollaboratorControls() {
+  const list = el('hostCollaboratorList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!isSessionHost || !sharedParticipants) return;
+  const collaborators = [...sharedParticipants.values()].filter(record => record?.role !== 'host');
+  if (!collaborators.length) { list.textContent = 'No collaborators in this session.'; return; }
+  for (const record of collaborators) {
+    const connection = directPeerConnections.get(record.id);
+    if (!connection?.peer?.connected) continue;
+    const row = document.createElement('div'); row.className = 'host-collaborator-row';
+    const name = document.createElement('span'); name.className = 'host-collaborator-name'; name.textContent = record.name || 'Collaborator';
+    const role = document.createElement('label'); role.className = 'host-collaborator-role'; role.textContent = 'Role ';
+    const select = document.createElement('select'); select.dataset.collaboratorId = record.id; select.dataset.collaboratorRoom = record.room;
+    for (const [value, label] of [['view', 'Viewer'], ['comment', 'Commenter'], ['edit', 'Editor']]) {
+      const option = new Option(label, value); option.selected = record.role === value; select.add(option);
+    }
+    role.append(select);
+    const clientId = findCollaboratorClientId(record);
+    const access = clientId === null ? null : offlineRequests?.get(`${record.room}:${clientId}`);
+    const grant = document.createElement('button'); grant.type = 'button'; grant.className = access?.status === 'approved' ? 'btn-secondary' : 'btn-primary';
+    grant.dataset.copyAccess = 'true'; grant.dataset.collaboratorId = record.id; grant.dataset.collaboratorRoom = record.room;
+    grant.disabled = clientId === null;
+    grant.textContent = access?.status === 'approved' ? 'Remove offline-copy access' : 'Grant offline-copy access';
+    row.append(name, role, grant); list.append(row);
+  }
+  if (!list.children.length) list.textContent = 'Waiting for a collaborator to finish connecting.';
+}
+
+async function handleCollaboratorRoleChange(event) {
+  const select = event.target.closest('select[data-collaborator-id]');
+  if (!select || !isSessionHost || !sharedParticipants) return;
+  const record = sharedParticipants.get(select.dataset.collaboratorId);
+  if (!record || !['view', 'comment', 'edit'].includes(select.value)) return renderHostCollaboratorControls();
+  try { await verifyParticipantRecord(record, record.room, expectedHostApprovalKeys.get(record.room)); }
+  catch { updatePeerStatus('Could not verify this collaborator’s owner-approved roster entry.'); return renderHostCollaboratorControls(); }
+  const connection = directPeerConnections.get(record.id);
+  if (!connection?.peer?.connected) { updatePeerStatus('Role changes require the collaborator to be connected.'); return renderHostCollaboratorControls(); }
+  try {
+    const updated = await addOwnerApprovals({ ...record, role: select.value });
+    sharedParticipants.set(record.id, updated);
+    updatePeerStatus(`${record.name || 'Collaborator'} is now a ${select.value === 'view' ? 'viewer' : select.value === 'comment' ? 'commenter' : 'editor'}.`);
+  } catch (error) {
+    updatePeerStatus(`Could not sign the role change: ${error.message}`);
+    renderHostCollaboratorControls();
+  }
+}
+
+async function handleCollaboratorAccessAction(event) {
+  const button = event.target.closest('button[data-copy-access]');
+  if (!button || !isSessionHost || !offlineRequests) return;
+  const record = sharedParticipants?.get(button.dataset.collaboratorId);
+  if (!record || !directPeerConnections.get(record.id)?.peer?.connected) return updatePeerStatus('Offline-copy access can only be changed while the collaborator is connected.');
+  try { await verifyParticipantRecord(record, record.room, expectedHostApprovalKeys.get(record.room)); }
+  catch { return updatePeerStatus('Could not verify this collaborator’s owner-approved roster entry.'); }
+  const clientId = findCollaboratorClientId(record);
+  if (clientId === null) return updatePeerStatus('The collaborator is still synchronizing; try again shortly.');
+  const key = `${record.room}:${clientId}`;
+  const previous = offlineRequests.get(key);
+  const approved = previous?.status !== 'approved';
+  const decision = { room: record.room, clientId, requestId: previous?.requestId || crypto.randomUUID(), status: approved ? 'approved' : 'denied', requestedAt: previous?.requestedAt || Date.now(), decidedAt: Date.now() };
+  if (approved) {
+    const privateKey = hostApprovalPrivateKeys.get(record.room);
+    if (!privateKey) return updatePeerStatus('This session cannot sign offline-copy approvals.');
+    const message = new TextEncoder().encode(`myplan-offline-copy-approval-v1|${record.room}|${clientId}|${decision.requestId}`);
+    try { decision.signature = toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, message))); }
+    catch (error) { return updatePeerStatus(`Could not sign offline-copy access: ${error.message}`); }
+  }
+  offlineRequests.set(key, decision);
+  updatePeerStatus(approved ? `Offline-copy access granted to ${record.name || 'collaborator'}.` : `Future offline-copy access removed for ${record.name || 'collaborator'}. Any copy already saved remains on their device.`);
+}
+
 async function showOfflineMergeChoices(choices = null) {
   await refreshLibrary();
   choices ||= [...cachedDocs.entries()].filter(([id, doc]) => id !== activeDoc?.id && doc.sharedDocumentId === activeDoc?.id && typeof doc.forkBaseMarkdown === 'string');
@@ -1109,6 +1298,7 @@ async function showOfflineMergeChoices(choices = null) {
 }
 
 async function mergeOfflineDocument() {
+  if (!canEditDocument()) return;
   const local = cachedDocs.get(el('localMergeSelect').value);
   if (!local || !activeDoc) return;
   storeCurrentChapterText();
@@ -1365,6 +1555,7 @@ async function handleChapterTabClick(event) {
 
 async function switchChapter(id) {
   if (!activeDoc || id === activeDoc.activeChapterId) return;
+  selectedDocumentQuote = ''; selectedDocumentChapterId = '';
   storeCurrentChapterText();
   activeDoc.activeChapterId = id;
   const chapter = currentChapter();
@@ -1415,7 +1606,7 @@ function publishChapterList() {
 }
 
 function applyChapterSnapshot(chapters, activeChapterId = '') {
-  if (!activeDoc || !Array.isArray(chapters) || !chapters.length) return;
+  if (!canEditDocument() || !activeDoc || !Array.isArray(chapters) || !chapters.length) return;
   activeDoc.chapters = structuredClone(chapters);
   activeDoc.activeChapterId = activeChapterId || activeDoc.chapters[0].id;
   normalizeDocumentStructure(activeDoc);
@@ -1473,6 +1664,7 @@ async function openDocumentFromList(event) {
 }
 
 async function attachEditor() {
+  selectedDocumentQuote = ''; selectedDocumentChapterId = '';
   decryptedChatMessages.clear();
   await ensureDocumentRuntime();
   el('emptyDocumentState').hidden = true;
@@ -1504,19 +1696,32 @@ async function attachEditor() {
   offlineRequests = ydoc.getMap('offline-copy-requests');
   sharedChat = ydoc.getArray('document-chat');
   sharedComments = ydoc.getArray('document-comments');
+  sharedSuggestions = ydoc.getArray('document-edit-suggestions');
+  sharedEvidence = ydoc.getArray('document-agreement-evidence');
   sharedParticipants = ydoc.getMap('document-direct-peer-roster');
   sharedFiles = ydoc.getMap('document-shared-files');
   sharedCallStates = ydoc.getMap('document-video-call-status');
   sharedCallStates.observe(renderCallState);
-  sharedFiles.observe(() => { renderSharedFiles(); if ((isSessionHost || offlineCopySaved) && vaultKey) scheduleSave(); });
+  sharedFiles.observe(() => { renderSharedFiles(); if ((isSessionHost || offlineCopyApproved || offlineCopySaved) && vaultKey) scheduleSave(); });
   if (!isCollaboratorSession) {
     if (!sharedChat.length && activeDoc.chat?.length) sharedChat.insert(0, activeDoc.chat);
     if (!sharedComments.length && activeDoc.comments?.length) sharedComments.insert(0, activeDoc.comments);
+    if (!sharedSuggestions.length && activeDoc.suggestions?.length) sharedSuggestions.insert(0, activeDoc.suggestions);
+    if (!sharedEvidence.length && activeDoc.evidence?.length) sharedEvidence.insert(0, activeDoc.evidence);
     if (!sharedFiles.size && Array.isArray(activeDoc.sharedFiles)) activeDoc.sharedFiles.forEach(([id, manifest]) => sharedFiles.set(id, manifest));
   }
-  sharedChat.observe(renderCollaborationMessages);
-  sharedComments.observe(renderCollaborationMessages);
+  sharedChat.observe(() => { renderCollaborationMessages(); scheduleSave(); });
+  sharedComments.observe(() => { renderCollaborationMessages(); scheduleSave(); });
+  sharedSuggestions.observe(() => { renderEditSuggestions(); renderVisualEditor(); scheduleSave(); });
+  sharedEvidence.observe(() => { syncAgreementEvidenceFromShare().catch(() => {}); });
+  sharedParticipants.observe(() => {
+    renderHostCollaboratorControls();
+    syncCollaboratorPermission().catch(error => console.warn('Could not verify collaborator permission update', error));
+  });
+  syncCollaboratorPermission().catch(error => console.warn('Could not verify current collaborator permission', error));
   renderCollaborationMessages();
+  renderDocumentEvidence();
+  syncAgreementEvidenceFromShare().catch(() => {});
   renderSharedFiles();
   renderCallState();
   normalizeBranches(activeDoc);
@@ -1549,6 +1754,7 @@ async function attachEditor() {
       try { activeDoc.pageSettings = { ...defaultPageSettings(), ...JSON.parse(sharedPageSettings), margins: { ...defaultPageSettings().margins, ...(JSON.parse(sharedPageSettings).margins || {}) } }; applyPageLayout(); renderVisualEditor(); }
       catch { /* Ignore malformed page settings from a collaborator. */ }
     }
+    syncAgreementEvidenceFromShare().catch(() => {});
     if (isSessionHost) return;
     activeDoc.versions = sharedVersions.toArray().sort((a, b) => a.at - b.at);
     activeDoc.branches = Object.fromEntries(sharedBranches.entries());
@@ -1563,13 +1769,14 @@ async function attachEditor() {
     renderVersions(); scheduleSave();
   };
   sharedVersions.observe(syncHistory); sharedBranches.observe(syncHistory); sharedMeta.observe(syncHistory);
-  offlineRequests.observe(renderOfflineCopyRequests);
+  offlineRequests.observe(() => { renderOfflineCopyRequests(); renderHostCollaboratorControls(); });
   renderOfflineCopyRequests();
+  renderHostCollaboratorControls();
   renderVisualEditor(); renderVersions(); renderLibrary(); renderDocumentEvidence();
 }
 
 function updateMarkdown() {
-  if (!activeDoc) return;
+  if (!activeDoc || !canEditDocument()) return;
   const next = el('markdownSource').value;
   if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, next);
   storeCurrentChapterText();
@@ -1618,8 +1825,34 @@ function renderVisualEditor() {
     const html = md.render(el('markdownSource')?.value || '');
     if (editor.classList.contains('page-layout')) paginateRenderedDocument(editor, html);
     else editor.innerHTML = html;
+    decoratePendingEditSuggestions(editor);
   }
   refreshMergeMarkerButton();
+}
+
+function decoratePendingEditSuggestions(editor) {
+  const pending = sharedSuggestions?.toArray().filter(item => item && (!item.status || item.status === 'pending')
+    && item.chapterId === activeDoc?.activeChapterId && typeof item.original === 'string' && item.original) || [];
+  for (const suggestion of pending) {
+    const text = editor.textContent || '';
+    const start = text.indexOf(suggestion.original);
+    if (start < 0 || text.indexOf(suggestion.original, start + 1) >= 0) continue;
+    const startPoint = textPointAt(editor, start);
+    const endPoint = textPointAt(editor, start + suggestion.original.length);
+    if (!startPoint || !endPoint) continue;
+    const range = document.createRange();
+    try { range.setStart(startPoint.node, startPoint.offset); range.setEnd(endPoint.node, endPoint.offset); }
+    catch { continue; }
+    if (range.toString() !== suggestion.original || range.commonAncestorContainer.parentElement?.closest('[data-edit-suggestion-original]')) continue;
+    const mark = document.createElement('span');
+    mark.className = 'inline-edit-suggestion';
+    mark.contentEditable = 'false';
+    mark.dataset.editSuggestionOriginal = suggestion.original;
+    const original = document.createElement('del'); original.textContent = suggestion.original;
+    const proposed = document.createElement('ins'); proposed.textContent = suggestion.proposed || '';
+    mark.append(original, proposed);
+    range.deleteContents(); range.insertNode(mark);
+  }
 }
 
 function paginateRenderedDocument(editor, html) {
@@ -1837,7 +2070,7 @@ function restoreVisualCaret(offset) {
 }
 
 function handleVisualInput() {
-  if (!activeDoc || isApplyingRemoteText) return;
+  if (!activeDoc || !canEditDocument() || isApplyingRemoteText) return;
   const markdown = serializeEditorNode(el('visualEditor'));
   isApplyingVisualText = true;
   el('markdownSource').value = markdown;
@@ -1850,12 +2083,14 @@ function handleVisualInput() {
 }
 
 function pastePlainText(event) {
+  if (!canEditDocument()) { event.preventDefault(); return; }
   event.preventDefault();
   const text = event.clipboardData?.getData('text/plain') || '';
   document.execCommand('insertText', false, text);
 }
 
 function setEditorMode(mode) {
+  if (isCollaboratorSession && collaboratorRole !== 'edit' && mode === 'source') return;
   editorMode = mode;
   el('visualEditorPane').hidden = mode !== 'document';
   el('markdownSourcePane').hidden = mode !== 'source';
@@ -1896,7 +2131,7 @@ function togglePageLayout() {
 }
 
 function openPageSetup() {
-  if (!activeDoc) return;
+  if (!activeDoc || !canUseDocumentExport()) return;
   const settings = { ...defaultPageSettings(), ...(activeDoc.pageSettings || {}), margins: { ...defaultPageSettings().margins, ...(activeDoc.pageSettings?.margins || {}) } };
   el('pagePaperSize').value = settings.paper;
   el('pageOrientation').value = settings.orientation;
@@ -1934,6 +2169,7 @@ function readPageSettings() {
 }
 
 async function savePageSettings() {
+  if (isCollaboratorSession && collaboratorRole !== 'edit') return;
   const settings = readPageSettings();
   if (Object.values(settings.margins).some(value => !Number.isFinite(value) || value < 0 || value > 3)
     || !Number.isFinite(settings.fontSize) || settings.fontSize < 8 || settings.fontSize > 24) {
@@ -1946,6 +2182,7 @@ async function savePageSettings() {
 }
 
 async function printSelectedChapters() {
+  if (!activeDoc || !canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can print or export it.');
   const selectedIds = [...el('printChapterList').querySelectorAll('input:checked')].map(input => input.value);
   const chapters = (activeDoc?.chapters || []).filter(chapter => selectedIds.includes(chapter.id));
   if (!chapters.length) { el('pageSetupStatus').textContent = 'Select at least one chapter to print.'; return; }
@@ -1981,6 +2218,7 @@ function serializeEditorNode(node) {
   const serialize = current => {
     if (current.nodeType === Node.TEXT_NODE) return current.nodeValue.replace(/\\/g, '\\\\').replace(/([*_`])/g, '\\$1');
     if (current.nodeType !== Node.ELEMENT_NODE) return '';
+    if (current.dataset.editSuggestionOriginal !== undefined) return current.dataset.editSuggestionOriginal;
     if (current.classList.contains('editor-page') || current.classList.contains('editor-page-content')) return [...current.childNodes].map(serialize).join('');
     const tag = current.tagName.toLowerCase();
     if (current.dataset.mathTex !== undefined) return current.dataset.mathDisplay === 'block' ? `\n\n$$\n${current.dataset.mathTex}\n$$\n\n` : `\\(${current.dataset.mathTex}\\)`;
@@ -2047,6 +2285,7 @@ async function saveDocument() {
   if (activeConnectionReceipt && (!isCollaboratorSession || offlineCopySaved)) activeDoc.connectionReceipts = [...(activeDoc.connectionReceipts || []).filter(item => item.invite?.room !== activeConnectionReceipt.invite?.room), activeConnectionReceipt];
   if (sharedChat) activeDoc.chat = sharedChat.toArray();
   if (sharedComments) activeDoc.comments = sharedComments.toArray();
+  if (sharedSuggestions) activeDoc.suggestions = sharedSuggestions.toArray();
   if (sharedFiles) activeDoc.sharedFiles = Array.from(sharedFiles.entries());
   if (sharedMeta && sharedMeta.get('title') !== activeDoc.title) sharedMeta.set('title', activeDoc.title);
   activeDoc.updatedAt = Date.now();
@@ -2086,6 +2325,111 @@ function renderCollaborationMessages() {
       list.append(item);
     });
   }
+  renderEditSuggestions();
+}
+
+function collaborationDisplayName() {
+  return isSessionHost ? activeConnectionReceipt?.invite?.hostName || 'Host'
+    : isCollaboratorSession ? activeSessionName || 'Collaborator'
+      : activeDoc?.localSessionIdentity?.name || 'Owner';
+}
+
+function addDocumentComment(event) {
+  event.preventDefault();
+  if (!canCommentOnDocument() || !sharedComments) return;
+  const text = el('documentCommentInput').value.trim();
+  if (!text) return;
+  const selection = selectedDocumentQuote || window.getSelection()?.toString().trim() || '';
+  sharedComments.push([{ id: crypto.randomUUID(), text, quote: selection.slice(0, 500), at: Date.now(), role: collaborationDisplayName() }]);
+  selectedDocumentQuote = ''; selectedDocumentChapterId = '';
+  el('documentCommentInput').value = '';
+  renderCollaborationMessages();
+}
+
+function addEditSuggestion(event) {
+  event.preventDefault();
+  if (!canSuggestDocumentEdits() || !sharedSuggestions) return;
+  const original = selectedDocumentQuote || window.getSelection()?.toString().trim() || '';
+  const proposed = el('suggestEditInput').value.trim();
+  if (!original) return alert('Select the exact passage to replace in the document first.');
+  if (!proposed) return;
+  if (original.length > 500) return alert('Select no more than 500 characters for one suggestion.');
+  const chapterId = selectedDocumentChapterId || currentChapter()?.id || '';
+  sharedSuggestions.push([{ id: crypto.randomUUID(), chapterId, original, proposed, at: Date.now(), author: collaborationDisplayName(), status: 'pending' }]);
+  selectedDocumentQuote = ''; selectedDocumentChapterId = '';
+  el('suggestEditInput').value = '';
+  renderEditSuggestions();
+}
+
+function renderEditSuggestions() {
+  const list = el('suggestedChangesList');
+  if (!list) return;
+  list.replaceChildren();
+  const suggestions = sharedSuggestions?.toArray() || activeDoc?.suggestions || [];
+  if (!suggestions.length) { list.textContent = 'No suggested edits.'; return; }
+  suggestions.slice(-200).forEach(suggestion => {
+    const row = document.createElement('article');
+    row.className = `collaboration-message edit-suggestion edit-suggestion-${suggestion.status || 'pending'}`;
+    const meta = document.createElement('small');
+    meta.textContent = `${suggestion.author || 'Collaborator'} · ${new Date(suggestion.at).toLocaleString()} · ${suggestion.status || 'pending'}`;
+    const before = document.createElement('p');
+    before.className = 'edit-suggestion-original';
+    before.textContent = `Original: ${suggestion.original || ''}`;
+    const after = document.createElement('p');
+    after.className = 'edit-suggestion-proposed';
+    after.textContent = `Suggested: ${suggestion.proposed || ''}`;
+    row.append(meta, before, after);
+    if ((!suggestion.status || suggestion.status === 'pending') && canEditDocument()) {
+      const actions = document.createElement('div');
+      actions.className = 'edit-suggestion-actions';
+      const accept = document.createElement('button');
+      accept.type = 'button'; accept.className = 'btn-secondary'; accept.textContent = 'Accept';
+      accept.dataset.suggestionAction = 'accept'; accept.dataset.suggestionId = suggestion.id;
+      const reject = document.createElement('button');
+      reject.type = 'button'; reject.className = 'btn-secondary'; reject.textContent = 'Reject';
+      reject.dataset.suggestionAction = 'reject'; reject.dataset.suggestionId = suggestion.id;
+      actions.append(accept, reject); row.append(actions);
+    }
+    list.append(row);
+  });
+}
+
+function handleSuggestionAction(event) {
+  const button = event.target.closest('[data-suggestion-action]');
+  if (!button || !canEditDocument() || !sharedSuggestions) return;
+  const index = sharedSuggestions.toArray().findIndex(item => item.id === button.dataset.suggestionId);
+  if (index < 0) return;
+  const suggestion = sharedSuggestions.get(index);
+  if (!suggestion || (suggestion.status && suggestion.status !== 'pending')) return;
+  if (button.dataset.suggestionAction === 'accept') {
+    if (suggestion.chapterId !== activeDoc?.activeChapterId) {
+      const chapter = activeDoc?.chapters.find(item => item.id === suggestion.chapterId);
+      if (!chapter) return alert('The chapter for this suggestion no longer exists.');
+      switchChapter(chapter.id).then(() => applySuggestionReplacement(index, suggestion));
+      return;
+    }
+    applySuggestionReplacement(index, suggestion);
+    return;
+  }
+  sharedSuggestions.delete(index, 1);
+  sharedSuggestions.insert(index, [{ ...suggestion, status: 'rejected', resolvedAt: Date.now(), resolvedBy: collaborationDisplayName() }]);
+}
+
+function applySuggestionReplacement(index, suggestion) {
+  if (!canEditDocument() || !sharedSuggestions || !ytext) return;
+  const current = ytext.toString();
+  const start = current.indexOf(suggestion.original);
+  if (start < 0 || current.indexOf(suggestion.original, start + 1) >= 0) {
+    return alert('The original text is missing or appears more than once. Review the document and apply this suggestion manually to avoid changing the wrong passage.');
+  }
+  const updated = current.slice(0, start) + suggestion.proposed + current.slice(start + suggestion.original.length);
+  applyTextDifference(ytext, updated);
+  el('markdownSource').value = updated;
+  renderVisualEditor();
+  storeCurrentChapterText();
+  sharedSuggestions.delete(index, 1);
+  sharedSuggestions.insert(index, [{ ...suggestion, status: 'accepted', resolvedAt: Date.now(), resolvedBy: collaborationDisplayName() }]);
+  scheduleSave();
 }
 
 async function sendDocumentChatMessage(event) {
@@ -2094,7 +2438,7 @@ async function sendDocumentChatMessage(event) {
   const text = el('documentChatInput').value.trim();
   const passphrase = el('documentChatPassphrase').value;
   if (!text) return;
-  const message = { id: crypto.randomUUID(), at: Date.now(), role: isSessionHost ? 'Host' : isCollaboratorSession ? collaboratorRole : 'Owner' };
+  const message = { id: crypto.randomUUID(), at: Date.now(), role: collaborationDisplayName() };
   if (passphrase) {
     if (passphrase.length < 12) return alert('Use at least 12 characters for an encrypted chat passphrase.');
     const documentId = sharedMeta?.get('document-id') || activeDoc?.id || 'document';
@@ -2140,6 +2484,7 @@ async function decryptSharedPiece(manifest, piece) {
 }
 
 async function shareDocumentFile(file) {
+  if (!canEditDocument() || !canUseDocumentExport()) throw new Error('Only editors with offline-copy access can share files.');
   if (!sharedFiles || !ydoc || !roomSynced) throw new Error('Wait for the shared document to connect before sharing a file.');
   setFileShareStatus(`Preparing ${file.name} in encrypted pieces…`);
   const keyBytes = crypto.getRandomValues(new Uint8Array(32));
@@ -2323,6 +2668,7 @@ function renderSharedFiles() {
     const progress = document.createElement('small');
     info.append(title, detail, progress);
     const download = document.createElement('button'); download.type = 'button'; download.className = 'btn-secondary'; download.textContent = 'Download / resume';
+    download.hidden = !canUseDocumentExport();
     download.addEventListener('click', () => downloadSharedFile(manifest).catch(error => setFileShareStatus(error.message)));
     row.append(info, download); list.appendChild(row);
     localFilePieceCount(manifest.id, manifest.hashes.length).then(count => { progress.textContent = `Saved pieces: ${count} / ${manifest.hashes.length}`; });
@@ -2344,7 +2690,7 @@ async function verifySharedFileManifest(manifest) {
   if (!isValidFileManifest(manifest) || !sharedParticipants || !activeConnectionReceipt) throw new Error('This file manifest is invalid.');
   const participant = [...sharedParticipants.values()].find(record => canonicalJson(record.publicKey) === canonicalJson(manifest.signer));
   if (!participant) throw new Error('The file sender is not in the approved collaboration roster.');
-  const role = participant.role === 'host' ? 'host' : participant.role;
+  const role = participant.role === 'host' ? 'host' : participant.receipt?.invite?.role;
   await verifyConnectionReceipt(participant.receipt, participant.publicKey, participant.name, role);
   const approval = participant.approvalSignatures?.find(item => item.room === activeRoom);
   if (!approval) throw new Error('The owner did not approve this sender for the current session.');
@@ -2363,6 +2709,7 @@ function formatFileSize(size) {
 }
 
 async function downloadSharedFile(manifest) {
+  if (!canUseDocumentExport()) throw new Error('The document owner must approve an offline copy before you can download shared files.');
   await verifySharedFileManifest(manifest);
   directPeerMeshes.forEach(mesh => mesh.start());
   await new Promise((resolve, reject) => {
@@ -2473,6 +2820,7 @@ function renderBranchControls() {
 }
 
 async function createBranch() {
+  if (isCollaboratorSession) return;
   if (!activeDoc) return;
   const rawName = prompt('Name this branch:');
   if (!rawName) return;
@@ -2507,6 +2855,7 @@ async function finishCollaboration() {
 }
 
 async function switchBranch() {
+  if (isCollaboratorSession) return;
   if (!activeDoc) return;
   const target = el('branchSelect').value;
   if (target === activeDoc.currentBranch) return;
@@ -2537,6 +2886,7 @@ async function switchBranch() {
 }
 
 async function mergeBranch() {
+  if (isCollaboratorSession) return;
   if (!activeDoc) return;
   const sourceBranch = el('mergeBranchSelect').value;
   const source = activeDoc.versions.find(version => version.id === activeDoc.branches[sourceBranch]);
@@ -2751,6 +3101,7 @@ function showVersionDiff(before, after, title) {
 }
 
 function applyDocumentToolbar(event) {
+  if (!canEditDocument()) return;
   const button = event.target.closest('button');
   if (!button) return;
   el('visualEditor').focus();
@@ -2843,6 +3194,7 @@ function insertMathToken(kind) {
 }
 
 function editMathToken(event) {
+  if (!canEditDocument()) return;
   const token = event.target.closest('[data-math-tex]');
   if (!token) return;
   const tex = prompt('Edit LaTeX expression:', token.dataset.mathTex);
@@ -2864,7 +3216,7 @@ function insertNodeAtSelection(node) {
 
 async function exportMarkdown() {
   if (!activeDoc) return;
-  if (isCollaboratorSession && !offlineCopyApproved) return alert('The document owner must approve an offline copy before you can export this shared document.');
+  if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can export this shared document.');
   storeCurrentChapterText();
   const blob = new Blob([composeDocumentMarkdown(activeDoc)], { type: 'text/markdown;charset=utf-8' });
   downloadBlob(blob, `${safeFilename(el('documentTitle').value || 'document')}.md`);
@@ -2872,7 +3224,7 @@ async function exportMarkdown() {
 
 function openEncryptedDocumentExport() {
   if (!activeDoc) return;
-  if (isCollaboratorSession && !offlineCopyApproved) return alert('The document owner must approve an offline copy before you can export it.');
+  if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can export it.');
   if (!vaultKey || guestSession) return alert('Create or unlock a local vault before exporting an encrypted document.');
   el('encryptedDocumentForm').reset();
   el('encryptedDocumentError').hidden = true;
@@ -2913,12 +3265,14 @@ async function copyDocumentPassphrase() {
 
 async function exportEncryptedDocument(event) {
   event.preventDefault();
+  if (!activeDoc || !canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can export it.');
   const passphrase = el('encryptedDocumentPassphrase').value;
   const error = el('encryptedDocumentError');
   error.hidden = true;
   if (passphrase.length < 12) { error.textContent = 'Use a passphrase with at least 12 characters.'; error.hidden = false; return; }
   if (passphrase !== el('encryptedDocumentPassphraseConfirm').value) { error.textContent = 'The passphrases do not match.'; error.hidden = false; return; }
   try {
+    if (sharedEvidence) await syncAgreementEvidenceFromShare();
     const copy = structuredClone(activeDoc);
     storeCurrentChapterText();
     copy.chapters = structuredClone(activeDoc.chapters);
@@ -2930,6 +3284,8 @@ async function exportEncryptedDocument(event) {
     if (sharedBranches) copy.branches = Object.fromEntries(sharedBranches.entries());
     if (sharedChat) copy.chat = sharedChat.toArray();
     if (sharedComments) copy.comments = sharedComments.toArray();
+    if (sharedSuggestions) copy.suggestions = sharedSuggestions.toArray();
+    if (sharedEvidence) copy.evidence = activeDoc.evidence || [];
     if (sharedFiles) copy.sharedFiles = Array.from(sharedFiles.entries());
     const envelope = await encryptCustomPayload(copy, passphrase, `document:${copy.id}`);
     const exported = { format: 'myplan-encrypted-document', version: 1, documentId: copy.id, kdf: 'PBKDF2-SHA-256', iterations: PBKDF2_ITERATIONS, ...envelope };
@@ -3217,6 +3573,7 @@ async function createPeerInvite({ skipMergeCheck = false } = {}) {
   handshake.role = role;
   handshake.approvalPrivateKey = approvalKeys.privateKey;
   hostApprovalPrivateKeys.set(invite.room, approvalKeys.privateKey);
+  expectedHostApprovalKeys.set(invite.room, approvalPublicKey);
   pendingHostHandshakes.set(invite.room, handshake);
   const code = encodeCode(invite);
   el('inviteInput').value = code;
@@ -3398,6 +3755,33 @@ async function verifyConnectionReceipt(receipt, proofKey, proofName, proofRole) 
   }
 }
 
+async function verifyParticipantRecord(record, room, ownerKeyJwk) {
+  if (!record || record.room !== room || record.id !== `${record.role === 'host' ? 'host' : 'guest'}:${room}`
+    || !['host', 'view', 'comment', 'edit'].includes(record.role) || !record.receipt?.invite || !ownerKeyJwk) throw new Error('The participant role approval is malformed.');
+  const originalRole = record.role === 'host' ? 'host' : record.receipt.invite.role;
+  await verifyConnectionReceipt(record.receipt, record.publicKey, record.name, originalRole);
+  const approval = record.approvalSignatures?.find(item => item.room === room);
+  if (!approval) throw new Error('The owner did not sign this participant role.');
+  const ownerKey = await crypto.subtle.importKey('jwk', ownerKeyJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, ownerKey, fromBase64(approval.signature), participantApprovalBytes(record))) throw new Error('The owner participant-role signature is invalid.');
+  return true;
+}
+
+async function syncCollaboratorPermission() {
+  if (!isCollaboratorSession || !activeRoom || !sharedParticipants) return;
+  const record = sharedParticipants.get(`guest:${activeRoom}`);
+  if (!record || !['view', 'comment', 'edit'].includes(record.role)) return;
+  await verifyParticipantRecord(record, activeRoom, expectedHostApprovalKeys.get(activeRoom));
+  if (record.role === collaboratorRole) return;
+  collaboratorRole = record.role;
+  if (activeDoc?.localSessionIdentity) activeDoc.localSessionIdentity.role = record.role;
+  applyCollaboratorRole();
+  renderCollaborationRoleControls();
+  renderEditSuggestions();
+  renderVisualEditor();
+  updatePeerStatus(`The document owner changed your role to ${record.role === 'view' ? 'viewer' : record.role === 'comment' ? 'commenter' : 'editor'}.`);
+}
+
 async function connectToRoom(room, sharedSecret) {
   await ensureCollaborationRuntime();
   roomSynced = false;
@@ -3417,15 +3801,8 @@ async function connectToRoom(room, sharedSecret) {
     sign: async envelope => toBase64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, localSigner.privateKey, new TextEncoder().encode(canonicalJson(envelope)))))
   }, async record => {
     try {
-      if (!record?.receipt?.invite || record.room !== record.receipt.invite.room
-        || record.id !== `${record.role === 'host' ? 'host' : 'guest'}:${record.room}`) return false;
-      const role = record.role === 'host' ? 'host' : record.role;
-      await verifyConnectionReceipt(record.receipt, record.publicKey, record.name, role);
-      const approved = record.approvalSignatures?.find(item => item.room === room);
-      if (!approved || !trustedOwnerKeyJwk) return false;
-      const ownerKey = await crypto.subtle.importKey('jwk', trustedOwnerKeyJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-      if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, ownerKey, fromBase64(approved.signature), participantApprovalBytes(record))) return false;
-      if (record.role === 'host' && record.room !== room) return false;
+      if (!record?.receipt?.invite || record.room !== record.receipt.invite.room) return false;
+      await verifyParticipantRecord(record, room, trustedOwnerKeyJwk);
       return true;
     } catch { return false; }
   }, async (record, envelope, signature) => {
@@ -3437,6 +3814,10 @@ async function connectToRoom(room, sharedSecret) {
     directPeerConnections.set(connection.id, connection);
     connectFilePeer(connection);
     if (localVideoStream) addMediaToPeer(connection.peer, localVideoStream);
+    connection.peer.on('connect', renderHostCollaboratorControls);
+    connection.peer.on('close', renderHostCollaboratorControls);
+    connection.peer.on('error', renderHostCollaboratorControls);
+    renderHostCollaboratorControls();
     renderPeerStatus();
   }, record => isSessionHost
     ? record.role !== 'host' && record.room === room
@@ -3449,11 +3830,11 @@ async function connectToRoom(room, sharedSecret) {
     sharedParticipants.set(localId, await addOwnerApprovals(hostRecord));
     sharedParticipants.set(guestRecord.id, await addOwnerApprovals(guestRecord));
   }
-  provider.awareness.setLocalState({ ...(provider.awareness.getLocalState() || {}), myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? collaboratorRole : 'editor' });
+  provider.awareness.setLocalState({ ...(provider.awareness.getLocalState() || {}), myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? collaboratorRole : 'editor', myplanParticipantId: localId });
   const advertiseSessionRole = () => {
     if (!provider.room) return;
     const state = provider.awareness.getLocalState() || {};
-    provider.awareness.setLocalState({ ...state, myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? 'collaborator' : 'editor', myplanPeerIds: { ...(state.myplanPeerIds || {}), [room]: provider.room.peerId } });
+    provider.awareness.setLocalState({ ...state, myplanRole: isSessionHost ? 'host' : isCollaboratorSession ? 'collaborator' : 'editor', myplanParticipantId: localId, myplanPeerIds: { ...(state.myplanPeerIds || {}), [room]: provider.room.peerId } });
   };
   const diagnostics = {
     startedAt: Date.now(),
@@ -3499,6 +3880,7 @@ async function connectToRoom(room, sharedSecret) {
   provider.awareness.on('change', () => {
     updateHostPresence(provider, room);
     renderOfflineCopyRequests();
+    renderHostCollaboratorControls();
     renderPeerStatus();
   });
   startPeerDiagnosticTimer(room, diagnostics);
@@ -3692,12 +4074,16 @@ async function stopCollaboration() {
   directPeerConnections.clear();
   for (const provider of providers.values()) provider.destroy();
   providers.clear();
+  sharedVersions = null; sharedBranches = null; sharedMeta = null; sharedChapterTexts = null;
+  sharedChat = null; sharedComments = null; sharedSuggestions = null; sharedEvidence = null;
+  sharedParticipants = null; sharedFiles = null; sharedCallStates = null; offlineRequests = null; ytext = null;
   for (const timer of peerDiagnosticTimers.values()) clearTimeout(timer);
   peerDiagnosticTimers.clear();
   peerDiagnosticsByRoom.clear();
   if (hostLossTimer) clearTimeout(hostLossTimer);
   hostLossTimer = null;
   roomSynced = false;
+  selectedDocumentQuote = ''; selectedDocumentChapterId = '';
   pendingHostHandshakes.clear();
   hostApprovalPrivateKeys.clear();
   expectedHostApprovalKeys.clear();
