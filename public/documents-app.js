@@ -3398,7 +3398,7 @@ async function connectToRoom(room, sharedSecret) {
   await ensureCollaborationRuntime();
   roomSynced = false;
   activeRoom = room;
-  if (ytext.length === 0 && el('markdownSource').value) ytext.insert(0, el('markdownSource').value);
+  if (ytext && ytext.length === 0 && el('markdownSource').value) ytext.insert(0, el('markdownSource').value);
   const password = toBase64(sharedSecret);
   providers.get(room)?.destroy();
   const provider = new WebrtcProvider(room, ydoc, { password, signaling: SIGNALING_SERVERS });
@@ -3455,6 +3455,7 @@ async function connectToRoom(room, sharedSecret) {
     startedAt: Date.now(),
     signalingOpen: provider.signalingConns.filter(connection => connection.connected).length,
     signalingTotal: provider.signalingConns.length,
+    signalingConnections: provider.signalingConns,
     announcedPeers: 0,
     connectedPeerIds: new Set(),
     boundPeers: new WeakSet(),
@@ -3676,7 +3677,14 @@ function renderPeerStatus() {
     if (latestError) return `${latestError.code}: ${latestError.message}`;
     if (item.synced) return 'SYNC-OK: Document updates are syncing, but no direct WebRTC peer is confirmed in this browser context.';
     if (!item.timedOut) return `CONNECTING: Signaling ${item.signalingOpen}/${item.signalingTotal} online; ${item.announcedPeers} peer(s) discovered.`;
-    if (item.signalingOpen === 0) return 'SIGNAL-001: Could not reach any signaling service. Check internet access, VPN, firewall, or browser extensions.';
+    if (item.signalingOpen === 0) {
+      const endpoints = (item.signalingConnections || []).map(connection => {
+        let host = connection.url;
+        try { host = new URL(connection.url).host; } catch { /* Keep the raw endpoint for diagnostics. */ }
+        return `${host} ${connection.connected ? 'connected' : 'unreachable'}`;
+      }).join(', ');
+      return `SIGNAL-001: No signaling WebSocket is connected. Endpoints: ${endpoints || 'none reported'}. Check the browser console for a Content Security Policy or network error; try another network or disable VPN/firewall filtering for these hosts.`;
+    }
     if (item.announcedPeers === 0) return 'SIGNAL-002: Signaling is reachable, but no peer was discovered. Confirm the guest is still connected and the reply matches this invite; otherwise create a fresh invite and reply.';
     return 'WEBRTC-ICE-001: A peer was discovered, but the direct channel did not open. The network may block WebRTC/UDP; this beta has no TURN relay.';
   });
