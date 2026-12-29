@@ -426,6 +426,7 @@ body {
   flex-direction: column;
   overflow: hidden;
   background-color: var(--bg-primary);
+  container: workspace / inline-size;
 }
 
 .topbar {
@@ -499,6 +500,7 @@ body {
   display: flex;
   align-items: center;
   gap: 0.4rem;
+  min-height: 38px;
   padding: 0.4rem 0.85rem;
   background: transparent;
   border: none;
@@ -508,6 +510,38 @@ body {
   font-weight: 500;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+@media (min-width: 761px) {
+  @container workspace (max-width: 1100px) {
+    .topbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto auto;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.75rem 1rem;
+    }
+
+    .project-meta { min-width: 0; }
+    .topbar-actions {
+      min-width: 0;
+      flex-wrap: wrap;
+      justify-content: flex-start;
+      overflow: visible;
+    }
+
+    .view-switcher {
+      width: 100%;
+      min-width: 0;
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      flex-wrap: nowrap;
+    }
+
+    .view-btn { flex: 0 0 auto; white-space: nowrap; }
+  }
 }
 
 .view-btn.active {
@@ -1287,9 +1321,20 @@ body {
 .personal-lists-card { width: min(42rem, calc(100vw - 1.5rem)); max-height: min(85vh, 52rem); overflow: auto; }
 .personal-list-create, .personal-list-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.75rem 0; }
 .personal-list-create input, .personal-list-title-row input { flex: 1 1 12rem; min-width: 0; }
-.personal-list-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.5rem; padding: 0.45rem 0; border-bottom: 1px solid var(--border-color); }
+.personal-list-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 0.5rem; padding: 0.45rem 0; border-bottom: 1px solid var(--border-color); }
 .personal-list-item input[type="checkbox"] { width: 1.15rem; height: 1.15rem; }
 .personal-list-item input[type="checkbox"]:checked + input { text-decoration: line-through; opacity: 0.65; }
+.goals-card { width: min(52rem, calc(100vw - 1.5rem)); max-height: min(85vh, 54rem); overflow: auto; }
+.goal-create-form { display: grid; grid-template-columns: minmax(10rem, 1.4fr) minmax(9rem, 1fr) repeat(3, minmax(8rem, 1fr)) auto; gap: .5rem; margin: .8rem 0 1rem; }
+.goal-create-form > * { min-width: 0; }
+.goals-list { display: grid; gap: .7rem; }
+.goal-card { padding: .75rem; border: 1px solid var(--border-color); border-radius: .65rem; }
+.goal-card-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.goal-card h3 { margin: 0; }
+.goal-record-form { display: flex; flex-wrap: wrap; gap: .5rem; margin: .65rem 0; }
+.goal-record-form input, .goal-record-form select { flex: 1 1 10rem; }
+.goal-entries { margin: .35rem 0 0; padding-left: 1.2rem; color: var(--text-secondary); }
+@media (max-width: 760px) { .goal-create-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 .folder-content-area {
   padding: 0.6rem 0.85rem;

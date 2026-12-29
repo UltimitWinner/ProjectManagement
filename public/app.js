@@ -3,6 +3,8 @@ import { parseCsv, serializeCsv, detectCsvProfile, normalizeImportRow, normalize
 import { parseLearningSuiteHtml, previewLearningSuiteMatches, normalizeTaskMatchTitle } from './learning-suite-utils.js';
 import { canvasCourseToBackup, canvasCourseLabel, parseCanvasAssignmentsHtml, detectCanvasAssignmentsHtml } from './canvas-utils.js';
 import { startAuthentication, startRegistration, browserSupportsWebAuthn } from './passkeys.bundle.js';
+import { localProjectApi } from './local-project-api.js';
+import { createLocalProject, deleteLocalProject, exportLocalProject, getLocalProject, importLocalProjectCopy, listLocalProjects, mergeLocalProjectExport, verifyLocalProjectExport } from './local-project-store.js';
 
 // State
 let currentUser = null; // { id, username, name, systemRole }
@@ -48,6 +50,8 @@ let listPriorityFilter = '';
 let listSearchFilter = '';
 let personalLists = [];
 let activePersonalListId = '';
+let accountIsPasswordless = false;
+let goals = [];
 let ganttShowTrackedTime = false;
 let ganttTimeDataLoaded = false;
 let activeListEditor = null; // { taskId, field } keeps list edits isolated to one cell.
@@ -123,14 +127,28 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 function setupEventListeners() {
   document.getElementById('btnPersonalLists').addEventListener('click', openPersonalLists);
+  document.getElementById('btnGoals').addEventListener('click', openGoals);
+  document.getElementById('btnExportLocalProject').addEventListener('click', exportCurrentLocalProject);
+  document.getElementById('btnImportLocalProject').addEventListener('click', () => document.getElementById('localProjectImportFile').click());
+  document.getElementById('localProjectImportFile').addEventListener('change', importLocalProjectFile);
+  document.getElementById('closeGoals').addEventListener('click', () => document.getElementById('goalsModal').classList.add('hidden'));
+  document.getElementById('createGoalForm').addEventListener('submit', createGoal);
+  document.getElementById('goalsList').addEventListener('submit', recordGoalEntry);
+  document.getElementById('goalsList').addEventListener('click', event => {
+    const button = event.target.closest('[data-delete-goal]');
+    if (button) deleteGoal(button.dataset.deleteGoal, button.dataset.storage).catch(error => { document.getElementById('goalsStatus').textContent = error.message; });
+  });
+  document.getElementById('newGoalType').addEventListener('change', updateGoalCreateFields);
   document.getElementById('closePersonalLists').addEventListener('click', () => document.getElementById('personalListsModal').classList.add('hidden'));
   document.getElementById('createPersonalListForm').addEventListener('submit', createPersonalList);
   document.getElementById('personalListSelect').addEventListener('change', event => { activePersonalListId = event.target.value; renderPersonalListEditor(); });
   document.getElementById('addPersonalListItemForm').addEventListener('submit', addPersonalListItem);
+  document.getElementById('addPersonalListTask').addEventListener('click', addPersonalListTask);
   document.getElementById('personalListTitle').addEventListener('change', saveActivePersonalList);
   document.getElementById('personalListItems').addEventListener('change', handlePersonalListItemChange);
   document.getElementById('personalListItems').addEventListener('click', event => { if (event.target.closest('[data-remove-item-id]')) handlePersonalListItemChange(event).catch(error => { document.getElementById('personalListStatus').textContent = error.message; }); });
   document.getElementById('deletePersonalList').addEventListener('click', deletePersonalList);
+  document.getElementById('togglePasswordless').addEventListener('click', togglePasswordlessSignIn);
   document.getElementById('btnToggleProjectsSidebar').addEventListener('click', toggleProjectsSidebar);
   document.querySelectorAll('[data-theme-toggle]').forEach(button => button.addEventListener('click', toggleTheme));
   const topbarMoreActions = document.querySelector('.topbar-more-actions');
@@ -508,7 +526,13 @@ async function refreshPasskeyList() {
   const status = document.getElementById('passkeyStatus');
   if (!list || !currentUser) return;
   try {
-    const passkeys = await api('/api/auth/passkeys');
+    const [passkeys, statusResult] = await Promise.all([api('/api/auth/passkeys'), api('/api/auth/passkeys/status')]);
+    accountIsPasswordless = statusResult.passwordless === true;
+    document.getElementById('passkeyManagerDescription').textContent = accountIsPasswordless
+      ? 'This account uses passkey-only sign-in. Keep at least one passkey available; MyPlan cannot recover a lost passkey.'
+      : 'Add a passkey to sign in without your password, or switch this account to passkey-only sign-in.';
+    document.getElementById('passkeyCurrentPassword').closest('.form-group').hidden = accountIsPasswordless;
+    document.getElementById('togglePasswordless').textContent = accountIsPasswordless ? 'Restore password sign-in' : 'Use passkey-only sign-in';
     list.replaceChildren();
     if (!passkeys.length) list.textContent = 'No passkeys added yet.';
     passkeys.forEach(passkey => {
@@ -522,7 +546,7 @@ async function refreshPasskeyList() {
       remove.textContent = 'Remove';
       remove.addEventListener('click', async () => {
         if (!confirm(`Remove passkey “${passkey.name}”?`)) return;
-        const password = prompt('Enter your current password to remove this passkey.');
+        const password = accountIsPasswordless ? '' : prompt('Enter your current password to remove this passkey.');
         if (password === null) return;
         try { await api(`/api/auth/passkeys/${encodeURIComponent(passkey.id)}`, { method: 'DELETE', body: JSON.stringify({ password }) }); await refreshPasskeyList(); }
         catch (err) { status.textContent = err.message; }
@@ -540,7 +564,7 @@ async function addPasskey() {
     if (!browserSupportsWebAuthn()) throw new Error('This browser does not support passkeys.');
     const passwordInput = document.getElementById('passkeyCurrentPassword');
     const password = passwordInput.value;
-    if (!password) throw new Error('Enter your current password to continue.');
+    if (!accountIsPasswordless && !password) throw new Error('Enter your current password to continue.');
     const name = prompt('Name this passkey (for example, “Laptop”):', 'My passkey');
     if (name === null) return;
     const { challengeId, options } = await api('/api/auth/passkeys/register/options', { method: 'POST', body: JSON.stringify({ password }) });
@@ -553,6 +577,155 @@ async function addPasskey() {
   finally { document.getElementById('passkeyCurrentPassword').value = ''; }
 }
 
+async function togglePasswordlessSignIn() {
+  const status = document.getElementById('passkeyStatus');
+  const password = accountIsPasswordless
+    ? prompt('Create a password to restore password sign-in.')
+    : prompt('Enter your current password to switch this account to passkey-only sign-in.');
+  if (password === null) return;
+  try {
+    const result = await api('/api/auth/passwordless', { method: 'POST', body: JSON.stringify({ enabled: !accountIsPasswordless, password }) });
+    status.textContent = accountIsPasswordless ? 'Password sign-in restored.' : 'Password sign-in removed. Sign in again with a passkey.';
+    if (result.signedOut) { location.reload(); return; }
+    await refreshPasskeyList();
+  } catch (error) { status.textContent = error.message || 'Could not update sign-in options.'; }
+}
+
+function localGoalStorageKey() { return `myplan_local_goals_${currentUser?.id || 'guest'}`; }
+
+function readLocalGoals() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(localGoalStorageKey()) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+
+function saveLocalGoals(items) { localStorage.setItem(localGoalStorageKey(), JSON.stringify(items)); }
+
+async function openGoals() {
+  const modal = document.getElementById('goalsModal');
+  modal.classList.remove('hidden');
+  document.getElementById('goalsStatus').textContent = 'Loading goals…';
+  updateGoalCreateFields();
+  try {
+    const remoteGoals = await api('/api/goals');
+    goals = [
+      ...remoteGoals.map(goal => ({ ...goal, storage: 'remote' })),
+      ...readLocalGoals().map(goal => ({ ...goal, storage: 'local' }))
+    ];
+    renderGoals();
+    document.getElementById('goalsStatus').textContent = goals.length ? '' : 'Create a goal and record measurements or check-ins as you go.';
+  } catch (error) { document.getElementById('goalsStatus').textContent = error.message; }
+}
+
+function updateGoalCreateFields() {
+  const numerical = document.getElementById('newGoalType').value === 'number';
+  document.getElementById('newGoalTarget').hidden = !numerical;
+  document.getElementById('newGoalUnit').hidden = !numerical;
+}
+
+async function createGoal(event) {
+  event.preventDefault();
+  const titleInput = document.getElementById('newGoalTitle');
+  const goalType = document.getElementById('newGoalType').value;
+  const storage = document.getElementById('newGoalStorage').value;
+  const targetRaw = document.getElementById('newGoalTarget').value;
+  try {
+    let goal;
+    if (storage === 'remote') {
+      goal = await api('/api/goals', { method: 'POST', body: JSON.stringify({
+        title: titleInput.value.trim(), goal_type: goalType,
+        unit: goalType === 'number' ? document.getElementById('newGoalUnit').value.trim() : '',
+        target_value: goalType === 'number' && targetRaw !== '' ? Number(targetRaw) : null
+      }) });
+    } else {
+      goal = {
+        id: crypto.randomUUID(), title: titleInput.value.trim(), goal_type: goalType,
+        unit: goalType === 'number' ? document.getElementById('newGoalUnit').value.trim() : '',
+        target_value: goalType === 'number' && targetRaw !== '' ? Number(targetRaw) : null,
+        entries: [], created_at: new Date().toISOString()
+      };
+      const local = readLocalGoals();
+      if (local.length >= 100) throw new Error('You have reached the 100 local-goal limit.');
+      local.unshift(goal); saveLocalGoals(local);
+    }
+    goal.storage = storage;
+    goals.unshift(goal);
+    event.target.reset();
+    updateGoalCreateFields();
+    renderGoals();
+    document.getElementById('goalsStatus').textContent = `Goal saved ${storage === 'local' ? 'in this browser' : 'to your account'}.`;
+  } catch (error) { document.getElementById('goalsStatus').textContent = error.message; }
+}
+
+function renderGoals() {
+  const container = document.getElementById('goalsList');
+  container.replaceChildren();
+  for (const goal of goals) {
+    const card = document.createElement('section'); card.className = 'goal-card';
+    const header = document.createElement('div'); header.className = 'goal-card-header';
+    const title = document.createElement('h3'); title.textContent = `${goal.title} · ${goal.storage === 'local' ? 'This browser' : 'Synced'}`;
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.textContent = 'Delete'; remove.dataset.deleteGoal = goal.id; remove.dataset.storage = goal.storage;
+    header.append(title, remove); card.append(header);
+    const details = document.createElement('p'); details.className = 'form-hint';
+    details.textContent = goal.goal_type === 'number'
+      ? `Numerical${goal.target_value !== null && goal.target_value !== undefined ? ` · target ${goal.target_value}${goal.unit ? ` ${goal.unit}` : ''}` : ''}`
+      : 'Boolean check-ins';
+    card.append(details);
+    const form = document.createElement('form'); form.className = 'goal-record-form'; form.dataset.goalId = goal.id; form.dataset.storage = goal.storage;
+    if (goal.goal_type === 'number') {
+      const value = document.createElement('input'); value.type = 'number'; value.step = 'any'; value.required = true; value.placeholder = `Measurement${goal.unit ? ` (${goal.unit})` : ''}`; value.name = 'value';
+      form.append(value);
+    } else {
+      const value = document.createElement('select'); value.name = 'value'; value.innerHTML = '<option value="true">Yes / completed</option><option value="false">No / not completed</option>';
+      form.append(value);
+    }
+    const submit = document.createElement('button'); submit.type = 'submit'; submit.className = 'btn-primary'; submit.textContent = 'Record'; form.append(submit); card.append(form);
+    const entries = document.createElement('ul'); entries.className = 'goal-entries';
+    (goal.entries || []).slice(0, 10).forEach(entry => {
+      const item = document.createElement('li');
+      const value = goal.goal_type === 'number' ? `${entry.numeric_value}${goal.unit ? ` ${goal.unit}` : ''}` : (Number(entry.boolean_value) === 1 ? 'Yes / completed' : 'No / not completed');
+      item.textContent = `${value} · ${new Date(entry.recorded_at).toLocaleString()}`;
+      entries.append(item);
+    });
+    if (!goal.entries?.length) { const empty = document.createElement('p'); empty.className = 'form-hint'; empty.textContent = 'No records yet.'; card.append(empty); }
+    else card.append(entries);
+    container.append(card);
+  }
+}
+
+async function recordGoalEntry(event) {
+  if (!event.target.matches('.goal-record-form')) return;
+  event.preventDefault();
+  const form = event.target;
+  const goal = goals.find(item => item.id === form.dataset.goalId && item.storage === form.dataset.storage);
+  if (!goal) return;
+  const raw = new FormData(form).get('value');
+  try {
+    if (goal.storage === 'remote') {
+      await api(`/api/goals/${encodeURIComponent(goal.id)}/entries`, { method: 'POST', body: JSON.stringify({ value: goal.goal_type === 'number' ? Number(raw) : raw === 'true' }) });
+      await openGoals();
+    } else {
+      goal.entries ||= [];
+      goal.entries.unshift({ id: crypto.randomUUID(), numeric_value: goal.goal_type === 'number' ? Number(raw) : null, boolean_value: goal.goal_type === 'boolean' ? (raw === 'true' ? 1 : 0) : null, recorded_at: new Date().toISOString() });
+      saveLocalGoals(goals.filter(item => item.storage === 'local'));
+      renderGoals();
+      document.getElementById('goalsStatus').textContent = 'Recorded in this browser.';
+    }
+  } catch (error) { document.getElementById('goalsStatus').textContent = error.message; }
+}
+
+async function deleteGoal(id, storage) {
+  if (!confirm('Delete this goal and its recorded history?')) return;
+  const goal = goals.find(item => item.id === id && item.storage === storage);
+  if (!goal) return;
+  if (storage === 'remote') await api(`/api/goals/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  else saveLocalGoals(readLocalGoals().filter(item => item.id !== id));
+  goals = goals.filter(item => item.id !== id || item.storage !== storage);
+  renderGoals();
+  document.getElementById('goalsStatus').textContent = 'Goal deleted.';
+}
+
 async function openPersonalLists() {
   const modal = document.getElementById('personalListsModal');
   modal.classList.remove('hidden');
@@ -560,6 +733,10 @@ async function openPersonalLists() {
   try {
     personalLists = await api('/api/personal-lists');
     if (!personalLists.some(list => list.id === activePersonalListId)) activePersonalListId = personalLists[0]?.id || '';
+    const taskSelect = document.getElementById('personalListTaskSelect');
+    const canLinkTasks = !currentProject?.local_only;
+    taskSelect.closest('.personal-list-create').hidden = !canLinkTasks;
+    taskSelect.replaceChildren(new Option('Choose a task', ''), ...(canLinkTasks ? tasks : []).map(task => new Option(task.title, task.id)));
     renderPersonalLists();
     document.getElementById('personalListStatus').textContent = personalLists.length ? '' : 'Create a to-do or shopping list to get started.';
   } catch (error) { document.getElementById('personalListStatus').textContent = error.message; }
@@ -585,6 +762,16 @@ function renderPersonalListEditor() {
     const checked = document.createElement('input'); checked.type = 'checkbox'; checked.checked = item.checked; checked.dataset.itemId = item.id; checked.setAttribute('aria-label', `Mark ${item.title} complete`);
     const title = document.createElement('input'); title.type = 'text'; title.value = item.title; title.maxLength = 200; title.dataset.itemId = item.id; title.setAttribute('aria-label', 'List item');
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.textContent = 'Remove'; remove.dataset.removeItemId = item.id;
+    if (item.task_id) {
+      const task = tasks.find(entry => entry.id === item.task_id);
+      const link = document.createElement('button'); link.type = 'button'; link.className = 'btn-secondary'; link.textContent = task ? 'Open task' : 'Linked task';
+      link.title = task ? `Open ${task.title}` : 'This task is in another project or is no longer loaded';
+      link.disabled = !task;
+      link.addEventListener('click', () => { document.getElementById('personalListsModal').classList.add('hidden'); openTaskModal(task); });
+      row.append(checked, title, link, remove);
+      items.append(row);
+      return;
+    }
     row.append(checked, title, remove); items.append(row);
   });
 }
@@ -618,6 +805,20 @@ async function addPersonalListItem(event) {
   if (!list || !input.value.trim()) return;
   list.items.push({ id: crypto.randomUUID(), title: input.value.trim(), checked: false, position: list.items.length }); input.value = '';
   renderPersonalListEditor(); await saveActivePersonalList();
+}
+
+async function addPersonalListTask() {
+  const list = personalLists.find(item => item.id === activePersonalListId);
+  const select = document.getElementById('personalListTaskSelect');
+  const task = tasks.find(item => item.id === select.value);
+  if (!list || !task) return;
+  if (list.items.some(item => item.task_id === task.id)) {
+    document.getElementById('personalListStatus').textContent = 'That task is already linked in this list.';
+    return;
+  }
+  list.items.push({ id: crypto.randomUUID(), task_id: task.id, title: task.title, checked: false, position: list.items.length });
+  renderPersonalListEditor();
+  await saveActivePersonalList();
 }
 
 async function handlePersonalListItemChange(event) {
@@ -1711,6 +1912,22 @@ function readableTextColor(hexColor) {
 
 // ----------------- Strict API Helper -----------------
 async function api(path, options = {}) {
+  if (currentUser) {
+    if (path === '/api/projects' && (options.method || 'GET').toUpperCase() === 'GET') {
+      const [remote, local] = await Promise.all([fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } }).then(async response => {
+        if (response.status === 401) { showAuthGate(); throw new Error('Unauthenticated'); }
+        if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || `HTTP ${response.status}`); }
+        return response.json();
+      }), listLocalProjects(currentUser.id)]);
+      return [...remote, ...local];
+    }
+    if (path === '/api/projects' && (options.method || 'GET').toUpperCase() === 'POST') {
+      const payload = JSON.parse(options.body || '{}');
+      if (payload.storage_mode === 'local') return createLocalProject(currentUser, payload);
+    }
+    const localResult = await localProjectApi(path, options, currentUser);
+    if (localResult !== undefined) return localResult;
+  }
   const headers = { 'Content-Type': 'application/json' };
 
   const res = await fetch(path, {
@@ -1925,6 +2142,7 @@ async function loadProjects() {
       currentProjectId = null;
       currentProject = null;
       currentProjectAccess = 'none';
+      document.getElementById('btnExportLocalProject').hidden = true;
       updateProjectPermissionsButton();
       currentProjectTitle.textContent = 'No Projects Available';
       currentProjectDesc.textContent = 'No projects to show.';
@@ -2032,7 +2250,10 @@ async function selectProject(id) {
 
   currentProjectTitle.textContent = currentProject.name;
   currentProjectDesc.textContent = currentProject.description || 'No description provided';
-  if (currentProjectAccess !== 'none') loadNotificationGreeting(id, selectionVersion);
+  const localOnly = currentProject.local_only === true || String(id).startsWith('local-');
+  document.getElementById('btnExportLocalProject').hidden = !localOnly;
+  document.getElementById('btnManageMembers').hidden = localOnly;
+  if (currentProjectAccess !== 'none' && !localOnly) loadNotificationGreeting(id, selectionVersion);
   else document.getElementById('notificationGreeting').hidden = true;
 
   // Update Access Badge
@@ -2124,8 +2345,8 @@ async function loadNotificationGreeting(projectId, selectionVersion) {
 }
 
 function updateProjectPermissionsButton() {
-  const canManage = currentUser?.systemRole === 'admin'
-    || projects.some(project => hasProjectEditAccess(project.user_access_level));
+  const canManage = !currentProject?.local_only && (currentUser?.systemRole === 'admin'
+    || projects.some(project => hasProjectEditAccess(project.user_access_level)));
   btnManageMembers.classList.toggle('hidden', !canManage);
 }
 
@@ -6395,6 +6616,7 @@ function openProjectModal(projectToEdit = null) {
     projDefaultViewEl.disabled = currentUser?.systemRole !== 'admin' && currentProjectAccess !== 'creator';
     document.getElementById('projGraded').checked = Boolean(projectToEdit.graded);
     document.getElementById('projBillingEnabled').checked = Boolean(projectToEdit.billing_enabled);
+    document.getElementById('projectStorageModeGroup').hidden = true;
     document.getElementById('projIsDefault').checked = localStorage.getItem(projectPreferenceKey('default')) === projectToEdit.id;
     document.getElementById('btnDeleteProject').classList.remove('hidden');
   } else {
@@ -6411,6 +6633,8 @@ function openProjectModal(projectToEdit = null) {
     projDefaultViewEl.disabled = false;
     document.getElementById('projGraded').checked = false;
     document.getElementById('projBillingEnabled').checked = false;
+    document.getElementById('projectStorageModeGroup').hidden = false;
+    document.getElementById('projectStorageMode').value = 'remote';
     document.getElementById('projIsDefault').checked = !localStorage.getItem(projectPreferenceKey('default'));
     document.getElementById('btnDeleteProject').classList.add('hidden');
   }
@@ -6467,7 +6691,7 @@ async function handleSaveProject(e) {
     } else {
       const newProj = await api('/api/projects', {
         method: 'POST',
-        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, start_date, end_date, non_working_days, holidays, status_options })
+        body: JSON.stringify({ name, description, color, default_view, graded, billing_enabled, start_date, end_date, non_working_days, holidays, status_options, storage_mode: document.getElementById('projectStorageMode').value })
       });
       if (makeDefault) await saveDefaultProjectPreference(newProj.id);
       projectModal.classList.add('hidden');
@@ -6481,7 +6705,7 @@ async function handleSaveProject(e) {
 
 async function saveDefaultProjectPreference(projectId) {
   const key = projectPreferenceKey('default');
-  await api('/api/user/preferences/default_project', { method: 'PUT', body: JSON.stringify({ value: projectId }) });
+  if (!String(projectId || '').startsWith('local-')) await api('/api/user/preferences/default_project', { method: 'PUT', body: JSON.stringify({ value: projectId }) });
   if (projectId) localStorage.setItem(key, projectId);
   else localStorage.removeItem(key);
 }
@@ -6498,6 +6722,60 @@ async function handleDeleteProject() {
   } catch (err) {
     alert('Failed to delete project: ' + err.message);
   }
+}
+
+async function exportCurrentLocalProject() {
+  if (!currentUser || !String(currentProjectId || '').startsWith('local-')) return;
+  try {
+    const record = await getLocalProject(currentUser.id, currentProjectId);
+    if (!record) throw new Error('Local project not found.');
+    const bundle = await exportLocalProject(record);
+    const blob = new Blob([JSON.stringify(bundle)], { type: 'application/json' });
+    const anchor = document.createElement('a');
+    anchor.href = URL.createObjectURL(blob);
+    anchor.download = `${String(currentProject.name || 'project').replace(/[^a-z0-9-_]+/gi, '-').slice(0, 80)}.myplan-project.json`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
+  } catch (error) { alert(`Could not export the local project: ${error.message}`); }
+}
+
+async function importLocalProjectFile(event) {
+  const file = event.target.files?.[0]; event.target.value = '';
+  if (!file || !currentUser) return;
+  try {
+    if (file.size > 50 * 1024 * 1024) throw new Error('Project export is larger than the 50 MB import limit.');
+    const bundle = JSON.parse(await file.text());
+    await verifyLocalProjectExport(bundle);
+    const mode = prompt('Type COPY to create a separate local project, or MERGE to merge it into an existing local project.', 'COPY');
+    if (!mode) return;
+    if (mode.trim().toLowerCase() === 'copy') {
+      const project = await importLocalProjectCopy(currentUser, bundle, `local-${crypto.randomUUID()}`);
+      await loadProjects(); await selectProject(project.id);
+      return;
+    }
+    if (mode.trim().toLowerCase() !== 'merge') throw new Error('Choose COPY or MERGE.');
+    const localProjects = await listLocalProjects(currentUser.id);
+    if (!localProjects.length) throw new Error('There is no local project to merge into. Choose COPY first.');
+    let target = localProjects.find(project => project.id === currentProjectId);
+    if (!target) {
+      const names = localProjects.map(project => project.name).join(', ');
+      const requestedName = prompt(`Enter the exact name of the local project to merge into: ${names}`, localProjects[0].name);
+      target = localProjects.find(project => project.name === requestedName);
+    }
+    if (!target) throw new Error('Could not find that local project.');
+    const record = await getLocalProject(currentUser.id, target.id);
+    const decisions = {};
+    for (const kind of ['folders', 'tasks']) {
+      const current = new Map((record[kind] || []).map(item => [item.id, item]));
+      for (const item of bundle.snapshot[kind] || []) {
+        const previous = current.get(item.id);
+        if (!previous || JSON.stringify(previous) === JSON.stringify(item)) continue;
+        decisions[`${kind}:${item.id}`] = confirm(`Conflict in ${kind === 'tasks' ? 'task' : 'folder'} “${item.title || item.name || item.id}”. OK imports the shared version; Cancel keeps the existing version.`) ? 'import' : 'keep';
+      }
+    }
+    await mergeLocalProjectExport(record, currentUser, bundle, decisions);
+    await loadProjects(); await selectProject(target.id);
+  } catch (error) { alert(`Could not import project: ${error.message}`); }
 }
 
 // ----------------- Custom Fields Modal Handlers -----------------

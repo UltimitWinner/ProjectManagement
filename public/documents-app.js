@@ -1,6 +1,7 @@
 const DB_NAME = 'myplan-local-documents-v1';
 const DB_VERSION = 2;
 import { DocumentPeerMesh } from './document-mesh.js';
+import { columnName, evaluateSpreadsheet, spreadsheetSuggestions } from './spreadsheet-utils.js';
 import QRCode from 'qrcode';
 const PBKDF2_ITERATIONS = 600000;
 const FILE_PIECE_SIZE = 1024 * 1024;
@@ -104,6 +105,7 @@ let selectedEncryptedDocumentFile = null;
 let currentInviteQrSvg = '';
 const decryptedChatMessages = new Map();
 let sessionSigningIdentity = null;
+let selectedSheetCell = 'A1';
 
 document.addEventListener('DOMContentLoaded', initialize);
 
@@ -131,6 +133,20 @@ async function initialize() {
     el('lockVault').addEventListener('click', lockVault);
     el('newDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
     el('emptyNewDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
+    el('newSpreadsheet').addEventListener('click', () => createDocument('spreadsheet').catch(error => showLibraryNotice(`Could not create a spreadsheet: ${error.message}`)));
+    el('emptyNewSpreadsheet').addEventListener('click', () => createDocument('spreadsheet').catch(error => showLibraryNotice(`Could not create a spreadsheet: ${error.message}`)));
+    el('spreadsheetGrid').addEventListener('click', event => { const cell = event.target.closest('[data-sheet-cell]'); if (cell) selectSpreadsheetCell(cell.dataset.sheetCell); });
+    el('spreadsheetGrid').addEventListener('change', event => { const cell = event.target.closest('[data-sheet-cell]'); if (cell) commitSpreadsheetCell(cell.dataset.sheetCell, cell.value); });
+    el('spreadsheetFormula').addEventListener('change', event => commitSpreadsheetCell(selectedSheetCell, event.target.value));
+    el('spreadsheetAddRow').addEventListener('click', addSpreadsheetRow);
+    el('spreadsheetChartForm').addEventListener('submit', addSpreadsheetChart);
+    el('spreadsheetCharts').addEventListener('click', event => {
+      const button = event.target.closest('[data-remove-chart]');
+      if (!button || !canEditDraft()) return;
+      const sheet = spreadsheetSheet();
+      sheet.charts = (sheet.charts || []).filter(chart => chart.id !== button.dataset.removeChart);
+      persistSpreadsheetSheet(sheet);
+    });
     el('emptyToggleLibrary').addEventListener('click', toggleLibrary);
     el('documentTitle').addEventListener('input', () => { if (!activeDoc || !canEditDocument()) return; activeDoc.title = el('documentTitle').value; scheduleSave(); renderLibrary(); });
     el('markdownSource').addEventListener('input', updateMarkdown);
@@ -198,6 +214,7 @@ async function initialize() {
     el('closeImportEncryptedDocument').addEventListener('click', () => el('importEncryptedDocumentDialog').close());
     el('importEncryptedDocumentDialog').addEventListener('close', () => { el('importEncryptedDocumentPassphrase').value = ''; selectedEncryptedDocumentFile = null; });
     el('importMarkdown').addEventListener('change', importMarkdown);
+    el('importSpreadsheet').addEventListener('change', importSpreadsheetFile);
     el('downloadVaultBackup').addEventListener('click', downloadVaultBackup);
     el('restoreBackupLibrary').addEventListener('click', chooseVaultBackup);
     el('createInvite').addEventListener('click', createPeerInvite);
@@ -837,7 +854,7 @@ function renderLibrary() {
     const button = document.createElement('button');
     button.type = 'button'; button.className = `document-list-item${activeDoc?.id === id ? ' active' : ''}`;
     button.dataset.documentId = id;
-    const title = document.createElement('strong'); title.textContent = doc.title || 'Untitled document';
+    const title = document.createElement('strong'); title.textContent = `${doc.type === 'spreadsheet' ? '▦ ' : ''}${doc.title || 'Untitled document'}`;
     const updated = document.createElement('small'); updated.textContent = new Date(doc.updatedAt || Date.now()).toLocaleString();
     button.append(title, updated); list.append(button);
   });
@@ -1209,6 +1226,7 @@ function applyCollaboratorRole() {
     : commenter
       ? 'Your commenter access lets you chat, comment, and suggest replacements. Only the document owner can accept changes into the shared document.'
       : 'Your editor access lets you edit a local chapter draft and submit it as a proposal. The owner can require review or choose to auto-accept your proposals.';
+  if (activeDoc?.type === 'spreadsheet') renderSpreadsheet();
 }
 
 async function verifyOfflineCopyApproval(request) {
@@ -1511,12 +1529,14 @@ function resolveExistingMergeMarkers() {
   el('mergeReviewDialog').showModal();
 }
 
-async function createDocument() {
+async function createDocument(type = 'text') {
   if (activeDoc) await saveDocument();
   await stopCollaboration();
   isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
   const id = crypto.randomUUID();
-  activeDoc = { id, title: 'Untitled document', markdown: '', chapters: [{ id: crypto.randomUUID(), title: 'Chapter 1', markdown: '' }], pageSettings: defaultPageSettings(), updatedAt: Date.now(), versions: [] };
+  const chapterId = crypto.randomUUID();
+  const sheet = { rows: 30, columns: 12, cells: {} };
+  activeDoc = { id, type: type === 'spreadsheet' ? 'spreadsheet' : 'text', title: type === 'spreadsheet' ? 'Untitled spreadsheet' : 'Untitled document', markdown: '', chapters: [{ id: chapterId, title: type === 'spreadsheet' ? 'Sheet 1' : 'Chapter 1', markdown: type === 'spreadsheet' ? JSON.stringify(sheet) : '' }], spreadsheetSheets: type === 'spreadsheet' ? { [chapterId]: sheet } : {}, pageSettings: defaultPageSettings(), updatedAt: Date.now(), versions: [] };
   normalizeBranches(activeDoc);
   cachedDocs.set(id, activeDoc);
   await attachEditor();
@@ -1530,6 +1550,7 @@ function defaultPageSettings() {
 }
 
 function normalizeDocumentStructure(doc) {
+  if (!['text', 'spreadsheet'].includes(doc.type)) doc.type = 'text';
   if (!Array.isArray(doc.chapters) || !doc.chapters.length) {
     doc.chapters = [{ id: crypto.randomUUID(), title: 'Chapter 1', markdown: typeof doc.markdown === 'string' ? doc.markdown : '' }];
   }
@@ -1565,9 +1586,32 @@ function currentChapter() {
 function storeCurrentChapterText() {
   if (!activeDoc) return;
   const chapter = currentChapter();
+  if (activeDoc.type === 'spreadsheet' && chapter) {
+    const sheet = parseSpreadsheetText(el('markdownSource').value);
+    activeDoc.spreadsheetSheets ||= {};
+    activeDoc.spreadsheetSheets[chapter.id] = sheet;
+  }
   if (isCollaboratorSession && collaboratorRole === 'edit') return updateCollaboratorDraft(el('markdownSource').value);
   if (chapter) chapter.markdown = el('markdownSource').value;
   activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+}
+
+function parseSpreadsheetText(value) {
+  try {
+    const sheet = JSON.parse(value || '{}');
+    if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet) || !sheet.cells || typeof sheet.cells !== 'object' || Array.isArray(sheet.cells)) throw new Error('invalid');
+    return { rows: Math.max(1, Math.min(1000, Number(sheet.rows) || 30)), columns: Math.max(1, Math.min(52, Number(sheet.columns) || 12)), cells: Object.fromEntries(Object.entries(sheet.cells).filter(([ref, cell]) => /^[A-Z]{1,3}[1-9]\d{0,4}$/.test(ref) && typeof cell === 'string').slice(0, 20000)), charts: Array.isArray(sheet.charts) ? sheet.charts.filter(chart => chart && ['bar', 'line', 'pie'].includes(chart.type) && /^[A-Z]{1,3}[1-9]\d{0,4}:[A-Z]{1,3}[1-9]\d{0,4}$/i.test(chart.range || '')).slice(0, 100) : [] };
+  } catch { return { rows: 30, columns: 12, cells: {}, charts: [] }; }
+}
+
+function spreadsheetSheet(chapter = currentChapter()) {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !chapter) return { rows: 30, columns: 12, cells: {} };
+  activeDoc.spreadsheetSheets ||= {};
+  const source = chapter.id === activeDoc.activeChapterId ? el('markdownSource')?.value : chapter.markdown;
+  const fromText = parseSpreadsheetText(source || chapter.markdown);
+  const sheet = fromText || activeDoc.spreadsheetSheets[chapter.id] || { rows: 30, columns: 12, cells: {} };
+  activeDoc.spreadsheetSheets[chapter.id] = sheet;
+  return sheet;
 }
 
 function updateCollaboratorDraft(markdown) {
@@ -1603,7 +1647,7 @@ function renderChapterTabs() {
     nav.append(tab);
   }
   const add = document.createElement('button');
-  add.type = 'button'; add.className = 'chapter-add'; add.textContent = '+ Chapter'; add.dataset.addChapter = 'true';
+  add.type = 'button'; add.className = 'chapter-add'; add.textContent = activeDoc.type === 'spreadsheet' ? '+ Sheet' : '+ Chapter'; add.dataset.addChapter = 'true';
   add.disabled = activeDoc.chapters.length >= 200 || !canEditDocument();
   nav.append(add);
 }
@@ -1633,7 +1677,8 @@ async function switchChapter(id) {
 
 async function addChapter() {
   if (!activeDoc || activeDoc.chapters.length >= 200 || !canEditDocument()) return;
-  const chapter = { id: crypto.randomUUID(), title: `Chapter ${activeDoc.chapters.length + 1}`, markdown: '' };
+  const chapter = { id: crypto.randomUUID(), title: `${activeDoc.type === 'spreadsheet' ? 'Sheet' : 'Chapter'} ${activeDoc.chapters.length + 1}`, markdown: activeDoc.type === 'spreadsheet' ? JSON.stringify({ rows: 30, columns: 12, cells: {} }) : '' };
+  if (activeDoc.type === 'spreadsheet') { activeDoc.spreadsheetSheets ||= {}; activeDoc.spreadsheetSheets[chapter.id] = { rows: 30, columns: 12, cells: {} }; }
   storeCurrentChapterText(); activeDoc.chapters.push(chapter);
   if (contentMeta) publishChapterList();
   if (sharedChapterTexts && !sharedChapterTexts.has(chapter.id)) sharedChapterTexts.set(chapter.id, new Y.Text());
@@ -1734,6 +1779,7 @@ async function attachEditor() {
   el('emptyDocumentState').hidden = true;
   el('activeDocument').hidden = false;
   el('documentTitle').value = activeDoc.title || '';
+  el('exportMarkdown').textContent = activeDoc.type === 'spreadsheet' ? 'Export spreadsheet workbook' : 'Export Markdown';
   el('guestOfflineControls').hidden = !isCollaboratorSession;
   el('hostOfflineControls').hidden = !isSessionHost;
   el('makeOfflineCopy').hidden = !isCollaboratorSession || !offlineCopyApproved || offlineCopySaved;
@@ -1840,7 +1886,7 @@ async function attachEditor() {
   offlineRequests.observe(() => { renderOfflineCopyRequests(); renderHostCollaboratorControls(); });
   renderOfflineCopyRequests();
   renderHostCollaboratorControls();
-  renderVisualEditor(); renderVersions(); renderLibrary(); renderDocumentEvidence();
+  renderVisualEditor(); applyDocumentTypeView(); renderVersions(); renderLibrary(); renderDocumentEvidence();
 }
 
 async function syncSharedVersionsFromOwner() {
@@ -1872,7 +1918,218 @@ function updateMarkdown() {
   }
   if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, next);
   storeCurrentChapterText();
-  renderVisualEditor(); scheduleSave();
+  if (activeDoc.type === 'spreadsheet') renderSpreadsheet();
+  else renderVisualEditor();
+  scheduleSave();
+}
+
+function applyDocumentTypeView() {
+  const spreadsheet = activeDoc?.type === 'spreadsheet';
+  el('spreadsheetEditor').hidden = !spreadsheet;
+  el('documentFormattingToolbar').hidden = spreadsheet || el('documentFormattingToolbar').hidden;
+  document.querySelector('.editor-mode-tabs').hidden = spreadsheet;
+  el('visualEditor').hidden = spreadsheet;
+  el('markdownSourcePane').hidden = spreadsheet || editorMode !== 'source';
+  el('openPageSetup').hidden = spreadsheet;
+  el('pageDocumentStats').hidden = spreadsheet;
+  if (spreadsheet) renderSpreadsheet();
+}
+
+function selectSpreadsheetCell(ref) {
+  selectedSheetCell = ref;
+  el('spreadsheetSelectedCell').textContent = ref;
+  const sheet = spreadsheetSheet();
+  el('spreadsheetFormula').value = sheet.cells[ref] || '';
+  selectedDocumentChapterId = currentChapter()?.id || '';
+  selectedDocumentQuote = `Cell ${ref}: ${sheet.cells[ref] || '(blank)'}`;
+  el('spreadsheetAutocomplete').replaceChildren(...spreadsheetSuggestions(sheet.cells, ref, activeDoc.chapters.map(chapter => chapter.title).filter(name => name && name !== currentChapter()?.title)).map(value => {
+    const option = document.createElement('option'); option.value = value; return option;
+  }));
+}
+
+function commitSpreadsheetCell(ref, rawValue) {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  const sheet = spreadsheetSheet();
+  const value = String(rawValue ?? '').slice(0, 10000);
+  if (value) sheet.cells[ref] = value; else delete sheet.cells[ref];
+  const chapter = currentChapter();
+  const serialized = JSON.stringify(sheet);
+  if (isCollaboratorSession && collaboratorRole === 'edit') {
+    activeDoc.pendingProposalDrafts ||= {};
+    activeDoc.pendingProposalDrafts[chapter.id] = {
+      base: activeDoc.pendingProposalDrafts[chapter.id]?.base ?? chapter.markdown ?? '',
+      proposed: serialized,
+      baseRevision: activeDoc.pendingProposalDrafts[chapter.id]?.baseRevision ?? activeDoc.ownerStateRevision ?? 0
+    };
+    el('markdownSource').value = serialized;
+    updateCollaboratorDraft(serialized);
+  } else {
+    chapter.markdown = serialized;
+    activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+    el('markdownSource').value = serialized;
+    if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, serialized);
+    scheduleSave();
+  }
+  renderSpreadsheet();
+  selectSpreadsheetCell(ref);
+}
+
+function addSpreadsheetRow() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  const sheet = spreadsheetSheet();
+  if (sheet.rows >= 1000) return;
+  sheet.rows += 1;
+  persistSpreadsheetSheet(sheet);
+}
+
+function persistSpreadsheetSheet(sheet) {
+  const chapter = currentChapter();
+  if (!chapter) return;
+  const serialized = JSON.stringify(sheet);
+  activeDoc.spreadsheetSheets ||= {};
+  activeDoc.spreadsheetSheets[chapter.id] = sheet;
+  el('markdownSource').value = serialized;
+  if (isCollaboratorSession && collaboratorRole === 'edit') updateCollaboratorDraft(serialized);
+  else {
+    chapter.markdown = serialized;
+    activeDoc.markdown = composeDocumentMarkdown(activeDoc);
+    if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, serialized);
+    scheduleSave();
+  }
+  renderSpreadsheet();
+}
+
+function addSpreadsheetChart(event) {
+  event.preventDefault();
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  const range = el('spreadsheetChartRange').value.trim().toUpperCase();
+  if (!readChartData(spreadsheetSheet(), range)) return alert('Use a range with a header row, category labels in the first column, and at least one numeric series, for example A1:B6.');
+  const sheet = spreadsheetSheet();
+  sheet.charts ||= [];
+  if (sheet.charts.length >= 100) return alert('This sheet has reached the 100-chart limit.');
+  sheet.charts.push({ id: crypto.randomUUID(), type: el('spreadsheetChartType').value, range, title: el('spreadsheetChartTitle').value.trim().slice(0, 100) || 'Chart' });
+  persistSpreadsheetSheet(sheet);
+}
+
+function readChartData(sheet, range) {
+  const match = /^([A-Z]{1,3})([1-9]\d{0,4}):([A-Z]{1,3})([1-9]\d{0,4})$/i.exec(range || '');
+  if (!match) return null;
+  const c1 = columnIndex(match[1]), r1 = Number(match[2]), c2 = columnIndex(match[3]), r2 = Number(match[4]);
+  const left = Math.min(c1, c2), right = Math.max(c1, c2), top = Math.min(r1, r2), bottom = Math.max(r1, r2);
+  if (right <= left || bottom <= top || (right - left + 1) * (bottom - top + 1) > 2000) return null;
+  const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap());
+  const categories = [], series = [];
+  for (let col = left + 1; col <= right; col++) {
+    const name = String(values[`${columnName(col)}${top}`] ?? '').trim() || `Series ${col - left}`;
+    series.push({ name, values: [] });
+  }
+  for (let row = top + 1; row <= bottom; row++) {
+    categories.push(String(values[`${columnName(left)}${row}`] ?? row));
+    series.forEach((item, index) => {
+      const value = values[`${columnName(left + index + 1)}${row}`];
+      item.values.push(typeof value === 'number' ? value : (String(value ?? '').trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null));
+    });
+  }
+  if (series.some(item => !item.values.some(value => value !== null))) return null;
+  return { categories, series };
+}
+
+function workbookSheetCellMap() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return {};
+  const sheets = {};
+  for (const chapter of activeDoc.chapters) {
+    const name = String(chapter.title || '').trim();
+    if (name) sheets[name] = spreadsheetSheet(chapter).cells;
+  }
+  return sheets;
+}
+
+function renderSpreadsheetChart(chart, sheet) {
+  const card = document.createElement('section'); card.className = 'spreadsheet-chart-card';
+  const heading = document.createElement('div'); heading.className = 'spreadsheet-chart-heading';
+  const title = document.createElement('h3'); title.textContent = chart.title || 'Chart';
+  const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.textContent = 'Remove'; remove.dataset.removeChart = chart.id; remove.disabled = !canEditDraft(); remove.setAttribute('aria-label', `Remove ${chart.title || 'chart'}`);
+  heading.append(title, remove); card.append(heading);
+  const data = readChartData(sheet, chart.range);
+  if (!data) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = `Chart range ${chart.range} needs category labels and numeric values.`; card.append(error); return card; }
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 760 320'); svg.setAttribute('class', 'spreadsheet-chart-svg'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', `${chart.type} chart: ${chart.title || 'Chart'}`);
+  const colors = ['#32b68a', '#4f82d8', '#e19a46', '#bd6ed2', '#d55b64', '#55a8b8', '#9aa83f'];
+  const add = (name, attrs, textValue) => { const node = document.createElementNS(ns, name); Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, String(value))); if (textValue !== undefined) node.textContent = textValue; svg.append(node); return node; };
+  if (chart.type === 'pie') {
+    const items = data.categories.map((label, index) => ({ label, value: data.series[0].values[index] })).filter(item => item.value !== null && item.value > 0);
+    const total = items.reduce((sum, item) => sum + item.value, 0);
+    if (!total) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = 'A pie chart needs at least one positive numeric value.'; card.append(error); return card; }
+    let angle = -Math.PI / 2;
+    items.forEach((item, index) => {
+      const next = angle + item.value / total * Math.PI * 2, x1 = 255 + 105 * Math.cos(angle), y1 = 150 + 105 * Math.sin(angle), x2 = 255 + 105 * Math.cos(next), y2 = 150 + 105 * Math.sin(next);
+      add('path', { d: `M 255 150 L ${x1} ${y1} A 105 105 0 ${next - angle > Math.PI ? 1 : 0} 1 ${x2} ${y2} Z`, fill: colors[index % colors.length], stroke: 'var(--bg-primary)', 'stroke-width': 2 }); angle = next;
+      add('rect', { x: 410, y: 35 + index * 25, width: 12, height: 12, fill: colors[index % colors.length] });
+      add('text', { x: 430, y: 46 + index * 25 }, `${item.label}: ${item.value}`);
+    });
+  } else {
+    const all = data.series.flatMap(item => item.values).filter(value => value !== null);
+    const max = Math.max(0, ...all), min = Math.min(0, ...all), span = max - min || 1;
+    const x0 = 52, y0 = 270, graphW = 680, graphH = 225, zeroY = y0 - (0 - min) / span * graphH;
+    add('line', { x1: x0, y1: zeroY, x2: 735, y2: zeroY, class: 'chart-grid-line' });
+    const step = graphW / Math.max(1, data.categories.length);
+    if (chart.type === 'bar') {
+      const barW = Math.max(2, Math.min(36, step * .72 / data.series.length));
+      data.series.forEach((item, seriesIndex) => item.values.forEach((value, index) => {
+        if (value === null) return;
+        const height = Math.abs(value / span * graphH), x = x0 + index * step + step * .14 + seriesIndex * barW;
+        add('rect', { x, y: value >= 0 ? zeroY - height : zeroY, width: Math.max(1, barW - 2), height, fill: colors[seriesIndex % colors.length], rx: 2 });
+      }));
+    } else {
+      data.series.forEach((item, seriesIndex) => {
+        const points = item.values.map((value, index) => value === null ? null : `${x0 + step * (index + .5)},${y0 - (value - min) / span * graphH}`).filter(Boolean);
+        if (points.length > 1) add('polyline', { points: points.join(' '), fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': 3, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+        item.values.forEach((value, index) => { if (value !== null) add('circle', { cx: x0 + step * (index + .5), cy: y0 - (value - min) / span * graphH, r: 3.5, fill: colors[seriesIndex % colors.length] }); });
+      });
+    }
+    data.categories.forEach((label, index) => { if (data.categories.length <= 20 || index % Math.ceil(data.categories.length / 20) === 0) add('text', { x: x0 + step * (index + .5), y: 292, 'text-anchor': 'middle' }, label.slice(0, 18)); });
+    data.series.forEach((item, index) => { add('rect', { x: 58 + index * 150, y: 12, width: 12, height: 12, fill: colors[index % colors.length] }); add('text', { x: 76 + index * 150, y: 23 }, item.name.slice(0, 20)); });
+  }
+  card.append(svg); return card;
+}
+
+function renderSpreadsheet() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const sheet = spreadsheetSheet();
+  const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap());
+  const grid = el('spreadsheetGrid');
+  const head = document.createElement('thead');
+  const header = document.createElement('tr');
+  const corner = document.createElement('th'); corner.textContent = ''; header.append(corner);
+  for (let col = 0; col < sheet.columns; col++) { const cell = document.createElement('th'); cell.scope = 'col'; cell.textContent = columnName(col); header.append(cell); }
+  head.append(header);
+  const body = document.createElement('tbody');
+  const readOnly = !canEditDraft();
+  el('spreadsheetFormula').readOnly = readOnly;
+  el('spreadsheetChartType').disabled = readOnly;
+  el('spreadsheetChartRange').disabled = readOnly;
+  el('spreadsheetChartTitle').disabled = readOnly;
+  el('spreadsheetAddChart').disabled = readOnly;
+  for (let row = 1; row <= sheet.rows; row++) {
+    const tr = document.createElement('tr');
+    const rowHead = document.createElement('th'); rowHead.scope = 'row'; rowHead.textContent = String(row); tr.append(rowHead);
+    for (let col = 0; col < sheet.columns; col++) {
+      const ref = `${columnName(col)}${row}`;
+      const td = document.createElement('td');
+      const input = document.createElement('input'); input.type = 'text'; input.className = 'spreadsheet-cell-input'; input.value = sheet.cells[ref] || ''; input.dataset.sheetCell = ref; input.setAttribute('aria-label', `Cell ${ref}`); input.readOnly = readOnly; input.title = values[ref] === undefined || values[ref] === input.value ? '' : `Value: ${values[ref]}`;
+      if (ref === selectedSheetCell) input.classList.add('selected');
+      if (typeof values[ref] === 'string' && values[ref].startsWith('#')) { const error = document.createElement('span'); error.className = 'spreadsheet-cell-error'; error.textContent = values[ref]; td.append(input, error); }
+      else if (input.value.startsWith('=')) { const result = document.createElement('span'); result.className = 'spreadsheet-cell-result'; result.textContent = values[ref] === undefined ? '' : String(values[ref]); td.append(input, result); }
+      else td.append(input);
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  grid.replaceChildren(head, body);
+  const chartContainer = el('spreadsheetCharts');
+  chartContainer.replaceChildren(...(sheet.charts || []).map(chart => renderSpreadsheetChart(chart, sheet)));
+  el('spreadsheetAddRow').disabled = readOnly || sheet.rows >= 1000;
+  selectSpreadsheetCell(selectedSheetCell);
 }
 
 const observedChapterTexts = new WeakSet();
@@ -1887,7 +2144,8 @@ function attachChapterTextObservers() {
       if (activeDoc?.activeChapterId === id && el('markdownSource').value !== text.toString()) {
         const caret = document.activeElement === el('visualEditor') ? getVisualCaretOffset() : null;
         isApplyingRemoteText = true; el('markdownSource').value = text.toString(); isApplyingRemoteText = false;
-        if (!isApplyingVisualText) { renderVisualEditor(); if (caret !== null) restoreVisualCaret(caret); }
+        if (activeDoc?.type === 'spreadsheet') renderSpreadsheet();
+        else if (!isApplyingVisualText) { renderVisualEditor(); if (caret !== null) restoreVisualCaret(caret); }
       }
     if (activeDoc) activeDoc.markdown = composeDocumentMarkdown(activeDoc);
       scheduleSave();
@@ -1913,6 +2171,7 @@ function applyTextDifference(sharedText, next) {
 }
 
 function renderVisualEditor() {
+  if (activeDoc?.type === 'spreadsheet') { renderSpreadsheet(); return; }
   const editor = el('visualEditor');
   if (editor) {
     const html = md.render(el('markdownSource')?.value || '');
@@ -2448,13 +2707,14 @@ function addDocumentComment(event) {
 async function addEditSuggestion(event) {
   event.preventDefault();
   if (!canSuggestDocumentEdits() || !sharedSuggestions) return;
-  const original = selectedDocumentQuote || window.getSelection()?.toString().trim() || '';
+  const sheetCellRef = activeDoc?.type === 'spreadsheet' ? selectedSheetCell : null;
+  const original = sheetCellRef ? (spreadsheetSheet().cells[sheetCellRef] || '') : (selectedDocumentQuote || window.getSelection()?.toString().trim() || '');
   const proposed = el('suggestEditInput').value.trim();
-  if (!original) return alert('Select the exact passage to replace in the document first.');
+  if (!sheetCellRef && !original) return alert('Select the exact passage to replace in the document first.');
   if (!proposed) return;
   if (original.length > 500) return alert('Select no more than 500 characters for one suggestion.');
   const chapterId = selectedDocumentChapterId || currentChapter()?.id || '';
-  const suggestion = { id: crypto.randomUUID(), chapterId, original, proposed, wholeChapter: false, baseRevision: activeDoc.ownerStateRevision || 0, at: Date.now(), author: collaborationDisplayName(), authorParticipantId: isSessionHost ? `host:${activeRoom}` : isCollaboratorSession ? `guest:${activeRoom}` : null, status: 'pending' };
+  const suggestion = { id: crypto.randomUUID(), chapterId, original, proposed, wholeChapter: false, ...(sheetCellRef ? { cellRef: sheetCellRef } : {}), baseRevision: activeDoc.ownerStateRevision || 0, at: Date.now(), author: collaborationDisplayName(), authorParticipantId: isSessionHost ? `host:${activeRoom}` : isCollaboratorSession ? `guest:${activeRoom}` : null, status: 'pending' };
   if (activeRoom && (isCollaboratorSession || isSessionHost)) {
     if (isSessionHost) {
       const signer = hostApprovalPrivateKeys.get(activeRoom);
@@ -2511,7 +2771,7 @@ function renderEditSuggestions() {
     meta.textContent = `${suggestion.author || 'Collaborator'} · ${new Date(suggestion.at).toLocaleString()} · ${suggestion.status || 'pending'}`;
     const before = document.createElement('p');
     before.className = 'edit-suggestion-original';
-    before.textContent = `Original: ${suggestion.original || ''}`;
+    before.textContent = suggestion.cellRef ? `Cell ${suggestion.cellRef} · original: ${suggestion.original || '(blank)'}` : `Original: ${suggestion.original || ''}`;
     const after = document.createElement('p');
     after.className = 'edit-suggestion-proposed';
     after.textContent = `Suggested: ${suggestion.proposed || ''}`;
@@ -2557,7 +2817,7 @@ function handleSuggestionAction(event) {
 }
 
 function editSuggestionBytes(suggestion) {
-  const statement = { id: suggestion.id, chapterId: suggestion.chapterId, original: suggestion.original, proposed: suggestion.proposed, wholeChapter: Boolean(suggestion.wholeChapter), baseRevision: Number(suggestion.baseRevision || 0), at: suggestion.at, author: suggestion.author, authorParticipantId: suggestion.authorParticipantId };
+  const statement = { id: suggestion.id, chapterId: suggestion.chapterId, original: suggestion.original, proposed: suggestion.proposed, wholeChapter: Boolean(suggestion.wholeChapter), ...(suggestion.cellRef ? { cellRef: suggestion.cellRef } : {}), baseRevision: Number(suggestion.baseRevision || 0), at: suggestion.at, author: suggestion.author, authorParticipantId: suggestion.authorParticipantId };
   return new TextEncoder().encode(canonicalJson(statement));
 }
 
@@ -2575,7 +2835,13 @@ async function applySuggestionReplacement(index, suggestion) {
   if (!canEditDocument() || !sharedSuggestions || !ytext) return;
   const current = ytext.toString();
   let updated;
-  if (suggestion.wholeChapter) {
+  if (suggestion.cellRef) {
+    const sheet = parseSpreadsheetText(current);
+    const actual = sheet.cells[suggestion.cellRef] || '';
+    if (actual !== suggestion.original) return alert('That spreadsheet cell changed after the proposal was prepared. Review its current value and ask the collaborator to refresh the proposal.');
+    sheet.cells[suggestion.cellRef] = suggestion.proposed;
+    updated = JSON.stringify(sheet);
+  } else if (suggestion.wholeChapter) {
     if (current !== suggestion.original) return alert('This chapter changed after the proposal was prepared. Review the conflict and submit a refreshed proposal.');
     updated = suggestion.proposed;
   } else {
@@ -3598,8 +3864,38 @@ async function exportMarkdown() {
   if (!activeDoc) return;
   if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can export this shared document.');
   storeCurrentChapterText();
+  if (activeDoc.type === 'spreadsheet') {
+    const workbook = { format: 'myplan-spreadsheet-v1', title: activeDoc.title, sheets: activeDoc.chapters.map(chapter => ({ name: chapter.title, ...parseSpreadsheetText(chapter.markdown) })) };
+    const blob = new Blob([JSON.stringify(workbook, null, 2)], { type: 'application/json;charset=utf-8' });
+    downloadBlob(blob, `${safeFilename(el('documentTitle').value || 'spreadsheet')}.myplan-sheet.json`);
+    return;
+  }
   const blob = new Blob([composeDocumentMarkdown(activeDoc)], { type: 'text/markdown;charset=utf-8' });
   downloadBlob(blob, `${safeFilename(el('documentTitle').value || 'document')}.md`);
+}
+
+async function importSpreadsheetFile(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const workbook = JSON.parse(await file.text());
+    if (workbook?.format !== 'myplan-spreadsheet-v1' || !Array.isArray(workbook.sheets) || !workbook.sheets.length || workbook.sheets.length > 200) {
+      throw new Error('This is not a supported MyPlan spreadsheet export.');
+    }
+    const sheets = workbook.sheets.map((sheet, index) => ({ id: crypto.randomUUID(), title: String(sheet?.name || `Sheet ${index + 1}`).slice(0, 160), markdown: JSON.stringify(parseSpreadsheetText(JSON.stringify(sheet))) }));
+    await createDocument('spreadsheet');
+    activeDoc.title = String(workbook.title || file.name.replace(/\.myplan-sheet\.json$/i, '') || 'Imported spreadsheet').slice(0, 160);
+    activeDoc.chapters = sheets;
+    activeDoc.activeChapterId = sheets[0].id;
+    activeDoc.spreadsheetSheets = Object.fromEntries(sheets.map(sheet => [sheet.id, parseSpreadsheetText(sheet.markdown)]));
+    el('documentTitle').value = activeDoc.title;
+    el('markdownSource').value = sheets[0].markdown;
+    renderChapterTabs(); renderSpreadsheet();
+    await saveDocument();
+    renderLibrary();
+    showLibraryNotice(`Imported ${sheets.length} spreadsheet tab${sheets.length === 1 ? '' : 's'}.`);
+  } catch (error) { showLibraryNotice(`Could not import spreadsheet: ${error.message}`); }
 }
 
 function openEncryptedDocumentExport() {

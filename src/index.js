@@ -1021,6 +1021,7 @@ async function initializeTables(db) {
       username TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
       salt TEXT NOT NULL DEFAULT '',
+      passwordless INTEGER NOT NULL DEFAULT 0,
       name TEXT NOT NULL,
       system_role TEXT NOT NULL DEFAULT 'user',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -1098,6 +1099,7 @@ async function initializeTables(db) {
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       expires_at DATETIME NOT NULL,
+      auth_method TEXT NOT NULL DEFAULT 'password',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )`),
@@ -1233,6 +1235,8 @@ async function initializeTables(db) {
   try {
     await db.prepare("ALTER TABLE users ADD COLUMN system_role TEXT NOT NULL DEFAULT 'user'").run();
   } catch (e) { }
+  try { await db.prepare('ALTER TABLE users ADD COLUMN passwordless INTEGER NOT NULL DEFAULT 0').run(); } catch (e) { }
+  try { await db.prepare("ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'").run(); } catch (e) { }
   try {
     await db.prepare("ALTER TABLE tasks ADD COLUMN grade REAL DEFAULT NULL").run();
   } catch (e) { }
@@ -1333,44 +1337,6 @@ function writeSessionCookie(c, token, maxAge) {
   c.header('Set-Cookie', `myplan_session=${token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${maxAge}${secure}`);
 }
 
-async function signStatelessToken(payload, secret) {
-  const enc = new TextEncoder();
-  const data = btoa(String.fromCharCode(...enc.encode(JSON.stringify(payload))))
-    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const key = await crypto.subtle.importKey('raw', enc.encode(`myplan-session:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
-  const sigStr = btoa(String.fromCharCode(...new Uint8Array(sig)))
-    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  return `st_${data}.${sigStr}`;
-}
-
-async function verifyStatelessToken(token, secret) {
-  if (!token || !token.startsWith('st_') || typeof secret !== 'string' || secret.length < 32) return null;
-  const parts = token.slice(3).split('.');
-  if (parts.length !== 2) return null;
-  const [data, sigStr] = parts;
-  try {
-    const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey('raw', enc.encode(`myplan-session:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-    const sigBin = atob(sigStr.replace(/-/g, '+').replace(/_/g, '/'));
-    const sigBytes = Uint8Array.from(sigBin, ch => ch.charCodeAt(0));
-    const valid = await crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(data));
-    if (!valid) return null;
-    const jsonBin = atob(data.replace(/-/g, '+').replace(/_/g, '/'));
-    const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(jsonBin, ch => ch.charCodeAt(0))));
-    if (!payload || !payload.id || typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
-    return {
-      id: payload.id,
-      userId: payload.id,
-      username: payload.username,
-      name: payload.name,
-      systemRole: payload.systemRole || 'user'
-    };
-  } catch {
-    return null;
-  }
-}
-
 async function getAuthenticatedUser(c) {
   const db = c.env.DB;
   await initTables(db);
@@ -1381,12 +1347,10 @@ async function getAuthenticatedUser(c) {
     return null;
   }
 
-  if (token.startsWith('st_')) {
-    return verifyStatelessToken(token, c.env.APP_PEPPER);
-  }
+  if (token.startsWith('st_')) return null;
 
   const session = await db.prepare(`
-    SELECT s.id as session_id, s.expires_at, u.id as user_id, u.username, u.name, u.system_role
+    SELECT s.id as session_id, s.expires_at, s.auth_method, u.id as user_id, u.username, u.name, u.system_role
     FROM sessions s
     JOIN users u ON s.user_id = u.id
     WHERE s.id = ?
@@ -1406,7 +1370,8 @@ async function getAuthenticatedUser(c) {
     userId: session.user_id,
     username: session.username,
     name: session.name,
-    systemRole: session.system_role || 'user'
+    systemRole: session.system_role || 'user',
+    authMethod: session.auth_method || 'password'
   };
 }
 
@@ -1848,18 +1813,29 @@ app.get('/api/auth/passkeys', async c => {
   return c.json(results);
 });
 
+app.get('/api/auth/passkeys/status', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const account = await c.env.DB.prepare('SELECT passwordless FROM users WHERE id = ?').bind(user.id).first();
+  return c.json({ passwordless: Number(account?.passwordless) === 1, authMethod: user.authMethod || 'legacy' });
+});
+
 app.post('/api/auth/passkeys/register/options', async c => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: 'Sign in with your password before adding a passkey.' }, 401);
   if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Passkey setup is not configured.' }, 503);
   const body = await c.req.json().catch(() => ({}));
   const password = typeof body.password === 'string' ? body.password : '';
-  if (!password || password.length > 1024) return c.json({ error: 'Confirm your current password before adding a passkey.' }, 400);
+  const account = await c.env.DB.prepare('SELECT password_hash, salt, passwordless FROM users WHERE id = ?').bind(user.id).first();
   const enrollmentKey = await rateLimitKey(`passkey-enroll:${user.id}`, c.env.APP_PEPPER);
   if (await recordLoginAttempt(c.env.DB, `user:${enrollmentKey}`, 8)) return c.json({ error: 'Too many passkey setup attempts. Please wait a minute and try again.' }, 429);
-  const account = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
-  if (!account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
-    return c.json({ error: 'Current password is incorrect.' }, 403);
+  if (Number(account?.passwordless) === 1) {
+    if (user.authMethod !== 'passkey') return c.json({ error: 'Sign in with a passkey again before adding another passkey.' }, 403);
+  } else {
+    if (!password || password.length > 1024) return c.json({ error: 'Confirm your current password before adding a passkey.' }, 400);
+    if (!account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+      return c.json({ error: 'Current password is incorrect.' }, 403);
+    }
   }
   const { rpID } = getWebAuthnContext(c);
   const { results = [] } = await c.env.DB.prepare('SELECT credential_id, transports_json FROM user_passkeys WHERE user_id = ?').bind(user.id).all();
@@ -1904,11 +1880,15 @@ app.delete('/api/auth/passkeys/:id', async c => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const body = await c.req.json().catch(() => ({}));
   const password = typeof body.password === 'string' ? body.password : '';
-  const account = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first();
-  if (!password || !account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+  const db = c.env.DB;
+  const account = await db.prepare('SELECT password_hash, salt, passwordless FROM users WHERE id = ?').bind(user.id).first();
+  if (Number(account?.passwordless) === 1) {
+    const count = await db.prepare('SELECT COUNT(*) AS count FROM user_passkeys WHERE user_id = ?').bind(user.id).first();
+    if (user.authMethod !== 'passkey' || Number(count?.count) <= 1) return c.json({ error: 'Sign in with a passkey to manage credentials. A passkey-only account must keep at least one passkey.' }, 403);
+  } else if (!password || !account || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
     return c.json({ error: 'Confirm your current password to remove a passkey.' }, 403);
   }
-  await c.env.DB.prepare('DELETE FROM user_passkeys WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
+  await db.prepare('DELETE FROM user_passkeys WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
   return c.json({ success: true });
 });
 
@@ -1958,7 +1938,11 @@ app.post('/api/auth/passkeys/login/verify', async c => {
     const authUser = await db.prepare('SELECT id, username, name, system_role FROM users WHERE id = ?').bind(challenge.user_id).first();
     if (!authUser) return c.json({ error: 'Account not found.' }, 401);
     await db.prepare('UPDATE user_passkeys SET counter = ?, backed_up = ? WHERE id = ?').bind(verification.authenticationInfo.newCounter, verification.authenticationInfo.credentialBackedUp ? 1 : 0, row.id).run();
-    const token = await signStatelessToken({ id: authUser.id, username: authUser.username, name: authUser.name, systemRole: authUser.system_role || 'user', exp: Date.now() + 7 * 86400000 }, c.env.APP_PEPPER);
+    const tokenBytes = new Uint8Array(32);
+    crypto.getRandomValues(tokenBytes);
+    const token = 'sess_' + Array.from(tokenBytes).map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
+    await db.prepare("INSERT INTO sessions (id, user_id, expires_at, auth_method) VALUES (?, ?, ?, 'passkey')").bind(token, authUser.id, expiresAt).run();
     writeSessionCookie(c, token, 7 * 86400);
     return c.json({ user: { id: authUser.id, username: authUser.username, name: authUser.name, systemRole: authUser.system_role || 'user' } });
   } catch (error) {
@@ -2008,7 +1992,25 @@ app.put('/api/personal-lists/:id', async c => {
     if (!item || typeof item.id !== 'string' || typeof item.title !== 'string') return c.json({ error: 'Invalid list item' }, 400);
     const itemTitle = sanitizeString(item.title, 200);
     if (!itemTitle) continue;
-    items.push({ id: item.id.slice(0, 80), title: itemTitle, checked: item.checked === true, position: Number.isFinite(Number(item.position)) ? Math.max(0, Math.floor(Number(item.position))) : items.length });
+    const listItem = { id: item.id.slice(0, 80), title: itemTitle, checked: item.checked === true, position: Number.isFinite(Number(item.position)) ? Math.max(0, Math.floor(Number(item.position))) : items.length };
+    if (item.task_id !== undefined) {
+      if (typeof item.task_id !== 'string' || !item.task_id) return c.json({ error: 'Invalid linked task.' }, 400);
+      listItem.task_id = item.task_id;
+    }
+    items.push(listItem);
+  }
+  const linkedTaskIds = [...new Set(items.map(item => item.task_id).filter(Boolean))];
+  if (linkedTaskIds.length) {
+    const placeholders = linkedTaskIds.map(() => '?').join(',');
+    const { results: linkedTasks = [] } = await c.env.DB.prepare(`SELECT id, project_id FROM tasks WHERE id IN (${placeholders})`)
+      .bind(...linkedTaskIds).all();
+    const taskProjects = new Map(linkedTasks.map(task => [task.id, task.project_id]));
+    if (taskProjects.size !== linkedTaskIds.length) return c.json({ error: 'A linked task no longer exists.' }, 400);
+    for (const projectId of new Set(taskProjects.values())) {
+      if (!verifyProjectPermission(await getProjectAccessLevel(c.env.DB, projectId, user), 'view')) {
+        return c.json({ error: 'You no longer have access to a linked task project.' }, 403);
+      }
+    }
   }
   const updated = await c.env.DB.prepare(`UPDATE personal_lists SET title = ?, items_json = ?, revision = revision + 1, updated_at = CURRENT_TIMESTAMP
     WHERE id = ? AND user_id = ? AND revision = ?`).bind(title, JSON.stringify(items), current.id, user.id, current.revision).run();
@@ -2021,6 +2023,76 @@ app.delete('/api/personal-lists/:id', async c => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const deleted = await c.env.DB.prepare('DELETE FROM personal_lists WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
   if (!deleted.meta?.changes) return c.json({ error: 'List not found' }, 404);
+  return c.json({ success: true });
+});
+
+app.get('/api/goals', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const { results: goals = [] } = await c.env.DB.prepare(`SELECT id, title, goal_type, unit, target_value, created_at, updated_at
+    FROM user_goals WHERE user_id = ? ORDER BY updated_at DESC LIMIT 100`).bind(user.id).all();
+  if (!goals.length) return c.json([]);
+  const placeholders = goals.map(() => '?').join(',');
+  const { results: entryRows = [] } = await c.env.DB.prepare(`SELECT id, goal_id, numeric_value, boolean_value, recorded_at FROM (
+      SELECT id, goal_id, numeric_value, boolean_value, recorded_at,
+        ROW_NUMBER() OVER (PARTITION BY goal_id ORDER BY recorded_at DESC, id DESC) AS row_number
+      FROM user_goal_entries WHERE user_id = ? AND goal_id IN (${placeholders})
+    ) WHERE row_number <= 50 ORDER BY recorded_at DESC`).bind(user.id, ...goals.map(goal => goal.id)).all();
+  const entriesByGoal = new Map();
+  for (const entry of entryRows) {
+    const entries = entriesByGoal.get(entry.goal_id) || [];
+    entries.push({ id: entry.id, numeric_value: entry.numeric_value, boolean_value: entry.boolean_value, recorded_at: entry.recorded_at });
+    entriesByGoal.set(entry.goal_id, entries);
+  }
+  return c.json(goals.map(goal => ({ ...goal, entries: entriesByGoal.get(goal.id) || [] })));
+});
+
+app.post('/api/goals', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const title = sanitizeString(body.title, 120);
+  const goalType = body.goal_type;
+  const unit = sanitizeString(body.unit || '', 30);
+  const target = body.target_value === '' || body.target_value === null || body.target_value === undefined ? null : Number(body.target_value);
+  if (!title || !['number', 'boolean'].includes(goalType) || (goalType === 'number' && target !== null && !Number.isFinite(target))) {
+    return c.json({ error: 'Enter a title, a supported goal type, and a valid numeric target when applicable.' }, 400);
+  }
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM user_goals WHERE user_id = ?').bind(user.id).first();
+  if (Number(count?.count || 0) >= 100) return c.json({ error: 'You have reached the 100 remote-goal limit.' }, 400);
+  const id = crypto.randomUUID();
+  await c.env.DB.prepare('INSERT INTO user_goals (id, user_id, title, goal_type, unit, target_value) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(id, user.id, title, goalType, goalType === 'number' ? unit : '', goalType === 'number' ? target : null).run();
+  return c.json({ id, title, goal_type: goalType, unit: goalType === 'number' ? unit : '', target_value: goalType === 'number' ? target : null, entries: [] }, 201);
+});
+
+app.post('/api/goals/:id/entries', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const db = c.env.DB;
+  const goal = await db.prepare('SELECT goal_type FROM user_goals WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).first();
+  if (!goal) return c.json({ error: 'Goal not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const id = crypto.randomUUID();
+  if (goal.goal_type === 'number') {
+    const value = Number(body.value);
+    if (body.value === '' || body.value === null || !Number.isFinite(value) || Math.abs(value) > 1e15) return c.json({ error: 'Enter a valid numeric measurement.' }, 400);
+    await db.prepare('INSERT INTO user_goal_entries (id, goal_id, user_id, numeric_value, boolean_value) VALUES (?, ?, ?, ?, NULL)')
+      .bind(id, c.req.param('id'), user.id, value).run();
+  } else {
+    if (typeof body.value !== 'boolean') return c.json({ error: 'Record a true or false check-in.' }, 400);
+    await db.prepare('INSERT INTO user_goal_entries (id, goal_id, user_id, numeric_value, boolean_value) VALUES (?, ?, ?, NULL, ?)')
+      .bind(id, c.req.param('id'), user.id, body.value ? 1 : 0).run();
+  }
+  await db.prepare('UPDATE user_goals SET updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
+  return c.json({ success: true, id }, 201);
+});
+
+app.delete('/api/goals/:id', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  const deleted = await c.env.DB.prepare('DELETE FROM user_goals WHERE id = ? AND user_id = ?').bind(c.req.param('id'), user.id).run();
+  if (!deleted.meta?.changes) return c.json({ error: 'Goal not found' }, 404);
   return c.json({ success: true });
 });
 
@@ -2317,7 +2389,7 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Too many login attempts. Please wait a minute and try again.' }, 429);
   }
 
-  const user = await db.prepare('SELECT id, username, name, system_role, password_hash, salt FROM users WHERE username = ? COLLATE NOCASE').bind(username).first();
+  const user = await db.prepare('SELECT id, username, name, system_role, password_hash, salt, passwordless FROM users WHERE username = ? COLLATE NOCASE').bind(username).first();
 
   if (!user) {
     await hashPassword(password, 'dummysalt12345678', c.env.APP_PEPPER);
@@ -2325,17 +2397,15 @@ app.post('/api/auth/login', async (c) => {
   }
 
   const computedHash = await hashPassword(password, user.salt, c.env.APP_PEPPER);
-  if (!timingSafeEqual(computedHash, user.password_hash)) {
+  if (Number(user.passwordless) === 1 || !timingSafeEqual(computedHash, user.password_hash)) {
     return c.json({ error: 'Invalid username or password' }, 401);
   }
 
-  const token = await signStatelessToken({
-    id: user.id,
-    username: user.username,
-    name: user.name,
-    systemRole: user.system_role || 'user',
-    exp: Date.now() + 7 * 86400000
-  }, c.env.APP_PEPPER);
+  const tokenBytes = new Uint8Array(32);
+  crypto.getRandomValues(tokenBytes);
+  const token = 'sess_' + Array.from(tokenBytes).map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
+  await db.prepare('INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)').bind(token, user.id, expiresAt).run();
 
   writeSessionCookie(c, token, 7 * 86400);
   return c.json({
@@ -2384,6 +2454,49 @@ app.post('/api/auth/change-password', async (c) => {
     db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').bind(user.id, sessionToken)
   ]);
   return c.json({ success: true });
+});
+
+app.post('/api/auth/passwordless', async c => {
+  const user = await getAuthenticatedUser(c);
+  if (!user) return c.json({ error: 'Authentication required' }, 401);
+  if (typeof c.env.APP_PEPPER !== 'string' || c.env.APP_PEPPER.length < 32) return c.json({ error: 'Password service is not configured.' }, 503);
+  const body = await c.req.json().catch(() => ({}));
+  const db = c.env.DB;
+  const account = await db.prepare('SELECT password_hash, salt, passwordless FROM users WHERE id = ?').bind(user.id).first();
+  if (!account) return c.json({ error: 'Account not found.' }, 404);
+
+  if (body.enabled === true) {
+    if (Number(account.passwordless) === 1) return c.json({ success: true, passwordless: true });
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!password || !timingSafeEqual(await hashPassword(password, account.salt, c.env.APP_PEPPER), account.password_hash)) {
+      return c.json({ error: 'Enter your current password to switch to passkey-only sign-in.' }, 403);
+    }
+    const passkeys = await db.prepare('SELECT COUNT(*) AS count FROM user_passkeys WHERE user_id = ?').bind(user.id).first();
+    if (Number(passkeys?.count) < 1) return c.json({ error: 'Add a passkey before removing password sign-in.' }, 400);
+    const randomBytes = new Uint8Array(32);
+    crypto.getRandomValues(randomBytes);
+    const secretPassword = Array.from(randomBytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    const salt = generateSalt();
+    const passwordHash = await hashPassword(secretPassword, salt, c.env.APP_PEPPER);
+    await db.batch([
+      db.prepare('UPDATE users SET password_hash = ?, salt = ?, passwordless = 1 WHERE id = ?').bind(passwordHash, salt, user.id),
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id)
+    ]);
+    writeSessionCookie(c, '', 0);
+    return c.json({ success: true, passwordless: true, signedOut: true });
+  }
+
+  if (body.enabled === false) {
+    if (Number(account.passwordless) !== 1) return c.json({ success: true, passwordless: false });
+    if (user.authMethod !== 'passkey') return c.json({ error: 'Sign in with a passkey before adding password sign-in.' }, 403);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!password || password.length > 1024) return c.json({ error: 'Enter a new password of 1024 characters or fewer.' }, 400);
+    const salt = generateSalt();
+    const passwordHash = await hashPassword(password, salt, c.env.APP_PEPPER);
+    await db.prepare('UPDATE users SET password_hash = ?, salt = ?, passwordless = 0 WHERE id = ?').bind(passwordHash, salt, user.id).run();
+    return c.json({ success: true, passwordless: false });
+  }
+  return c.json({ error: 'Choose whether passkey-only sign-in should be enabled.' }, 400);
 });
 
 app.post('/api/admin/users', async (c) => {
@@ -4011,13 +4124,54 @@ app.post('/api/projects/:id/tasks/bulk-create', async (c) => {
 
   const tasks = [];
   const projectDates = await db.prepare('SELECT start_date, end_date FROM projects WHERE id = ?').bind(projectId).first();
+  const taskIds = taskBodies.map(() => 'task-' + generateSalt().substring(0, 8));
+  const newTaskIds = new Set(taskIds);
+  const folderIds = [...new Set(taskBodies.map(task => sanitizeString(task.folder_id || '', 50)).filter(Boolean))];
+  if (folderIds.length) {
+    const placeholders = folderIds.map(() => '?').join(',');
+    const { results = [] } = await db.prepare(`SELECT id FROM folders WHERE project_id = ? AND id IN (${placeholders})`)
+      .bind(projectId, ...folderIds).all();
+    if (results.length !== folderIds.length) return c.json({ error: 'Every task folder must belong to this project.' }, 400);
+  }
+  const dependencyIds = new Set();
+  const customFieldIds = new Set();
+  for (const taskBody of taskBodies) {
+    if (taskBody.dependencies !== undefined) {
+      if (!Array.isArray(taskBody.dependencies) || taskBody.dependencies.length > 100
+        || taskBody.dependencies.some(depId => typeof depId !== 'string' || !depId)) {
+        return c.json({ error: 'Dependencies must be tasks in this project.' }, 400);
+      }
+      taskBody.dependencies.forEach(depId => { if (!newTaskIds.has(depId)) dependencyIds.add(depId); });
+    }
+    if (taskBody.custom_values !== undefined) {
+      if (!taskBody.custom_values || typeof taskBody.custom_values !== 'object' || Array.isArray(taskBody.custom_values)
+        || Object.keys(taskBody.custom_values).length > 100) return c.json({ error: 'Custom values must be a valid project field map.' }, 400);
+      Object.keys(taskBody.custom_values).forEach(fieldId => customFieldIds.add(fieldId));
+    }
+  }
+  if (dependencyIds.size > 500 || customFieldIds.size > 500) return c.json({ error: 'Related task data exceeds the batch limit.' }, 400);
+  if (dependencyIds.size) {
+    const ids = [...dependencyIds];
+    const placeholders = ids.map(() => '?').join(',');
+    const { results = [] } = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND id IN (${placeholders})`)
+      .bind(projectId, ...ids).all();
+    if (results.length !== ids.length) return c.json({ error: 'Every dependency must belong to this project or this batch.' }, 400);
+  }
+  if (customFieldIds.size) {
+    const ids = [...customFieldIds];
+    const placeholders = ids.map(() => '?').join(',');
+    const { results = [] } = await db.prepare(`SELECT id FROM custom_fields WHERE project_id = ? AND id IN (${placeholders})`)
+      .bind(projectId, ...ids).all();
+    if (results.length !== ids.length) return c.json({ error: 'Every custom field must belong to this project.' }, 400);
+  }
   // Keep batches bounded for D1; task rows go first so related writes can reference them.
   const taskStatements = [];
   const relatedStatements = [];
-  for (const taskBody of taskBodies) {
+  for (let index = 0; index < taskBodies.length; index++) {
+    const taskBody = taskBodies[index];
     const dateError = taskDateRangeError(taskBody, projectDates);
     if (dateError) return c.json({ error: dateError }, 400);
-    const id = 'task-' + generateSalt().substring(0, 8);
+    const id = taskIds[index];
     const prepared = prepareTaskInsert(db, projectId, taskBody, id, user.id);
     if (prepared.error) return c.json({ error: prepared.error }, 400);
     tasks.push({ id, title: prepared.title, description: prepared.description });
@@ -4142,6 +4296,43 @@ app.put('/api/tasks/:id', async (c) => {
     repeat_until: body.repeat_until === undefined ? task.repeat_until : body.repeat_until
   });
   if (!repeat.valid) return c.json({ error: repeat.error }, 400);
+  if (body.folder_id) {
+    const folder = await db.prepare('SELECT id FROM folders WHERE id = ? AND project_id = ?')
+      .bind(String(body.folder_id), task.project_id).first();
+    if (!folder) return c.json({ error: 'The folder must belong to this project.' }, 400);
+  }
+  if (Array.isArray(body.dependencies)) {
+    if (body.dependencies.length > 100 || body.dependencies.some(depId => typeof depId !== 'string' || !depId)) {
+      return c.json({ error: 'Dependencies must be tasks in this project.' }, 400);
+    }
+    const dependencyIds = [...new Set(body.dependencies)].filter(depId => depId !== id);
+    if (dependencyIds.length) {
+      const placeholders = dependencyIds.map(() => '?').join(',');
+      const { results } = await db.prepare(`SELECT id FROM tasks WHERE project_id = ? AND id IN (${placeholders})`)
+        .bind(task.project_id, ...dependencyIds).all();
+      if ((results || []).length !== dependencyIds.length) {
+        return c.json({ error: 'Every dependency must belong to this project.' }, 400);
+      }
+    }
+  }
+  if (body.custom_values !== undefined) {
+    if (!body.custom_values || typeof body.custom_values !== 'object' || Array.isArray(body.custom_values)
+      || Object.keys(body.custom_values).length > 100) {
+      return c.json({ error: 'Custom values must be a valid project field map.' }, 400);
+    }
+    const customFieldIds = Object.keys(body.custom_values);
+    if (customFieldIds.some(cfId => !cfId || cfId.length > 50)) {
+      return c.json({ error: 'Custom field IDs must be valid.' }, 400);
+    }
+    if (customFieldIds.length) {
+      const placeholders = customFieldIds.map(() => '?').join(',');
+      const { results } = await db.prepare(`SELECT id FROM custom_fields WHERE project_id = ? AND id IN (${placeholders})`)
+        .bind(task.project_id, ...customFieldIds).all();
+      if ((results || []).length !== customFieldIds.length) {
+        return c.json({ error: 'Every custom field must belong to this project.' }, 400);
+      }
+    }
+  }
   const title = sanitizeString(body.title || 'Untitled Task', 200);
   const description = sanitizeString(body.description || '', 2000);
   const folder_id = sanitizeString(body.folder_id || '', 50);

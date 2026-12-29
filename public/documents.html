@@ -51,12 +51,14 @@
       <div class="library-heading">
         <h1>Documents</h1>
         <button class="btn-primary" id="newDocument" type="button">New</button>
+        <button class="btn-secondary" id="newSpreadsheet" type="button">New spreadsheet</button>
       </div>
       <div id="vaultBackupActions" class="vault-backup-actions">
         <button class="btn-secondary" id="downloadVaultBackup" type="button">Download encrypted backup</button>
         <button class="btn-secondary" id="restoreBackupLibrary" type="button">Restore backup</button>
       </div>
       <label class="document-import-button">Import Markdown<input id="importMarkdown" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain"></label>
+      <label class="document-import-button">Import spreadsheet export<input id="importSpreadsheet" type="file" accept=".myplan-sheet.json,application/json"></label>
       <label class="document-import-button">Import encrypted document<input id="importEncryptedDocument" type="file" accept=".myplan,application/json" hidden></label>
       <p id="libraryEmptyState" class="library-empty-state" hidden>No saved documents yet. Create one or import a Markdown file.</p>
       <p id="libraryNotice" class="library-notice" role="status" hidden></p>
@@ -70,6 +72,7 @@
         <p>Create a document or import Markdown. Open the document list with the Documents button.</p>
         <p>Write and preview Markdown, including KaTeX-supported LaTeX math.</p>
         <button class="btn-primary" id="emptyNewDocument" type="button">New document</button>
+        <button class="btn-secondary" id="emptyNewSpreadsheet" type="button">New spreadsheet</button>
         <button class="btn-secondary" id="emptyToggleLibrary" type="button">Browse saved documents</button>
       </div>
 
@@ -113,6 +116,19 @@
         </nav>
 
         <nav id="chapterTabs" class="chapter-tabs" role="tablist" aria-label="Book chapters"></nav>
+        <section id="spreadsheetEditor" class="spreadsheet-editor" hidden aria-label="Spreadsheet">
+          <div class="spreadsheet-formula-bar"><strong id="spreadsheetSelectedCell">A1</strong><input id="spreadsheetFormula" aria-label="Selected cell value or formula" placeholder="Type a value or formula, for example =SUM(A1:A5)" list="spreadsheetAutocomplete"><datalist id="spreadsheetAutocomplete"></datalist><button class="btn-secondary" id="spreadsheetAddRow" type="button">Add row</button></div>
+          <div class="spreadsheet-grid-wrap"><table id="spreadsheetGrid" class="spreadsheet-grid" aria-label="Spreadsheet cells"></table></div>
+          <p class="form-hint">Supports cell and cross-sheet references, ranges, arithmetic, comparisons, and conditional functions such as COUNTIF(S), SUMIF(S), and AVERAGEIF(S), plus common text, date, logic, math, and lookup functions. Formula suggestions show supported names.</p>
+          <form id="spreadsheetChartForm" class="spreadsheet-chart-form">
+            <strong>Chart and visualization</strong>
+            <label>Type<select id="spreadsheetChartType"><option value="bar">Bar</option><option value="line">Line</option><option value="pie">Pie</option></select></label>
+            <label>Cell range<input id="spreadsheetChartRange" value="A1:B6" placeholder="A1:B6" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}" required></label>
+            <label>Title<input id="spreadsheetChartTitle" maxlength="100" placeholder="Chart title"></label>
+            <button class="btn-secondary" id="spreadsheetAddChart" type="submit">Add chart</button>
+          </form>
+          <div id="spreadsheetCharts" class="spreadsheet-charts" aria-live="polite"></div>
+        </section>
         <p id="pageDocumentStats" class="page-document-stats" role="status" aria-live="polite" hidden></p>
 
         <div id="documentFormattingToolbar" class="document-toolbar" role="toolbar" aria-label="Document formatting">
