@@ -5,6 +5,7 @@ import { canvasCourseToBackup, canvasCourseLabel, parseCanvasAssignmentsHtml, de
 import { startAuthentication, startRegistration, browserSupportsWebAuthn } from './passkeys.bundle.js';
 import { localProjectApi } from './local-project-api.js';
 import { createLocalProject, deleteLocalProject, exportLocalProject, getLocalProject, importLocalProjectCopy, listLocalProjects, mergeLocalProjectExport, verifyLocalProjectExport } from './local-project-store.js';
+import { setupSiteColorPickers } from './color-picker.js';
 
 // State
 let currentUser = null; // { id, username, name, systemRole }
@@ -126,6 +127,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function setupEventListeners() {
+  setupSiteColorPickers();
   document.getElementById('btnPersonalLists').addEventListener('click', openPersonalLists);
   document.getElementById('btnGoals').addEventListener('click', openGoals);
   document.getElementById('btnExportLocalProject').addEventListener('click', exportCurrentLocalProject);
@@ -152,19 +154,19 @@ function setupEventListeners() {
   document.getElementById('btnToggleProjectsSidebar').addEventListener('click', toggleProjectsSidebar);
   document.querySelectorAll('[data-theme-toggle]').forEach(button => button.addEventListener('click', toggleTheme));
   const topbarMoreActions = document.querySelector('.topbar-more-actions');
-  const topbarBreakpoint = window.matchMedia('(max-width: 760px)');
-  const syncTopbarActions = () => { topbarMoreActions.open = !topbarBreakpoint.matches; };
-  syncTopbarActions();
-  topbarBreakpoint.addEventListener('change', syncTopbarActions);
+  topbarMoreActions.open = false;
   topbarMoreActions.querySelectorAll('button').forEach(button => {
-    button.addEventListener('click', () => {
-      if (topbarBreakpoint.matches) topbarMoreActions.open = false;
-    });
+    button.addEventListener('click', () => { topbarMoreActions.open = false; });
   });
   document.addEventListener('click', event => {
-    if (topbarBreakpoint.matches && topbarMoreActions.open && !topbarMoreActions.contains(event.target)) {
+    if (topbarMoreActions.open && !topbarMoreActions.contains(event.target)) {
       topbarMoreActions.open = false;
     }
+  });
+  document.addEventListener('pointerdown', event => {
+    document.querySelectorAll('.list-filter-menu[open], .gantt-settings-menu[open], .time-filter-menu[open]').forEach(menu => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
   });
   document.addEventListener('click', event => {
     const app = document.querySelector('.app-container');
@@ -858,6 +860,9 @@ function handleModalKeyboardShortcuts(event) {
       else modal.classList.add('hidden');
     } else if (topbarMoreActions.open) {
       topbarMoreActions.open = false;
+    } else {
+      const popup = document.querySelector('.list-filter-menu[open], .gantt-settings-menu[open], .time-filter-menu[open]');
+      if (popup) { event.preventDefault(); popup.open = false; popup.querySelector('summary')?.focus(); }
     }
     return;
   }

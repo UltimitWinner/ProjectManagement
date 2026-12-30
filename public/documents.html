@@ -50,8 +50,7 @@
     <aside id="documentsLibrary" class="documents-library" aria-label="Local documents">
       <div class="library-heading">
         <h1>Documents</h1>
-        <button class="btn-primary" id="newDocument" type="button">New</button>
-        <button class="btn-secondary" id="newSpreadsheet" type="button">New spreadsheet</button>
+        <button class="btn-primary" id="newItem" type="button">New</button>
       </div>
       <div id="vaultBackupActions" class="vault-backup-actions">
         <button class="btn-secondary" id="downloadVaultBackup" type="button">Download encrypted backup</button>
@@ -71,8 +70,7 @@
         <h1>Your private writing space</h1>
         <p>Create a document or import Markdown. Open the document list with the Documents button.</p>
         <p>Write and preview Markdown, including KaTeX-supported LaTeX math.</p>
-        <button class="btn-primary" id="emptyNewDocument" type="button">New document</button>
-        <button class="btn-secondary" id="emptyNewSpreadsheet" type="button">New spreadsheet</button>
+        <button class="btn-primary" id="emptyNewItem" type="button">New</button>
         <button class="btn-secondary" id="emptyToggleLibrary" type="button">Browse saved documents</button>
       </div>
 
@@ -117,17 +115,13 @@
 
         <nav id="chapterTabs" class="chapter-tabs" role="tablist" aria-label="Book chapters"></nav>
         <section id="spreadsheetEditor" class="spreadsheet-editor" hidden aria-label="Spreadsheet">
-          <div class="spreadsheet-formula-bar"><strong id="spreadsheetSelectedCell">A1</strong><input id="spreadsheetFormula" aria-label="Selected cell value or formula" placeholder="Type a value or formula, for example =SUM(A1:A5)" list="spreadsheetAutocomplete"><datalist id="spreadsheetAutocomplete"></datalist><button class="btn-secondary" id="spreadsheetAddRow" type="button">Add row</button></div>
-          <div class="spreadsheet-grid-wrap"><table id="spreadsheetGrid" class="spreadsheet-grid" aria-label="Spreadsheet cells"></table></div>
+          <div class="spreadsheet-formula-bar"><strong id="spreadsheetSelectedCell">A1</strong><input id="spreadsheetFormula" aria-label="Selected cell value or formula" placeholder="Type a value or formula, for example =SUM(A1:A5)"><datalist id="spreadsheetAutocomplete"></datalist><label class="spreadsheet-number-format">Format<select id="spreadsheetNumberFormat" aria-label="Format selected cells"><option value="general">General</option><option value="number">Number</option><option value="percent">Percent</option><option value="currency">Currency</option><option value="accounting">Accounting</option><option value="date">Date</option><option value="time">Time</option><option value="scientific">Scientific</option></select></label><div class="spreadsheet-color-picker"><button class="btn-secondary" id="spreadsheetColorOpen" type="button" aria-haspopup="true" aria-expanded="false">Cell fill</button><div id="spreadsheetColorPalette" class="spreadsheet-color-palette" role="group" aria-label="Cell fill colors" hidden></div></div><button class="btn-secondary" id="spreadsheetSettings" type="button">Document settings</button><button class="btn-secondary" id="spreadsheetConditionalFormat" type="button">Conditional colors</button><button class="btn-secondary" id="spreadsheetResize" type="button">Resize rows/columns</button><button class="btn-secondary" id="spreadsheetFilter" type="button">Filter rows</button><button class="btn-secondary" id="spreadsheetInsertRows" type="button">Insert rows above</button><button class="btn-secondary" id="spreadsheetInsertColumns" type="button">Insert columns left</button><button class="btn-secondary" id="spreadsheetAddRow" type="button">Add row at end</button><button class="btn-secondary" id="spreadsheetAddColumn" type="button">Add column at end</button><button class="btn-secondary" id="spreadsheetImportCsv" type="button">Import CSV</button><input id="spreadsheetCsvFile" type="file" accept=".csv,text/csv" hidden><button class="btn-secondary" id="spreadsheetExportCsv" type="button">Export CSV</button></div>
+          <button class="btn-secondary spreadsheet-named-functions-trigger" id="spreadsheetNamedFunctions" type="button">Named formulas</button>
+          <div id="spreadsheetSuggestionsPanel" class="spreadsheet-suggestions-panel" role="listbox" aria-label="Formula and previous value suggestions" hidden></div>
+          <p class="spreadsheet-shortcuts">Enter edits and moves down · Tab moves right · double click or F2 edits · arrows move · Shift+arrows selects · Ctrl/Cmd+C/V copies and pastes · Ctrl/Cmd+D/R fills down/right</p>
+          <div class="spreadsheet-grid-wrap" id="spreadsheetGridWrap"><table id="spreadsheetGrid" class="spreadsheet-grid" aria-label="Spreadsheet cells"></table><div id="spreadsheetCharts" class="spreadsheet-chart-overlay" aria-label="Charts placed over spreadsheet cells"></div><div id="spreadsheetContextMenu" class="spreadsheet-context-menu" role="menu" hidden></div><div id="spreadsheetChartContextMenu" class="spreadsheet-context-menu" role="menu" hidden></div></div>
           <p class="form-hint">Supports cell and cross-sheet references, ranges, arithmetic, comparisons, and conditional functions such as COUNTIF(S), SUMIF(S), and AVERAGEIF(S), plus common text, date, logic, math, and lookup functions. Formula suggestions show supported names.</p>
-          <form id="spreadsheetChartForm" class="spreadsheet-chart-form">
-            <strong>Chart and visualization</strong>
-            <label>Type<select id="spreadsheetChartType"><option value="bar">Bar</option><option value="line">Line</option><option value="pie">Pie</option></select></label>
-            <label>Cell range<input id="spreadsheetChartRange" value="A1:B6" placeholder="A1:B6" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}" required></label>
-            <label>Title<input id="spreadsheetChartTitle" maxlength="100" placeholder="Chart title"></label>
-            <button class="btn-secondary" id="spreadsheetAddChart" type="submit">Add chart</button>
-          </form>
-          <div id="spreadsheetCharts" class="spreadsheet-charts" aria-live="polite"></div>
+          <button class="btn-secondary spreadsheet-open-chart" id="spreadsheetOpenChart" type="button">Add chart or visualization</button>
         </section>
         <p id="pageDocumentStats" class="page-document-stats" role="status" aria-live="polite" hidden></p>
 
@@ -156,6 +150,99 @@
           <button type="button" data-insert-math="align" title="Insert aligned equations" aria-label="Insert aligned equations">Align</button>
           <button type="button" data-insert-math="matrix" title="Insert matrix" aria-label="Insert matrix">Matrix</button>
         </div>
+
+  <dialog id="createDocumentDialog" class="documents-dialog compact-dialog" aria-labelledby="createDocumentHeading">
+    <div class="dialog-heading"><div><h2 id="createDocumentHeading">Create a new item</h2><p>Choose a document or spreadsheet and give it a name.</p></div><button class="btn-secondary dialog-close" id="createDocumentCancel" type="button">Cancel</button></div>
+    <form id="createDocumentForm" class="spreadsheet-chart-form">
+      <label>Type<select id="createDocumentType"><option value="text">Document</option><option value="spreadsheet">Spreadsheet</option></select></label>
+      <label>Name<input id="createDocumentTitle" maxlength="160" placeholder="Untitled document"></label>
+      <button class="btn-primary" type="submit">Create</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetChartDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetChartHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetChartHeading">Add chart or visualization</h2><p>Use the first row for series names and the first column for category labels.</p></div><button class="btn-secondary dialog-close" id="spreadsheetChartCancel" type="button">Cancel</button></div>
+    <form id="spreadsheetChartForm" class="spreadsheet-chart-form">
+      <label>Type<select id="spreadsheetChartType"><optgroup label="Comparison and trends"><option value="bar">Column</option><option value="line">Line</option><option value="area">Area</option><option value="combo">Combo</option><option value="bump">Bump / rank</option></optgroup><optgroup label="Part to whole and flow"><option value="pie">Pie</option><option value="doughnut">Doughnut</option><option value="sankey">Sankey flow</option><option value="sunburst">Sunburst hierarchy</option><option value="marimekko">Marimekko</option></optgroup><optgroup label="Distribution"><option value="scatter">Scatter</option><option value="box">Box and whisker</option><option value="violin">Violin</option><option value="histogram">Histogram</option></optgroup><optgroup label="Finance and progress"><option value="waterfall">Waterfall</option><option value="candlestick">Candlestick</option><option value="bullet">Bullet</option></optgroup><optgroup label="Other"><option value="radar">Radar</option><option value="calendar">Calendar heatmap</option></optgroup></select></label>
+      <label>Cell range<input id="spreadsheetChartRange" value="A1:B6" placeholder="A1:A6,B1:B6,D1:D6" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}(,[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4})*" required></label>
+      <p id="spreadsheetChartDataHint" class="form-hint chart-data-hint" role="status"></p>
+      <label class="chart-scatter-only" hidden>X values range<input id="spreadsheetChartXRange" placeholder="A2:A20,C2:C20" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}(,[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4})*"></label>
+      <label class="chart-scatter-only" hidden>Y values range<input id="spreadsheetChartYRange" placeholder="B2:B20,D2:D20" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}(,[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4})*"></label>
+      <label>Title<input id="spreadsheetChartTitle" maxlength="100" placeholder="Chart title"></label>
+      <label><span>Show title</span><input id="spreadsheetChartShowTitle" type="checkbox" checked></label>
+      <label>Horizontal axis title<input id="spreadsheetChartXAxisTitle" maxlength="80" placeholder="Categories"></label>
+      <label>Vertical axis title<input id="spreadsheetChartYAxisTitle" maxlength="80" placeholder="Value"></label>
+      <label><span>Show axis labels</span><input id="spreadsheetChartAxisLabels" type="checkbox" checked></label>
+      <label><span>Show gridlines</span><input id="spreadsheetChartGridlines" type="checkbox" checked></label>
+      <label><span>Show data points</span><input id="spreadsheetChartPoints" type="checkbox" checked></label>
+      <label class="chart-box-only" hidden><span>Show outliers</span><input id="spreadsheetChartOutliers" type="checkbox" checked></label>
+      <label class="chart-box-only" hidden><span>Show mean marker</span><input id="spreadsheetChartMean" type="checkbox"></label>
+      <label class="chart-scatter-only" hidden><span>Show trendline</span><input id="spreadsheetChartTrendline" type="checkbox"></label>
+      <label>Line width<input id="spreadsheetChartLineWidth" type="number" min="1" max="8" step="0.5" value="3"></label>
+      <label>Vertical axis minimum<input id="spreadsheetChartYMin" type="number" step="any" placeholder="Automatic"></label>
+      <label>Vertical axis maximum<input id="spreadsheetChartYMax" type="number" step="any" placeholder="Automatic"></label>
+      <label>Color palette<select id="spreadsheetChartPalette"><option value="ocean">Ocean</option><option value="warm">Warm</option><option value="forest">Forest</option><option value="mono">Monochrome</option></select></label>
+      <label>Width (px)<input id="spreadsheetChartWidth" type="number" min="320" max="1600" step="20" value="560"></label>
+      <label>Height (px)<input id="spreadsheetChartHeight" type="number" min="240" max="1200" step="20" value="360"></label>
+      <label><span>Legend</span><input id="spreadsheetChartLegend" type="checkbox" checked></label>
+      <button class="btn-primary" id="spreadsheetAddChart" type="submit">Add chart</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetFilterDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetFilterHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetFilterHeading">Filter rows</h2><p>Show rows where a selected column contains the entered text. Hidden rows remain in the sheet and formulas.</p></div><button class="btn-secondary dialog-close" id="spreadsheetFilterCancel" type="button">Close</button></div>
+    <form id="spreadsheetFilterForm" class="spreadsheet-chart-form">
+      <label>Column<select id="spreadsheetFilterColumn"></select></label>
+      <label>Contains text<input id="spreadsheetFilterQuery" maxlength="200" placeholder="Leave blank to clear"></label>
+      <button class="btn-primary" type="submit">Apply filter</button>
+      <button class="btn-secondary" id="spreadsheetClearFilter" type="button">Clear filter</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetConditionalDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetConditionalHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetConditionalHeading">Conditional colors</h2><p>Apply a fill and text color when cells in a range match a rule. Later rules take precedence.</p></div><button class="btn-secondary dialog-close" id="spreadsheetConditionalClose" type="button">Close</button></div>
+    <div id="spreadsheetConditionalRules" class="spreadsheet-conditional-rules" aria-live="polite"></div>
+    <form id="spreadsheetConditionalForm" class="spreadsheet-chart-form">
+      <label>Range<input id="spreadsheetConditionalRange" value="A1:A10" pattern="[A-Za-z]{1,3}[1-9][0-9]{0,4}:[A-Za-z]{1,3}[1-9][0-9]{0,4}" required></label>
+      <label>Condition<select id="spreadsheetConditionalCondition"><option value="textContains">Text contains</option><option value="textEquals">Text is exactly</option><option value="greaterThan">Greater than</option><option value="lessThan">Less than</option><option value="equalTo">Equal to</option><option value="isEmpty">Is empty</option><option value="isNotEmpty">Is not empty</option></select></label>
+      <label>Match value<input id="spreadsheetConditionalValue" maxlength="100" placeholder="Text or number"></label>
+      <div class="site-color-picker" data-site-color-picker><label for="spreadsheetConditionalFill">Fill color</label><input id="spreadsheetConditionalFill" type="text" data-color-value value="#d9ead3" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" aria-label="Fill color as a hex value"><button type="button" class="btn-secondary" data-color-toggle aria-expanded="false">Choose color</button><div class="site-color-palette spreadsheet-color-palette" data-color-palette role="group" aria-label="Fill color choices" hidden></div></div>
+      <div class="site-color-picker" data-site-color-picker><label for="spreadsheetConditionalText">Text color</label><input id="spreadsheetConditionalText" type="text" data-color-value value="#202124" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" aria-label="Text color as a hex value"><button type="button" class="btn-secondary" data-color-toggle aria-expanded="false">Choose color</button><div class="site-color-palette spreadsheet-color-palette" data-color-palette role="group" aria-label="Text color choices" hidden></div></div>
+      <label class="spreadsheet-auto-contrast"><input id="spreadsheetConditionalAutoContrast" type="checkbox" checked> Choose readable text color automatically</label>
+      <button class="btn-primary" id="spreadsheetAddConditional" type="submit">Add rule</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetResizeDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetResizeHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetResizeHeading">Resize selected rows and columns</h2><p>Values apply to each distinct selected row and column.</p></div><button class="btn-secondary dialog-close" id="spreadsheetResizeClose" type="button">Cancel</button></div>
+    <form id="spreadsheetResizeForm" class="spreadsheet-chart-form">
+      <label>Row height (px)<input id="spreadsheetRowHeight" type="number" min="18" max="240" step="1" placeholder="Keep current"></label>
+      <label>Column width (px)<input id="spreadsheetColumnWidth" type="number" min="48" max="420" step="1" placeholder="Keep current"></label>
+      <button class="btn-primary" type="submit">Apply sizes</button>
+      <button class="btn-secondary" id="spreadsheetResetSizes" type="button">Reset selected sizes</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetSettingsDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetSettingsHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetSettingsHeading">Spreadsheet document settings</h2><p>These display settings apply across every sheet in this document.</p></div><button class="btn-secondary dialog-close" id="spreadsheetSettingsClose" type="button">Cancel</button></div>
+    <form id="spreadsheetSettingsForm" class="spreadsheet-chart-form">
+      <label>Currency<select id="spreadsheetSettingsCurrency"><option value="USD">US Dollar (USD)</option><option value="CAD">Canadian Dollar (CAD)</option><option value="MXN">Mexican Peso (MXN)</option><option value="EUR">Euro (EUR)</option><option value="GBP">Pound Sterling (GBP)</option><option value="JPY">Japanese Yen (JPY)</option><option value="CNY">Chinese Yuan (CNY)</option><option value="INR">Indian Rupee (INR)</option><option value="AUD">Australian Dollar (AUD)</option><option value="NZD">New Zealand Dollar (NZD)</option><option value="CHF">Swiss Franc (CHF)</option></select></label>
+      <label>Number and date locale<select id="spreadsheetSettingsLocale"><option value="system">Use browser locale</option><option value="en-US">English (United States)</option><option value="en-GB">English (United Kingdom)</option><option value="en-CA">English (Canada)</option><option value="fr-FR">French (France)</option><option value="de-DE">German (Germany)</option><option value="ja-JP">Japanese (Japan)</option><option value="hi-IN">Hindi (India)</option></select></label>
+      <label>Date display<select id="spreadsheetSettingsDate"><option value="locale">Use locale format</option><option value="iso">ISO (YYYY-MM-DD)</option><option value="long">Long date</option></select></label>
+      <button class="btn-primary" type="submit">Save document settings</button>
+    </form>
+  </dialog>
+
+  <dialog id="spreadsheetNamedFunctionsDialog" class="documents-dialog compact-dialog" aria-labelledby="spreadsheetNamedFunctionsHeading">
+    <div class="dialog-heading"><div><h2 id="spreadsheetNamedFunctionsHeading">Named formulas</h2><p>Define reusable workbook functions. Example: name TAX, arguments amount, rate, formula =amount*rate.</p></div><button class="btn-secondary dialog-close" id="spreadsheetNamedFunctionsClose" type="button">Close</button></div>
+    <div id="spreadsheetNamedFunctionsList" class="spreadsheet-named-functions-list"></div>
+    <form id="spreadsheetNamedFunctionsForm" class="spreadsheet-chart-form">
+      <label>Function name<input id="spreadsheetNamedFunctionName" required maxlength="40" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="TAX"></label>
+      <label>Arguments, comma separated<input id="spreadsheetNamedFunctionArguments" maxlength="200" placeholder="amount, rate"></label>
+      <label>Formula body<input id="spreadsheetNamedFunctionFormula" required maxlength="2000" placeholder="=amount*rate"></label>
+      <button class="btn-primary" type="submit">Save named formula</button>
+    </form>
+  </dialog>
 
   <dialog id="pageSetupDialog" class="documents-dialog page-setup-dialog" aria-labelledby="pageSetupTitle">
     <div class="dialog-heading"><div><h2 id="pageSetupTitle">Page setup and print</h2><p>Choose the printed chapters and page layout. Settings are saved with this document.</p></div><button id="closePageSetup" class="btn-secondary dialog-close" type="button">Close</button></div>
@@ -226,10 +313,10 @@
   <dialog id="encryptedDocumentDialog" class="documents-dialog compact-dialog" aria-labelledby="encryptedDocumentTitle">
     <form id="encryptedDocumentForm">
       <div class="dialog-heading"><div><h2 id="encryptedDocumentTitle">Export encrypted document</h2><p>Choose a memorable passphrase and share it separately with the recipient.</p></div><button id="closeEncryptedDocument" class="btn-secondary dialog-close" type="button">Cancel</button></div>
-      <label>Passphrase<input id="encryptedDocumentPassphrase" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <label>Passphrase<input id="encryptedDocumentPassphrase" type="password" maxlength="256" autocomplete="new-password" required></label>
       <button id="generateDocumentPassphrase" class="btn-secondary" type="button">Generate memorable passphrase</button>
       <div class="secret-actions"><button id="toggleDocumentPassphrase" class="btn-secondary" type="button" aria-pressed="false">Show passphrase</button><button id="copyDocumentPassphrase" class="btn-secondary" type="button">Copy passphrase</button><span id="documentPassphraseStatus" role="status" aria-live="polite"></span></div>
-      <label>Confirm passphrase<input id="encryptedDocumentPassphraseConfirm" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <label>Confirm passphrase<input id="encryptedDocumentPassphraseConfirm" type="password" maxlength="256" autocomplete="new-password" required></label>
       <p id="encryptedDocumentError" class="vault-error" role="alert" hidden></p>
       <div class="modal-footer"><span class="footer-spacer"></span><button class="btn-primary" type="submit">Encrypt and download</button></div>
     </form>

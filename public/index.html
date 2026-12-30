@@ -374,19 +374,21 @@
           <button id="btnToggleThemeDesktop" class="btn-secondary theme-toggle-desktop" type="button" data-theme-toggle aria-pressed="false">Light mode</button>
           <details class="topbar-more-actions">
             <summary class="btn-secondary">More</summary>
-            <button id="btnToggleThemeMobile" class="btn-secondary theme-toggle-mobile" type="button" data-theme-toggle aria-pressed="false">Light mode</button>
-            <button class="btn-secondary" id="btnPersonalLists" type="button">My Lists</button>
-            <button class="btn-secondary" id="btnGoals" type="button">Goals</button>
-            <button class="btn-secondary" id="btnExportLocalProject" type="button" hidden>Export local project</button>
-            <button class="btn-secondary" id="btnImportLocalProject" type="button">Import project export</button>
-            <button id="btnDataTransfer" class="btn-secondary">Import / Export</button>
-            <button id="btnNewFolderTop" class="btn-secondary edit-required">+ New Folder</button>
+            <div class="topbar-more-popup">
+              <button id="btnToggleThemeMobile" class="btn-secondary theme-toggle-mobile" type="button" data-theme-toggle aria-pressed="false">Light mode</button>
+              <button class="btn-secondary" id="btnPersonalLists" type="button">My Lists</button>
+              <button class="btn-secondary" id="btnGoals" type="button">Goals</button>
+              <button class="btn-secondary" id="btnExportLocalProject" type="button" hidden>Export local project</button>
+              <button class="btn-secondary" id="btnImportLocalProject" type="button">Import project export</button>
+              <button id="btnDataTransfer" class="btn-secondary">Import / Export</button>
+              <button id="btnNewFolderTop" class="btn-secondary edit-required" type="button">+ New Folder</button>
+            </div>
           </details>
           <button id="btnAddTask" class="btn-primary edit-required">+ Add Task</button>
         </div>
       </header>
 
-      <aside id="notificationGreeting" class="notification-greeting" aria-live="polite" hidden>
+      <aside id="notificationGreeting" class="notification-greeting" role="status" aria-live="polite" hidden>
         <div>
           <strong id="notificationGreetingTitle"></strong>
           <p id="notificationGreetingMessage"></p>
@@ -496,10 +498,12 @@
       <!-- 3. Table List View -->
       <section id="listView" class="view-section">
         <div class="list-toolbar">
-          <details class="list-filter-menu"><summary>Filters</summary><label class="list-filter"><input id="excludeDoneTasks" type="checkbox"> Hide finished</label><label class="list-filter"><input id="onlyActiveTasks" type="checkbox"> Only active</label><label class="list-filter">Priority<select id="listPriorityFilter"><option value="">Any priority</option><option value="urgent">Urgent</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="none">None</option></select></label><label class="list-filter">Find task<input id="listSearchFilter" type="search" placeholder="Title or folder"></label></details>
-          <details class="list-filter-menu"><summary>Columns</summary><div id="listColumnOptions" class="list-column-options"></div></details>
-          <span id="listSortSummary" class="list-sort-summary">Sort order: Status ↑</span>
-          <button id="clearListSort" class="btn-secondary" type="button">Clear sort</button>
+          <details class="list-filter-menu">
+            <summary>Filters</summary>
+            <div class="list-filter-popup"><label class="list-filter"><input id="excludeDoneTasks" type="checkbox"> Hide finished</label><label class="list-filter"><input id="onlyActiveTasks" type="checkbox"> Only active</label><label class="list-filter">Priority<select id="listPriorityFilter"><option value="">Any priority</option><option value="urgent">Urgent</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="none">None</option></select></label><label class="list-filter">Find task<input id="listSearchFilter" type="search" placeholder="Title or folder"></label></div>
+          </details>
+          <details class="list-filter-menu"><summary>Columns</summary><div class="list-filter-popup"><div id="listColumnOptions" class="list-column-options"></div></div></details>
+          <details class="list-filter-menu list-sort-menu"><summary id="listSortSummary" class="list-sort-summary">Sort order: Status ↑</summary><div class="list-filter-popup"><button id="clearListSort" class="btn-secondary" type="button">Clear sort</button></div></details>
           <span id="selectedTaskCount" class="list-sort-summary" aria-live="polite">0 selected</span>
           <button id="btnExportSelectedListTasks" class="btn-secondary" type="button" disabled>Export selected</button>
           <button id="btnDeleteSelectedTasks" class="btn-danger" type="button" disabled>Delete selected</button>
@@ -528,7 +532,7 @@
       <!-- 4. Gantt Chart View -->
       <section id="ganttView" class="view-section">
         <div class="gantt-header-bar">
-          <div class="gantt-controls">
+          <details class="gantt-settings-menu"><summary class="btn-secondary">View controls</summary><div class="gantt-controls">
             <label for="ganttDayWidth">Day width</label>
             <input type="range" id="ganttDayWidth" min="16" max="160" step="4" value="40" list="ganttDayWidthStops">
             <datalist id="ganttDayWidthStops">
@@ -564,7 +568,7 @@
             <button type="button" class="btn-secondary gantt-control-button" id="exportGanttSvg">Export Gantt
               SVG</button>
             <button type="button" class="btn-secondary gantt-control-button" id="exportGanttPdf">Export Gantt PDF</button>
-          </div>
+          </div></details>
         </div>
         <div class="gantt-viewport" id="ganttViewport">
           <div class="gantt-sidebar-col" id="ganttSidebarCol"></div>
@@ -603,7 +607,7 @@
           <button class="btn-secondary" id="timeDeleteEntry" type="button" hidden>Delete time entry</button>
           <button class="btn-secondary" id="timeCancelEntry" type="button">Cancel</button>
         </form></div></div>
-        <div class="time-report-filters"><label>From <input id="timeFrom" type="date"></label><label>To <input id="timeTo" type="date"></label><label>Person <select id="timeUserFilter"><option value="">All people</option></select></label><label>Task <select id="timeTaskFilter"><option value="">All tasks</option></select></label><label>Tag <input id="timeTagFilter" type="search" placeholder="Filter tag"></label><label>Group by <select id="timeGroupBy"><option value="">No grouping</option><option value="task">Task</option><option value="folder">Folder</option><option value="person">Person</option></select></label></div>
+        <details class="time-filter-menu"><summary class="btn-secondary">Filters and grouping</summary><div class="time-report-filters"><label>From <input id="timeFrom" type="date"></label><label>To <input id="timeTo" type="date"></label><label>Person <select id="timeUserFilter"><option value="">All people</option></select></label><label>Task <select id="timeTaskFilter"><option value="">All tasks</option></select></label><label>Tag <input id="timeTagFilter" type="search" placeholder="Filter tag"></label><label>Group by <select id="timeGroupBy"><option value="">No grouping</option><option value="task">Task</option><option value="folder">Folder</option><option value="person">Person</option></select></label></div></details>
         <nav class="time-tools-nav" aria-label="Time tools"><button type="button" class="btn-secondary" data-time-panel="overview">Overview</button><button type="button" class="btn-secondary" data-time-panel="billing">Billing & expenses</button><button type="button" class="btn-secondary" data-time-panel="timesheets">Timesheets</button><button type="button" class="btn-secondary" data-time-panel="schedule">Schedule</button></nav>
         <section id="timeOverviewPanel" data-time-tools-panel="overview">
         <label class="time-import">Import CSV <input id="timeImportFile" type="file" accept=".csv,text/csv"></label>
@@ -910,7 +914,7 @@
           </div>
           <div class="form-group">
             <label for="folderColor">Badge Color</label>
-            <input type="color" id="folderColor" value="#25c2fd">
+            <div class="site-color-picker" data-site-color-picker><input type="text" id="folderColor" data-color-value value="#25c2fd" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" aria-label="Badge color as a hex value"><button type="button" class="btn-secondary" data-color-toggle aria-expanded="false">Choose color</button><div class="site-color-palette" data-color-palette role="group" aria-label="Badge color choices" hidden></div></div>
           </div>
         </div>
         <div class="form-group project-grade-controls">
@@ -1017,7 +1021,7 @@
         <div class="form-row">
           <div class="form-group">
             <label for="projColor">Accent Color</label>
-            <input type="color" id="projColor" value="#38d8aa">
+            <div class="site-color-picker" data-site-color-picker><input type="text" id="projColor" data-color-value value="#38d8aa" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" aria-label="Accent color as a hex value"><button type="button" class="btn-secondary" data-color-toggle aria-expanded="false">Choose color</button><div class="site-color-palette" data-color-palette role="group" aria-label="Accent color choices" hidden></div></div>
           </div>
           <div class="form-group"></div>
         </div>

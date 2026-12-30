@@ -1,7 +1,8 @@
 const DB_NAME = 'myplan-local-documents-v1';
 const DB_VERSION = 2;
 import { DocumentPeerMesh } from './document-mesh.js';
-import { columnName, evaluateSpreadsheet, spreadsheetSuggestions } from './spreadsheet-utils.js';
+import { columnIndex, columnName, evaluateSpreadsheet, spreadsheetSuggestions } from './spreadsheet-utils.js';
+import { renderSiteColorSwatches, setupSiteColorPickers } from './color-picker.js';
 import QRCode from 'qrcode';
 const PBKDF2_ITERATIONS = 600000;
 const FILE_PIECE_SIZE = 1024 * 1024;
@@ -106,6 +107,29 @@ let currentInviteQrSvg = '';
 const decryptedChatMessages = new Map();
 let sessionSigningIdentity = null;
 let selectedSheetCell = 'A1';
+let editingSheetCell = null;
+let editingSheetCellMode = null;
+let sheetSelectionAnchor = 'A1';
+let sheetSelectionRange = null;
+let sheetSelectionAxis = null;
+let selectingSheetRange = false;
+let sheetAdditionalRanges = [];
+let sheetExcludedCells = new Set();
+let sheetPendingRange = null;
+let sheetToggleWasSelected = false;
+let sheetPointerMode = null;
+let sheetPointerStartRef = null;
+let sheetDidDrag = false;
+let spreadsheetDragSeed = null;
+let ignoreNextSheetClick = false;
+let formulaRangeCapture = null;
+let spreadsheetSuggestionIndex = -1;
+let spreadsheetHeaderResize = null;
+let editingSpreadsheetChartId = null;
+let draggingSpreadsheetChart = null;
+let resizingSpreadsheetChart = null;
+let activeChartContextId = null;
+const spreadsheetFormatters = new Map();
 
 document.addEventListener('DOMContentLoaded', initialize);
 
@@ -115,6 +139,11 @@ async function initialize() {
     event.preventDefault();
     if (!db) return showVaultError('VAULT_STORAGE_LOADING: Local storage is still starting. Wait a moment and try again. If this continues, close other MyPlan tabs and reload.');
     handleVaultSubmit(event).catch(error => showVaultError(describeVaultError(error, 'start')));
+  });
+  vaultForm.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing || !(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    if (vaultForm.reportValidity()) vaultForm.requestSubmit(el('vaultSubmit'));
   });
   // Keep the vault gate usable while IndexedDB initializes. A slow or blocked
   // database open must not leave Restore looking like a dead button.
@@ -131,22 +160,303 @@ async function initialize() {
     db = await databaseReadyPromise;
     el('joinInviteAsGuest').addEventListener('click', startGuestInviteSession);
     el('lockVault').addEventListener('click', lockVault);
-    el('newDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
-    el('emptyNewDocument').addEventListener('click', () => createDocument().catch(error => showLibraryNotice(`Could not create a document: ${error.message}`)));
-    el('newSpreadsheet').addEventListener('click', () => createDocument('spreadsheet').catch(error => showLibraryNotice(`Could not create a spreadsheet: ${error.message}`)));
-    el('emptyNewSpreadsheet').addEventListener('click', () => createDocument('spreadsheet').catch(error => showLibraryNotice(`Could not create a spreadsheet: ${error.message}`)));
-    el('spreadsheetGrid').addEventListener('click', event => { const cell = event.target.closest('[data-sheet-cell]'); if (cell) selectSpreadsheetCell(cell.dataset.sheetCell); });
-    el('spreadsheetGrid').addEventListener('change', event => { const cell = event.target.closest('[data-sheet-cell]'); if (cell) commitSpreadsheetCell(cell.dataset.sheetCell, cell.value); });
-    el('spreadsheetFormula').addEventListener('change', event => commitSpreadsheetCell(selectedSheetCell, event.target.value));
-    el('spreadsheetAddRow').addEventListener('click', addSpreadsheetRow);
-    el('spreadsheetChartForm').addEventListener('submit', addSpreadsheetChart);
-    el('spreadsheetCharts').addEventListener('click', event => {
-      const button = event.target.closest('[data-remove-chart]');
-      if (!button || !canEditDraft()) return;
-      const sheet = spreadsheetSheet();
-      sheet.charts = (sheet.charts || []).filter(chart => chart.id !== button.dataset.removeChart);
-      persistSpreadsheetSheet(sheet);
+    el('newItem').addEventListener('click', openCreateDocumentDialog);
+    el('emptyNewItem').addEventListener('click', openCreateDocumentDialog);
+    el('createDocumentCancel').addEventListener('click', () => el('createDocumentDialog').close());
+    el('createDocumentType').addEventListener('change', updateCreateDocumentTitleHint);
+    el('createDocumentForm').addEventListener('submit', event => {
+      event.preventDefault();
+      const type = el('createDocumentType').value, title = el('createDocumentTitle').value.trim();
+      createDocument(type, title).then(() => el('createDocumentDialog').close()).catch(error => showLibraryNotice(`Could not create item: ${error.message}`));
     });
+    el('spreadsheetGrid').addEventListener('click', event => {
+      if (ignoreNextSheetClick) { ignoreNextSheetClick = false; return; }
+      const rowHeader = event.target.closest('th[data-sheet-row]');
+      if (rowHeader) { const row = Number(rowHeader.dataset.sheetRow) - 1; selectSpreadsheetRange(spreadsheetCellRef(row, 0), spreadsheetCellRef(row, spreadsheetSheet().columns - 1), 'row'); return; }
+      const columnHeader = event.target.closest('th[data-sheet-col]');
+      if (columnHeader) { selectSpreadsheetRange(`${columnHeader.dataset.sheetCol}1`, spreadsheetCellRef(spreadsheetSheet().rows - 1, columnIndex(columnHeader.dataset.sheetCol)), 'column'); return; }
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (!cell) return;
+      selectSpreadsheetCell(cell.dataset.sheetCell, { extend: event.shiftKey, focus: true });
+    });
+    el('spreadsheetGrid').addEventListener('contextmenu', event => {
+      const rowHeader = event.target.closest('th[data-sheet-row]');
+      const columnHeader = event.target.closest('th[data-sheet-col]');
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (!rowHeader && !columnHeader && !cell) return;
+      event.preventDefault();
+      if (rowHeader) { const row = Number(rowHeader.dataset.sheetRow) - 1; selectSpreadsheetRange(spreadsheetCellRef(row, 0), spreadsheetCellRef(row, spreadsheetSheet().columns - 1), 'row'); }
+      else if (columnHeader) selectSpreadsheetRange(`${columnHeader.dataset.sheetCol}1`, spreadsheetCellRef(spreadsheetSheet().rows - 1, columnIndex(columnHeader.dataset.sheetCol)), 'column');
+      else {
+        const point = spreadsheetRefPosition(cell.dataset.sheetCell), bounds = selectedSpreadsheetBounds();
+        if (point.row < bounds.top || point.row > bounds.bottom || point.col < bounds.left || point.col > bounds.right) selectSpreadsheetCell(cell.dataset.sheetCell);
+      }
+      openSpreadsheetContextMenu(event.clientX, event.clientY);
+    });
+    el('spreadsheetGrid').addEventListener('pointerdown', event => {
+      ignoreNextSheetClick = false;
+      const fillHandle = event.target.closest('[data-spreadsheet-fill-handle]');
+      if (fillHandle && event.button === 0 && canEditDraft()) {
+        event.preventDefault();
+        spreadsheetDragSeed = selectedSpreadsheetPrimaryBounds();
+        sheetPointerMode = 'fill-handle'; sheetPointerStartRef = fillHandle.dataset.spreadsheetFillHandle; sheetDidDrag = false;
+        return;
+      }
+      const resizeHandle = event.target.closest('[data-resize-handle]');
+      if (resizeHandle) { startSpreadsheetHeaderResize(event, resizeHandle); return; }
+      const rowHeader = event.target.closest('th[data-sheet-row]'), columnHeader = event.target.closest('th[data-sheet-col]');
+      if ((rowHeader || columnHeader) && event.button === 0) {
+        event.preventDefault();
+        const axis = rowHeader ? 'row' : 'column', index = rowHeader ? Number(rowHeader.dataset.sheetRow) - 1 : columnIndex(columnHeader.dataset.sheetCol);
+        const point = spreadsheetRefPosition(sheetSelectionAnchor) || { row: index, col: index };
+        const start = event.shiftKey && sheetSelectionAxis === axis ? (axis === 'row' ? point.row : point.col) : index;
+        const mode = event.ctrlKey || event.metaKey ? `add-${axis}` : `replace-${axis}`;
+        sheetPointerMode = mode; sheetPointerStartRef = String(start); sheetDidDrag = false;
+        const range = spreadsheetHeaderRange(axis, start, index);
+        if (mode.startsWith('add')) { sheetSelectionAxis = null; sheetPendingRange = range; selectSpreadsheetCell(range.anchor, { preserveRange: true, focus: true }); }
+        else { sheetAdditionalRanges = []; selectingSheetRange = true; selectSpreadsheetRange(range.anchor, range.focus, axis); }
+        return;
+      }
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (!cell || event.button !== 0) return;
+      const ref = cell.dataset.sheetCell;
+      const primaryBounds = selectedSpreadsheetPrimaryBounds();
+      const pointerPoint = spreadsheetRefPosition(ref), cellBox = cell.getBoundingClientRect();
+      const nearCellEdge = Math.min(Math.abs(event.clientX - cellBox.left), Math.abs(event.clientX - cellBox.right), Math.abs(event.clientY - cellBox.top), Math.abs(event.clientY - cellBox.bottom)) <= 5;
+      if (canEditDraft() && nearCellEdge && primaryBounds && (primaryBounds.top !== primaryBounds.bottom || primaryBounds.left !== primaryBounds.right) && isSpreadsheetCellSelected(pointerPoint)) {
+        event.preventDefault(); spreadsheetDragSeed = { ...primaryBounds, pointerStartRef: ref }; sheetPointerMode = 'move-range'; sheetPointerStartRef = ref; sheetDidDrag = false; return;
+      }
+      const formulaInput = editingSheetCell && document.activeElement?.dataset?.sheetCell === editingSheetCell
+        ? document.activeElement : el('spreadsheetFormula');
+      if ((document.activeElement === formulaInput) && formulaReferencePickingIsActive(formulaInput.value)) {
+        event.preventDefault();
+        formulaRangeCapture = { input: formulaInput, start: formulaInput.selectionStart, end: formulaInput.selectionEnd, anchor: ref, focus: ref };
+        sheetPointerMode = 'formula-range'; sheetPointerStartRef = ref; sheetDidDrag = false;
+        updateFormulaRangePreview(ref);
+        return;
+      }
+      event.preventDefault();
+      sheetPointerMode = event.ctrlKey || event.metaKey ? 'add' : 'replace';
+      sheetPointerStartRef = ref; sheetDidDrag = false;
+      if (sheetPointerMode === 'add') {
+        sheetToggleWasSelected = isSpreadsheetCellSelected(spreadsheetRefPosition(ref));
+        sheetSelectionAxis = null;
+        sheetPendingRange = { anchor: ref, focus: ref };
+        selectSpreadsheetCell(ref, { preserveRange: true, focus: true });
+      } else {
+        sheetAdditionalRanges = [];
+        sheetPendingRange = null;
+        selectingSheetRange = true;
+        selectSpreadsheetCell(ref, { extend: event.shiftKey, focus: true });
+      }
+    });
+    el('spreadsheetGrid').addEventListener('pointerover', event => {
+      const rowHeader = event.target.closest('[data-sheet-row]'), columnHeader = event.target.closest('[data-sheet-col]');
+      if (sheetPointerMode?.endsWith('row') && rowHeader) {
+        const index = Number(rowHeader.dataset.sheetRow) - 1, start = Number(sheetPointerStartRef);
+        sheetDidDrag ||= index !== start;
+        const range = spreadsheetHeaderRange('row', start, index);
+        if (sheetPointerMode.startsWith('add')) { sheetPendingRange = range; selectedSheetCell = range.focus; selectSpreadsheetCell(range.focus, { preserveRange: true }); }
+        else selectSpreadsheetRange(range.anchor, range.focus, 'row');
+        return;
+      }
+      if (sheetPointerMode?.endsWith('column') && columnHeader) {
+        const index = columnIndex(columnHeader.dataset.sheetCol), start = Number(sheetPointerStartRef);
+        sheetDidDrag ||= index !== start;
+        const range = spreadsheetHeaderRange('column', start, index);
+        if (sheetPointerMode.startsWith('add')) { sheetPendingRange = range; selectedSheetCell = range.focus; selectSpreadsheetCell(range.focus, { preserveRange: true }); }
+        else selectSpreadsheetRange(range.anchor, range.focus, 'column');
+        return;
+      }
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (!cell || !sheetPointerMode) return;
+      const ref = cell.dataset.sheetCell;
+      if (sheetPointerMode === 'fill-handle' || sheetPointerMode === 'move-range') {
+        sheetPointerStartRef = ref; sheetDidDrag ||= ref !== spreadsheetDragSeed?.pointerStartRef;
+        return;
+      }
+      if (sheetPointerMode === 'formula-range' && formulaRangeCapture) {
+        formulaRangeCapture.focus = ref;
+        sheetDidDrag ||= ref !== formulaRangeCapture.anchor;
+        updateFormulaRangePreview(ref);
+        return;
+      }
+      if (ref !== (sheetPointerMode === 'add' ? sheetPendingRange?.focus : selectedSheetCell)) sheetDidDrag = true;
+      if (sheetPointerMode === 'add' && sheetPendingRange) { sheetPendingRange.focus = ref; selectedSheetCell = ref; selectSpreadsheetCell(ref, { preserveRange: true }); }
+      else if (sheetPointerMode === 'replace') selectSpreadsheetCell(ref, { extend: true });
+    });
+    document.addEventListener('pointerup', () => {
+      if (sheetPointerMode === 'formula-range' && formulaRangeCapture) {
+        const { input, start, end, anchor, focus } = formulaRangeCapture;
+        const range = sheetDidDrag || focus !== anchor ? formatFormulaPickedRange(anchor, focus) : anchor;
+        const before = input.value.slice(0, start), after = input.value.slice(end);
+        input.value = `${before}${range}${after}`;
+        const caret = before.length + range.length;
+        input.focus(); input.setSelectionRange(caret, caret);
+        formulaRangeCapture = null;
+        clearFormulaRangePreview();
+        ignoreNextSheetClick = true;
+      }
+      if (sheetPointerMode === 'fill-handle' && spreadsheetDragSeed && sheetDidDrag && canEditDraft()) {
+        applySpreadsheetDragFill(spreadsheetDragSeed, sheetPointerStartRef);
+        ignoreNextSheetClick = true;
+      } else if (sheetPointerMode === 'move-range' && spreadsheetDragSeed && sheetDidDrag && canEditDraft()) {
+        moveSpreadsheetSelectedRange(spreadsheetDragSeed, sheetPointerStartRef);
+        ignoreNextSheetClick = true;
+      } else if (sheetPointerMode?.startsWith('add') && sheetPendingRange) {
+        const range = sheetPendingRange;
+        const existing = sheetAdditionalRanges.findIndex(item => item.anchor === range.anchor && item.focus === range.focus);
+        if (existing >= 0) sheetAdditionalRanges.splice(existing, 1);
+        else if (sheetPointerMode === 'add' && !sheetDidDrag && sheetToggleWasSelected) sheetExcludedCells.add(range.focus);
+        else if (!rangeIsInsidePrimary(range)) sheetAdditionalRanges.push(range);
+        if (sheetPointerMode === 'add' && !sheetDidDrag && !sheetToggleWasSelected) sheetExcludedCells.delete(range.focus);
+        selectedSheetCell = range.focus;
+        selectSpreadsheetCell(range.focus, { preserveRange: true, focus: true });
+        ignoreNextSheetClick = true;
+      } else if (sheetPointerMode === 'replace' && sheetDidDrag) {
+        ignoreNextSheetClick = true;
+        selectSpreadsheetCell(selectedSheetCell, { preserveRange: true, focus: true });
+      }
+      else if (sheetPointerMode?.endsWith('row') || sheetPointerMode?.endsWith('column')) ignoreNextSheetClick = true;
+      selectingSheetRange = false; sheetPointerMode = null; sheetPointerStartRef = null; sheetPendingRange = null; sheetDidDrag = false;
+      spreadsheetDragSeed = null;
+      updateSpreadsheetSelectionLabel();
+      updateSpreadsheetRangeHighlight();
+      updateSpreadsheetFillHandle();
+      sheetToggleWasSelected = false;
+    });
+    document.addEventListener('pointermove', updateSpreadsheetHeaderResize);
+    document.addEventListener('pointerup', finishSpreadsheetHeaderResize);
+    document.addEventListener('pointercancel', finishSpreadsheetHeaderResize);
+    el('spreadsheetGrid').addEventListener('dblclick', event => {
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (cell) startSpreadsheetEditing(cell.dataset.sheetCell);
+    });
+    el('spreadsheetGrid').addEventListener('keydown', handleSpreadsheetGridKeydown);
+    el('spreadsheetGrid').addEventListener('copy', handleSpreadsheetCopy);
+    el('spreadsheetGrid').addEventListener('cut', handleSpreadsheetCut);
+    el('spreadsheetGrid').addEventListener('paste', handleSpreadsheetPaste);
+    el('spreadsheetGrid').addEventListener('change', event => {
+      const cell = event.target.closest('[data-sheet-cell]');
+      if (cell && editingSheetCell === cell.dataset.sheetCell) {
+        const ref = cell.dataset.sheetCell, value = cell.value;
+        setTimeout(() => { if (editingSheetCell === ref) commitSpreadsheetCell(ref, value, { preserveSelection: true }); }, 0);
+      }
+    });
+    el('spreadsheetFormula').addEventListener('change', event => {
+      const ref = selectedSheetCell, value = event.target.value;
+      setTimeout(() => commitSpreadsheetCell(ref, value, { preserveSelection: true }), 0);
+    });
+    el('spreadsheetFormula').addEventListener('focus', () => renderSpreadsheetSuggestions(el('spreadsheetFormula')));
+    el('spreadsheetFormula').addEventListener('input', () => renderSpreadsheetSuggestions(el('spreadsheetFormula')));
+    el('spreadsheetGrid').addEventListener('focusin', event => {
+      const input = event.target.closest('[data-sheet-cell]');
+      if (input && editingSheetCell === input.dataset.sheetCell) renderSpreadsheetSuggestions(input);
+    });
+    el('spreadsheetGrid').addEventListener('input', event => {
+      const input = event.target.closest('[data-sheet-cell]');
+      if (input && editingSheetCell === input.dataset.sheetCell) renderSpreadsheetSuggestions(input);
+    });
+    el('spreadsheetSuggestionsPanel').addEventListener('pointerdown', event => event.preventDefault());
+    el('spreadsheetSuggestionsPanel').addEventListener('click', event => {
+      const option = event.target.closest('[data-spreadsheet-suggestion]');
+      if (!option) return;
+      const input = spreadsheetSuggestionInput(), value = option.dataset.spreadsheetSuggestion;
+      if (!input) return;
+      input.value = value; input.focus(); input.setSelectionRange(value.length, value.length);
+      renderSpreadsheetSuggestions(input);
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!event.target.closest('#spreadsheetFormula, #spreadsheetSuggestionsPanel')) hideSpreadsheetSuggestions();
+    });
+    el('spreadsheetFormula').addEventListener('keydown', event => {
+      if (event.key === 'Escape') hideSpreadsheetSuggestions();
+    });
+    el('spreadsheetFormula').addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); event.target.value = spreadsheetSheet().cells[selectedSheetCell] || ''; el('spreadsheetGrid').querySelector(`[data-sheet-cell="${selectedSheetCell}"]`)?.focus(); return; }
+      if (handleSpreadsheetSuggestionKeydown(event, event.target)) return;
+      if (event.key !== 'Enter' && event.key !== 'Tab') return;
+      event.preventDefault();
+      const point = spreadsheetRefPosition(selectedSheetCell), cols = spreadsheetSheet().columns;
+      commitSpreadsheetCell(selectedSheetCell, event.target.value);
+      if (event.key === 'Enter') moveSpreadsheetSelection(point.row + (event.shiftKey ? -1 : 1), point.col);
+      else moveSpreadsheetSelection(point.row + (event.shiftKey && point.col === 0 ? -1 : !event.shiftKey && point.col === cols - 1 ? 1 : 0), (point.col + (event.shiftKey ? -1 : 1) + cols) % cols);
+    });
+    el('spreadsheetAddRow').addEventListener('click', addSpreadsheetRow);
+    el('spreadsheetAddColumn').addEventListener('click', addSpreadsheetColumn);
+    el('spreadsheetInsertRows').addEventListener('click', () => { const bounds = selectedSpreadsheetBounds(); insertSpreadsheetAxis('row', bounds.top, sheetSelectionAxis === 'column' ? 1 : bounds.bottom - bounds.top + 1); });
+    el('spreadsheetInsertColumns').addEventListener('click', () => { const bounds = selectedSpreadsheetBounds(); insertSpreadsheetAxis('column', bounds.left, sheetSelectionAxis === 'row' ? 1 : bounds.right - bounds.left + 1); });
+    el('spreadsheetContextMenu').addEventListener('click', handleSpreadsheetContextAction);
+    document.addEventListener('pointerdown', event => { if (!event.target.closest('#spreadsheetContextMenu')) closeSpreadsheetContextMenu(); if (!event.target.closest('#spreadsheetChartContextMenu')) closeSpreadsheetChartContextMenu(); if (!event.target.closest('.spreadsheet-color-picker')) closeSpreadsheetColorPalette(); });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeSpreadsheetContextMenu(); closeSpreadsheetChartContextMenu(); closeSpreadsheetColorPalette(); } });
+    el('spreadsheetNumberFormat').addEventListener('change', event => applySpreadsheetNumberFormat(event.target.value));
+    renderSpreadsheetColorPalette();
+    setupSiteColorPickers();
+    el('spreadsheetColorOpen').addEventListener('click', toggleSpreadsheetColorPalette);
+    el('spreadsheetColorPalette').addEventListener('click', event => {
+      const color = event.target.closest('[data-cell-fill]')?.dataset.cellFill;
+      if (color) { el('spreadsheetCellFill').value = color; applySpreadsheetCellFill(color); closeSpreadsheetColorPalette(); return; }
+      if (event.target.closest('[data-apply-custom-fill]')) applyCustomSpreadsheetFill();
+    });
+    el('spreadsheetCellFill').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); applyCustomSpreadsheetFill(); } });
+    el('spreadsheetConditionalFormat').addEventListener('click', openSpreadsheetConditionalDialog);
+    el('spreadsheetConditionalClose').addEventListener('click', () => el('spreadsheetConditionalDialog').close());
+    el('spreadsheetConditionalForm').addEventListener('submit', addSpreadsheetConditionalRule);
+    el('spreadsheetConditionalAutoContrast').addEventListener('change', event => { el('spreadsheetConditionalText').disabled = event.target.checked; });
+    el('spreadsheetConditionalRules').addEventListener('click', removeSpreadsheetConditionalRule);
+    el('spreadsheetResize').addEventListener('click', openSpreadsheetResizeDialog);
+    el('spreadsheetResizeClose').addEventListener('click', () => el('spreadsheetResizeDialog').close());
+    el('spreadsheetResizeForm').addEventListener('submit', applySpreadsheetSizes);
+    el('spreadsheetResetSizes').addEventListener('click', resetSpreadsheetSizes);
+    el('spreadsheetSettings').addEventListener('click', openSpreadsheetSettingsDialog);
+    el('spreadsheetSettingsClose').addEventListener('click', () => el('spreadsheetSettingsDialog').close());
+    el('spreadsheetSettingsForm').addEventListener('submit', saveSpreadsheetSettings);
+    el('spreadsheetNamedFunctions').addEventListener('click', openSpreadsheetNamedFunctionsDialog);
+    el('spreadsheetNamedFunctionsClose').addEventListener('click', () => el('spreadsheetNamedFunctionsDialog').close());
+    el('spreadsheetNamedFunctionsForm').addEventListener('submit', saveSpreadsheetNamedFunction);
+    el('spreadsheetNamedFunctionsList').addEventListener('click', event => {
+      const button = event.target.closest('[data-delete-named-function]');
+      if (!button || !canEditDraft() || isCollaboratorSession) return;
+      delete activeDoc.spreadsheetNamedFunctions[button.dataset.deleteNamedFunction];
+      scheduleSave(); renderSpreadsheetNamedFunctions(); renderSpreadsheet();
+    });
+    el('spreadsheetExportCsv').addEventListener('click', exportSpreadsheetCsv);
+    el('spreadsheetImportCsv').addEventListener('click', () => { if (canEditDraft()) el('spreadsheetCsvFile').click(); });
+    el('spreadsheetCsvFile').addEventListener('change', importSpreadsheetCsv);
+    el('spreadsheetFilter').addEventListener('click', openSpreadsheetFilterDialog);
+    el('spreadsheetFilterCancel').addEventListener('click', () => el('spreadsheetFilterDialog').close());
+    el('spreadsheetFilterForm').addEventListener('submit', applySpreadsheetFilter);
+    el('spreadsheetClearFilter').addEventListener('click', () => { const sheet = spreadsheetSheet(); delete sheet.filter; persistSpreadsheetSheet(sheet); el('spreadsheetFilterDialog').close(); });
+    el('spreadsheetOpenChart').addEventListener('click', () => { if (canEditDraft()) openSpreadsheetChartDialog(); });
+    el('spreadsheetFormula').closest('.spreadsheet-formula-bar')?.append(el('spreadsheetOpenChart'));
+    el('spreadsheetChartCancel').addEventListener('click', () => el('spreadsheetChartDialog').close());
+    el('spreadsheetChartDialog').addEventListener('close', () => { editingSpreadsheetChartId = null; el('spreadsheetChartHeading').textContent = 'Add chart or visualization'; el('spreadsheetAddChart').textContent = 'Add chart'; });
+    el('spreadsheetChartForm').addEventListener('submit', addSpreadsheetChart);
+    el('spreadsheetChartType').addEventListener('change', updateSpreadsheetChartTypeFields);
+    el('spreadsheetCharts').addEventListener('click', event => {
+      const action = event.target.closest('[data-chart-action]');
+      if (action) handleSpreadsheetChartMenuAction(action.dataset.chartAction);
+    });
+    el('spreadsheetChartContextMenu').addEventListener('click', event => {
+      const action = event.target.closest('[data-chart-action]');
+      if (action) handleSpreadsheetChartMenuAction(action.dataset.chartAction);
+    });
+    el('spreadsheetCharts').addEventListener('contextmenu', event => {
+      const card = event.target.closest('[data-chart-id]');
+      if (!card) return;
+      event.preventDefault(); event.stopPropagation();
+      openSpreadsheetChartContextMenu(card.dataset.chartId, event.clientX, event.clientY);
+    });
+    el('spreadsheetCharts').addEventListener('dblclick', event => {
+      const card = event.target.closest('[data-chart-id]');
+      if (!card || !canEditDraft()) return;
+      const chart = spreadsheetSheet().charts?.find(item => item.id === card.dataset.chartId);
+      if (chart) openSpreadsheetChartDialog(chart);
+    });
+    el('spreadsheetCharts').addEventListener('pointerdown', startSpreadsheetChartDrag);
+    el('spreadsheetCharts').addEventListener('pointermove', moveSpreadsheetChartDrag);
+    el('spreadsheetCharts').addEventListener('pointerup', finishSpreadsheetChartDrag);
+    el('spreadsheetCharts').addEventListener('pointercancel', finishSpreadsheetChartDrag);
     el('emptyToggleLibrary').addEventListener('click', toggleLibrary);
     el('documentTitle').addEventListener('input', () => { if (!activeDoc || !canEditDocument()) return; activeDoc.title = el('documentTitle').value; scheduleSave(); renderLibrary(); });
     el('markdownSource').addEventListener('input', updateMarkdown);
@@ -1529,14 +1839,29 @@ function resolveExistingMergeMarkers() {
   el('mergeReviewDialog').showModal();
 }
 
-async function createDocument(type = 'text') {
+function updateCreateDocumentTitleHint() {
+  const type = el('createDocumentType').value;
+  el('createDocumentTitle').placeholder = type === 'spreadsheet' ? 'Untitled spreadsheet' : 'Untitled document';
+}
+
+function openCreateDocumentDialog() {
+  el('createDocumentType').value = 'text';
+  el('createDocumentTitle').value = '';
+  updateCreateDocumentTitleHint();
+  el('createDocumentDialog').showModal();
+  el('createDocumentTitle').focus();
+}
+
+async function createDocument(type = 'text', requestedTitle = '') {
   if (activeDoc) await saveDocument();
   await stopCollaboration();
   isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
   const id = crypto.randomUUID();
   const chapterId = crypto.randomUUID();
   const sheet = { rows: 30, columns: 12, cells: {} };
-  activeDoc = { id, type: type === 'spreadsheet' ? 'spreadsheet' : 'text', title: type === 'spreadsheet' ? 'Untitled spreadsheet' : 'Untitled document', markdown: '', chapters: [{ id: chapterId, title: type === 'spreadsheet' ? 'Sheet 1' : 'Chapter 1', markdown: type === 'spreadsheet' ? JSON.stringify(sheet) : '' }], spreadsheetSheets: type === 'spreadsheet' ? { [chapterId]: sheet } : {}, pageSettings: defaultPageSettings(), updatedAt: Date.now(), versions: [] };
+  const documentType = type === 'spreadsheet' ? 'spreadsheet' : 'text';
+  const defaultTitle = documentType === 'spreadsheet' ? 'Untitled spreadsheet' : 'Untitled document';
+  activeDoc = { id, type: documentType, title: String(requestedTitle || defaultTitle).trim().slice(0, 160) || defaultTitle, markdown: '', chapters: [{ id: chapterId, title: documentType === 'spreadsheet' ? 'Sheet 1' : 'Chapter 1', markdown: documentType === 'spreadsheet' ? JSON.stringify(sheet) : '' }], spreadsheetSheets: documentType === 'spreadsheet' ? { [chapterId]: sheet } : {}, pageSettings: defaultPageSettings(), updatedAt: Date.now(), versions: [] };
   normalizeBranches(activeDoc);
   cachedDocs.set(id, activeDoc);
   await attachEditor();
@@ -1600,7 +1925,17 @@ function parseSpreadsheetText(value) {
   try {
     const sheet = JSON.parse(value || '{}');
     if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet) || !sheet.cells || typeof sheet.cells !== 'object' || Array.isArray(sheet.cells)) throw new Error('invalid');
-    return { rows: Math.max(1, Math.min(1000, Number(sheet.rows) || 30)), columns: Math.max(1, Math.min(52, Number(sheet.columns) || 12)), cells: Object.fromEntries(Object.entries(sheet.cells).filter(([ref, cell]) => /^[A-Z]{1,3}[1-9]\d{0,4}$/.test(ref) && typeof cell === 'string').slice(0, 20000)), charts: Array.isArray(sheet.charts) ? sheet.charts.filter(chart => chart && ['bar', 'line', 'pie'].includes(chart.type) && /^[A-Z]{1,3}[1-9]\d{0,4}:[A-Z]{1,3}[1-9]\d{0,4}$/i.test(chart.range || '')).slice(0, 100) : [] };
+    return {
+      rows: Math.max(1, Math.min(1000, Number(sheet.rows) || 30)), columns: Math.max(1, Math.min(52, Number(sheet.columns) || 12)),
+      cells: Object.fromEntries(Object.entries(sheet.cells).filter(([ref, cell]) => /^[A-Z]{1,3}[1-9]\d{0,4}$/.test(ref) && typeof cell === 'string').slice(0, 20000)),
+      formats: Object.fromEntries(Object.entries(sheet.formats || {}).filter(([ref, format]) => /^[A-Z]{1,3}[1-9]\d{0,4}$/.test(ref) && ['number', 'percent', 'currency', 'accounting', 'date', 'time', 'scientific'].includes(format)).slice(0, 20000)),
+      fills: Object.fromEntries(Object.entries(sheet.fills || {}).filter(([ref, color]) => /^[A-Z]{1,3}[1-9]\d{0,4}$/.test(ref) && /^#[0-9a-f]{6}$/i.test(color)).slice(0, 20000)),
+      conditionalFormats: Array.isArray(sheet.conditionalFormats) ? sheet.conditionalFormats.filter(rule => rule && /^[A-Z]{1,3}[1-9]\d{0,4}:[A-Z]{1,3}[1-9]\d{0,4}$/i.test(rule.range || '') && ['textContains', 'textEquals', 'greaterThan', 'lessThan', 'equalTo', 'isEmpty', 'isNotEmpty'].includes(rule.condition)).slice(0, 100).map((rule, index) => ({ id: String(rule.id || `rule-${index + 1}`).slice(0, 100), range: rule.range.toUpperCase(), condition: rule.condition, value: String(rule.value || '').slice(0, 100), background: /^#[0-9a-f]{6}$/i.test(rule.background || '') ? rule.background : '#d9ead3', color: /^#[0-9a-f]{6}$/i.test(rule.color || '') ? rule.color : '#202124', autoContrast: rule.autoContrast !== false })) : [],
+      rowHeights: Object.fromEntries(Object.entries(sheet.rowHeights || {}).filter(([row, height]) => /^[1-9]\d{0,3}$/.test(row) && Number.isFinite(Number(height))).map(([row, height]) => [row, Math.max(18, Math.min(240, Number(height))) ]).slice(0, 1000)),
+      columnWidths: Object.fromEntries(Object.entries(sheet.columnWidths || {}).filter(([column, width]) => /^[A-Z]{1,3}$/.test(column) && Number.isFinite(Number(width))).map(([column, width]) => [column, Math.max(48, Math.min(420, Number(width))) ]).slice(0, 52)),
+      filter: sheet.filter && /^[A-Z]{1,3}$/.test(sheet.filter.column || '') && typeof sheet.filter.query === 'string' ? { column: sheet.filter.column, query: sheet.filter.query.slice(0, 200) } : null,
+    charts: Array.isArray(sheet.charts) ? sheet.charts.filter(chart => chart && ['bar', 'line', 'area', 'combo', 'bump', 'pie', 'doughnut', 'scatter', 'box', 'violin', 'histogram', 'waterfall', 'radar', 'candlestick', 'calendar', 'sankey', 'sunburst', 'marimekko', 'bullet'].includes(chart.type) && isSpreadsheetRangeList(chart.range)).slice(0, 100).map((chart, index) => ({ id: String(chart.id || `chart-${index + 1}`).slice(0, 100), type: chart.type, range: chart.range, xRange: String(chart.xRange || '').toUpperCase(), yRange: String(chart.yRange || '').toUpperCase(), title: String(chart.title || 'Chart').slice(0, 100), showTitle: chart.showTitle !== false, xAxisTitle: String(chart.xAxisTitle || '').slice(0, 80), yAxisTitle: String(chart.yAxisTitle || '').slice(0, 80), showAxisLabels: chart.showAxisLabels !== false, showGridlines: chart.showGridlines !== false, showPoints: chart.showPoints !== false, showTrendline: chart.showTrendline === true, showOutliers: chart.showOutliers !== false, showMean: chart.showMean === true, lineWidth: Math.max(1, Math.min(8, Number(chart.lineWidth) || 3)), yMin: chart.yMin !== null && chart.yMin !== '' && Number.isFinite(Number(chart.yMin)) ? Number(chart.yMin) : null, yMax: chart.yMax !== null && chart.yMax !== '' && Number.isFinite(Number(chart.yMax)) ? Number(chart.yMax) : null, palette: ['ocean', 'warm', 'forest', 'mono'].includes(chart.palette) ? chart.palette : 'ocean', width: Math.max(320, Math.min(1600, Number(chart.width) || 560)), height: Math.max(240, Math.min(1200, Number(chart.height) || 360)), showLegend: chart.showLegend !== false, x: Number.isFinite(Number(chart.x)) ? Math.max(0, Math.min(10000, Number(chart.x))) : undefined, y: Number.isFinite(Number(chart.y)) ? Math.max(0, Math.min(10000, Number(chart.y))) : undefined })) : []
+    };
   } catch { return { rows: 30, columns: 12, cells: {}, charts: [] }; }
 }
 
@@ -1928,6 +2263,7 @@ function applyDocumentTypeView() {
   el('spreadsheetEditor').hidden = !spreadsheet;
   el('documentFormattingToolbar').hidden = spreadsheet || el('documentFormattingToolbar').hidden;
   document.querySelector('.editor-mode-tabs').hidden = spreadsheet;
+  el('visualEditorPane').hidden = spreadsheet;
   el('visualEditor').hidden = spreadsheet;
   el('markdownSourcePane').hidden = spreadsheet || editorMode !== 'source';
   el('openPageSetup').hidden = spreadsheet;
@@ -1935,23 +2271,278 @@ function applyDocumentTypeView() {
   if (spreadsheet) renderSpreadsheet();
 }
 
-function selectSpreadsheetCell(ref) {
-  selectedSheetCell = ref;
-  el('spreadsheetSelectedCell').textContent = ref;
-  const sheet = spreadsheetSheet();
-  el('spreadsheetFormula').value = sheet.cells[ref] || '';
-  selectedDocumentChapterId = currentChapter()?.id || '';
-  selectedDocumentQuote = `Cell ${ref}: ${sheet.cells[ref] || '(blank)'}`;
-  el('spreadsheetAutocomplete').replaceChildren(...spreadsheetSuggestions(sheet.cells, ref, activeDoc.chapters.map(chapter => chapter.title).filter(name => name && name !== currentChapter()?.title)).map(value => {
-    const option = document.createElement('option'); option.value = value; return option;
-  }));
+function spreadsheetRefPosition(ref) {
+  const match = /^([A-Z]{1,3})([1-9]\d{0,4})$/.exec(String(ref).toUpperCase());
+  if (!match) return null;
+  return { row: Number(match[2]) - 1, col: columnIndex(match[1]) };
 }
 
-function commitSpreadsheetCell(ref, rawValue) {
+function spreadsheetCellRef(row, col) { return `${columnName(col)}${row + 1}`; }
+
+function spreadsheetSuggestionInput() {
+  const focused = document.activeElement;
+  if (focused === el('spreadsheetFormula')) return focused;
+  if (focused?.dataset?.sheetCell && editingSheetCell === focused.dataset.sheetCell) return focused;
+  return null;
+}
+
+function renderSpreadsheetSuggestions(input = spreadsheetSuggestionInput()) {
+  const panel = el('spreadsheetSuggestionsPanel');
+  if (!input || !panel || document.activeElement !== input) return;
+  const query = input.value.trim().toLowerCase();
+  const values = [...el('spreadsheetAutocomplete').options].map(option => option.value);
+  const isFormula = query.startsWith('=');
+  const filtered = values.filter(value => isFormula
+    ? value.startsWith('=') && (query.length <= 1 || value.toLowerCase().includes(query) || value.toLowerCase().startsWith(query))
+    : !value.startsWith('=') && (!query || value.toLowerCase().includes(query)));
+  panel.replaceChildren();
+  spreadsheetSuggestionIndex = -1;
+  const match = /^=([A-Z][A-Z0-9.]*)\s*\(/i.exec(input.value.trim());
+  const functionName = match?.[1].toUpperCase();
+  const help = functionName && (spreadsheetFunctionHelp[functionName] || {
+    signature: `${functionName}(arguments…)`,
+    description: 'Enter cell references, ranges, or values separated by commas, then close the parenthesis.'
+  });
+  if (help) {
+    const note = document.createElement('div'); note.className = 'spreadsheet-function-help';
+    const signature = document.createElement('strong'); signature.textContent = help.signature;
+    const description = document.createElement('span'); description.textContent = help.description;
+    note.append(signature, description); panel.append(note);
+  }
+  filtered.slice(0, 8).forEach(value => {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'spreadsheet-suggestion';
+    button.setAttribute('role', 'option'); button.dataset.spreadsheetSuggestion = value;
+    button.textContent = isFormula ? value : value;
+    panel.append(button);
+  });
+  const rect = input.getBoundingClientRect();
+  panel.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(320, rect.width) - 8))}px`;
+  panel.style.top = `${Math.min(rect.bottom + 4, window.innerHeight - 210)}px`;
+  panel.style.width = `${Math.max(320, Math.min(rect.width, window.innerWidth - 16))}px`;
+  panel.hidden = !panel.childElementCount;
+}
+
+function handleSpreadsheetSuggestionKeydown(event, input) {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    hideSpreadsheetSuggestions();
+    spreadsheetSuggestionIndex = -1;
+    return false;
+  }
+  const options = [...el('spreadsheetSuggestionsPanel').querySelectorAll('[data-spreadsheet-suggestion]')];
+  const panel = el('spreadsheetSuggestionsPanel');
+  if (event.key === 'Enter' && !panel.hidden && spreadsheetSuggestionIndex < 0) {
+    // Enter should accept the typed value; closing suggestions lets the next cell remain visible.
+    hideSpreadsheetSuggestions();
+    return false;
+  }
+  if (!options.length || panel.hidden) return false;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const direction = event.key === 'ArrowDown' ? 1 : -1;
+    spreadsheetSuggestionIndex = spreadsheetSuggestionIndex < 0
+      ? (direction > 0 ? 0 : options.length - 1)
+      : (spreadsheetSuggestionIndex + direction + options.length) % options.length;
+    options.forEach((option, index) => {
+      const selected = index === spreadsheetSuggestionIndex;
+      option.classList.toggle('suggestion-active', selected);
+      option.setAttribute('aria-selected', String(selected));
+    });
+    const selectedOption = options[spreadsheetSuggestionIndex];
+    const selectedValue = selectedOption.dataset.spreadsheetSuggestion;
+    input.value = selectedValue;
+    input.setSelectionRange(selectedValue.length, selectedValue.length);
+    selectedOption.scrollIntoView({ block: 'nearest' });
+    return true;
+  }
+  if (event.key !== 'Enter' || spreadsheetSuggestionIndex < 0) return false;
+  event.preventDefault();
+  const option = options[spreadsheetSuggestionIndex];
+  if (!option) return false;
+  const value = option.dataset.spreadsheetSuggestion;
+  const ref = input === el('spreadsheetFormula') ? selectedSheetCell : input.dataset.sheetCell;
+  const point = spreadsheetRefPosition(ref);
+  input.value = value;
+  commitSpreadsheetCell(ref, value);
+  if (point) moveSpreadsheetSelection(point.row + 1, point.col);
+  hideSpreadsheetSuggestions();
+  return true;
+}
+
+const spreadsheetFunctionHelp = {
+  SUM: { signature: 'SUM(value1, [value2, …])', description: 'Adds numbers or ranges. Example: =SUM(A1:A5)' },
+  AVERAGE: { signature: 'AVERAGE(value1, [value2, …])', description: 'Returns the arithmetic mean of numbers or ranges.' },
+  COUNTIF: { signature: 'COUNTIF(range, criterion)', description: 'Counts cells in range that match the criterion.' },
+  SUMIF: { signature: 'SUMIF(criteria_range, criterion, [sum_range])', description: 'Adds values whose corresponding cells match the criterion.' },
+  IF: { signature: 'IF(condition, value_if_true, value_if_false)', description: 'Returns one value when the condition is true and another when false.' },
+  IFERROR: { signature: 'IFERROR(value, value_if_error)', description: 'Returns a fallback value when the first expression has an error.' },
+  VLOOKUP: { signature: 'VLOOKUP(search_key, range, index, [is_sorted])', description: 'Looks in the first column of a range and returns a value from a selected column.' },
+  XLOOKUP: { signature: 'XLOOKUP(search_key, lookup_range, result_range, [if_not_found])', description: 'Finds a match in one range and returns the corresponding value from another.' },
+  INDEX: { signature: 'INDEX(reference, row, [column])', description: 'Returns a value at a row and column within a range.' },
+  MATCH: { signature: 'MATCH(search_key, range, [search_type])', description: 'Returns the position of a matching value in a range.' },
+  ROUND: { signature: 'ROUND(value, places)', description: 'Rounds a number to the requested number of decimal places.' },
+  CONCATENATE: { signature: 'CONCATENATE(value1, [value2, …])', description: 'Joins text values together.' },
+  TEXTJOIN: { signature: 'TEXTJOIN(delimiter, ignore_empty, value1, …)', description: 'Joins values with a delimiter, optionally skipping blank values.' }
+};
+
+function formulaReferencePickingIsActive(value) {
+  const formula = String(value || '').trim();
+  if (!formula.startsWith('=')) return false;
+  let depth = 0;
+  for (const char of formula) { if (char === '(') depth++; else if (char === ')') depth = Math.max(0, depth - 1); }
+  return depth > 0 || /[=+*/:&,-]\s*$/.test(formula);
+}
+
+function formatFormulaPickedRange(anchor, focus) {
+  const first = spreadsheetRefPosition(anchor), last = spreadsheetRefPosition(focus);
+  if (!first || !last) return `${anchor}:${focus}`;
+  const topLeft = spreadsheetCellRef(Math.min(first.row, last.row), Math.min(first.col, last.col));
+  const bottomRight = spreadsheetCellRef(Math.max(first.row, last.row), Math.max(first.col, last.col));
+  return `${topLeft}:${bottomRight}`;
+}
+
+function hideSpreadsheetSuggestions() { const panel = el('spreadsheetSuggestionsPanel'); if (panel) panel.hidden = true; }
+
+function updateFormulaRangePreview(focus) {
+  const start = spreadsheetRefPosition(formulaRangeCapture?.anchor), end = spreadsheetRefPosition(focus);
+  if (!start || !end) return;
+  const bounds = { top: Math.min(start.row, end.row), bottom: Math.max(start.row, end.row), left: Math.min(start.col, end.col), right: Math.max(start.col, end.col) };
+  el('spreadsheetGrid').querySelectorAll('[data-sheet-cell]').forEach(input => {
+    const point = spreadsheetRefPosition(input.dataset.sheetCell);
+    input.closest('td')?.classList.toggle('formula-range-preview', point.row >= bounds.top && point.row <= bounds.bottom && point.col >= bounds.left && point.col <= bounds.right);
+  });
+}
+
+function clearFormulaRangePreview() { el('spreadsheetGrid')?.querySelectorAll('.formula-range-preview').forEach(cell => cell.classList.remove('formula-range-preview')); }
+
+function spreadsheetHeaderRange(axis, startIndex, focusIndex) {
+  const sheet = spreadsheetSheet(), first = Math.min(startIndex, focusIndex), last = Math.max(startIndex, focusIndex);
+  return axis === 'row'
+    ? { anchor: spreadsheetCellRef(first, 0), focus: spreadsheetCellRef(last, sheet.columns - 1) }
+    : { anchor: spreadsheetCellRef(0, first), focus: spreadsheetCellRef(sheet.rows - 1, last) };
+}
+
+function selectSpreadsheetCell(ref, { extend = false, focus = false, preserveRange = false } = {}) {
+  if (editingSheetCell && editingSheetCell !== ref) commitSpreadsheetCell(editingSheetCell, document.querySelector(`[data-sheet-cell="${editingSheetCell}"]`)?.value || '');
+  if (!extend && !preserveRange) { sheetSelectionAxis = null; sheetAdditionalRanges = []; sheetExcludedCells.clear(); }
+  selectedSheetCell = ref;
+  if (!preserveRange) {
+    if (!extend || !sheetSelectionAnchor) sheetSelectionAnchor = ref;
+    sheetSelectionRange = extend ? { anchor: sheetSelectionAnchor, focus: ref } : null;
+  }
+  updateSpreadsheetSelectionLabel();
+  const sheet = spreadsheetSheet();
+  const value = sheet.cells[ref] || '';
+  el('spreadsheetFormula').value = value;
+  el('spreadsheetNumberFormat').value = sheet.formats?.[ref] || 'general';
+  el('spreadsheetCellFill').value = sheet.fills?.[ref] || '#ffffff';
+  el('spreadsheetColorOpen').style.setProperty('--cell-fill-preview', sheet.fills?.[ref] || 'transparent');
+  selectedDocumentChapterId = currentChapter()?.id || '';
+  selectedDocumentQuote = `Cell ${ref}: ${value || '(blank)'}`;
+  el('spreadsheetAutocomplete').replaceChildren(...spreadsheetSuggestions(sheet.cells, ref, activeDoc.chapters.map(chapter => chapter.title).filter(name => name && name !== currentChapter()?.title), Object.keys(spreadsheetCustomFunctions())).map(suggestion => {
+    const option = document.createElement('option'); option.value = suggestion; return option;
+  }));
+  if (document.activeElement === el('spreadsheetFormula')) renderSpreadsheetSuggestions();
+  const start = spreadsheetRefPosition(sheetSelectionRange?.anchor || ref), end = spreadsheetRefPosition(sheetSelectionRange?.focus || ref);
+  el('spreadsheetGrid').querySelectorAll('[data-sheet-cell]').forEach(input => {
+    const point = spreadsheetRefPosition(input.dataset.sheetCell);
+    input.closest('td')?.classList.toggle('range-selected', isSpreadsheetCellSelected(point));
+    input.classList.toggle('selected', input.dataset.sheetCell === selectedSheetCell);
+    input.readOnly = !canEditDraft() || editingSheetCell !== input.dataset.sheetCell;
+  });
+  if (focus) el('spreadsheetGrid').querySelector(`[data-sheet-cell="${ref}"]`)?.focus();
+  updateSpreadsheetFillHandle();
+  refreshSpreadsheetAxisInsertButtons();
+}
+
+function selectSpreadsheetRange(anchor, focus, axis = null) {
+  sheetSelectionAnchor = anchor;
+  selectedSheetCell = anchor;
+  sheetSelectionRange = { anchor, focus };
+  selectSpreadsheetCell(anchor, { focus: true });
+  sheetSelectionAnchor = anchor;
+  sheetSelectionRange = { anchor, focus };
+  sheetSelectionAxis = axis;
+  updateSpreadsheetSelectionLabel();
+  updateSpreadsheetRangeHighlight();
+  updateSpreadsheetFillHandle();
+  refreshSpreadsheetAxisInsertButtons();
+}
+
+function spreadsheetRangeContains(range, point) {
+  const start = spreadsheetRefPosition(range?.anchor), end = spreadsheetRefPosition(range?.focus);
+  return Boolean(start && end && point.row >= Math.min(start.row, end.row) && point.row <= Math.max(start.row, end.row)
+    && point.col >= Math.min(start.col, end.col) && point.col <= Math.max(start.col, end.col));
+}
+
+function isSpreadsheetCellSelected(point) {
+  return !sheetExcludedCells.has(spreadsheetCellRef(point.row, point.col)) && (spreadsheetRangeContains(sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, point)
+    || sheetAdditionalRanges.some(range => spreadsheetRangeContains(range, point))
+    || spreadsheetRangeContains(sheetPendingRange, point));
+}
+
+function rangeIsInsidePrimary(range) {
+  const start = spreadsheetRefPosition(range.anchor), end = spreadsheetRefPosition(range.focus);
+  return Boolean(start && end && spreadsheetRangeContains(sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, start)
+    && spreadsheetRangeContains(sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, end));
+}
+
+function formatSpreadsheetRange(range) { return range.anchor === range.focus ? range.anchor : `${range.anchor}:${range.focus}`; }
+
+function updateSpreadsheetSelectionLabel() {
+  const primary = sheetSelectionRange ? formatSpreadsheetRange(sheetSelectionRange) : selectedSheetCell;
+  const extras = sheetAdditionalRanges.map(formatSpreadsheetRange);
+  if (sheetPendingRange) extras.push(formatSpreadsheetRange(sheetPendingRange));
+  el('spreadsheetSelectedCell').textContent = extras.length ? `${primary} + ${extras.join(' + ')}` : primary;
+}
+
+function refreshSpreadsheetAxisInsertButtons() {
+  const sheet = spreadsheetSheet(), { rowCount, columnCount } = selectedSpreadsheetCounts();
+  const rows = el('spreadsheetInsertRows'), columns = el('spreadsheetInsertColumns');
+  rows.textContent = `Insert ${rowCount} row${rowCount === 1 ? '' : 's'} above`;
+  columns.textContent = `Insert ${columnCount} column${columnCount === 1 ? '' : 's'} left`;
+  rows.disabled = !canEditDraft() || sheet.rows + rowCount > 1000;
+  columns.disabled = !canEditDraft() || sheet.columns + columnCount > 52;
+}
+
+function selectedSpreadsheetCounts() {
+  const rows = new Set(), columns = new Set();
+  const ranges = [sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, ...sheetAdditionalRanges, ...(sheetPendingRange ? [sheetPendingRange] : [])];
+  for (const range of ranges) {
+    const start = spreadsheetRefPosition(range.anchor), end = spreadsheetRefPosition(range.focus);
+    if (!start || !end) continue;
+    for (let row = Math.min(start.row, end.row); row <= Math.max(start.row, end.row); row++) rows.add(row);
+    for (let col = Math.min(start.col, end.col); col <= Math.max(start.col, end.col); col++) columns.add(col);
+  }
+  return { rowCount: sheetSelectionAxis === 'column' ? 1 : rows.size, columnCount: sheetSelectionAxis === 'row' ? 1 : columns.size };
+}
+
+function startSpreadsheetEditing(ref, replacement = null) {
+  if (!canEditDraft()) return;
+  selectedSheetCell = ref; sheetSelectionAnchor = ref; sheetSelectionRange = null; editingSheetCell = ref; editingSheetCellMode = replacement === null ? 'edit' : 'replace';
+  const input = el('spreadsheetGrid').querySelector(`[data-sheet-cell="${ref}"]`);
+  if (!input) return;
+  const current = spreadsheetSheet().cells[ref] || '';
+  input.readOnly = false;
+  const sheet = spreadsheetSheet(), evaluated = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap(), spreadsheetCustomFunctions());
+  const rule = conditionalSpreadsheetStyle(ref, evaluated[ref] ?? sheet.cells[ref] ?? '', sheet.conditionalFormats);
+  const fill = rule?.background || sheet.fills?.[ref];
+  input.style.color = rule ? (rule.autoContrast ? spreadsheetContrastText(rule.background) : rule.color) : (fill ? spreadsheetContrastText(fill) : '');
+  input.closest('td')?.querySelector('.spreadsheet-accounting-value')?.remove();
+  if (replacement !== null) input.value = replacement;
+  else input.value = current;
+  selectSpreadsheetCell(ref, { focus: true });
+  input.readOnly = false;
+  if (replacement === null) input.setSelectionRange(input.value.length, input.value.length);
+  else input.setSelectionRange(input.value.length, input.value.length);
+  renderSpreadsheetSuggestions(input);
+}
+
+function commitSpreadsheetCell(ref, rawValue, { focus = false, preserveSelection = false } = {}) {
   if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
   const sheet = spreadsheetSheet();
-  const value = String(rawValue ?? '').slice(0, 10000);
+  const value = closeSpreadsheetFormulaParentheses(String(rawValue ?? '').slice(0, 10000));
   if (value) sheet.cells[ref] = value; else delete sheet.cells[ref];
+  editingSheetCell = null; editingSheetCellMode = null;
   const chapter = currentChapter();
   const serialized = JSON.stringify(sheet);
   if (isCollaboratorSession && collaboratorRole === 'edit') {
@@ -1970,8 +2561,320 @@ function commitSpreadsheetCell(ref, rawValue) {
     if (ytext && !isApplyingRemoteText) applyTextDifference(ytext, serialized);
     scheduleSave();
   }
+  const nextSelection = preserveSelection ? selectedSheetCell : ref;
   renderSpreadsheet();
-  selectSpreadsheetCell(ref);
+  selectSpreadsheetCell(nextSelection, { focus, preserveRange: preserveSelection });
+}
+
+function closeSpreadsheetFormulaParentheses(value) {
+  if (!value.startsWith('=')) return value;
+  let depth = 0, inString = false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (char === '"') {
+      if (inString && value[index + 1] === '"') { index++; continue; }
+      inString = !inString;
+    } else if (!inString && char === '(') depth++;
+    else if (!inString && char === ')') depth = Math.max(0, depth - 1);
+  }
+  return depth > 0 ? `${value}${')'.repeat(depth)}` : value;
+}
+
+function moveSpreadsheetSelection(row, col, extend = false) {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  sheetSelectionAxis = null;
+  const sheet = spreadsheetSheet();
+  row = Math.max(0, Math.min(999, row)); col = Math.max(0, Math.min(51, col));
+  if (row >= sheet.rows) { sheet.rows = row + 1; persistSpreadsheetSheet(sheet); }
+  if (col >= sheet.columns) { sheet.columns = col + 1; persistSpreadsheetSheet(sheet); }
+  const ref = spreadsheetCellRef(row, col);
+  selectSpreadsheetCell(ref, { extend, focus: true });
+}
+
+function handleSpreadsheetGridKeydown(event) {
+  const input = event.target.closest('[data-sheet-cell]');
+  if (!input) return;
+  const ref = input.dataset.sheetCell, point = spreadsheetRefPosition(ref);
+  if (!point) return;
+  const editing = editingSheetCell === ref;
+  if (handleSpreadsheetSuggestionKeydown(event, input)) return;
+  const modifier = event.ctrlKey || event.metaKey;
+  if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && !editing) {
+    event.preventDefault(); const box = input.getBoundingClientRect(); openSpreadsheetContextMenu(box.left + 12, box.bottom); return;
+  }
+  if (modifier && event.key.toLowerCase() === 'd') { event.preventDefault(); fillSpreadsheetSelection('down'); return; }
+  if (modifier && event.key.toLowerCase() === 'r') { event.preventDefault(); fillSpreadsheetSelection('right'); return; }
+  if (modifier && event.key.toLowerCase() === 'a' && !editing) {
+    event.preventDefault(); selectSpreadsheetRange('A1', spreadsheetCellRef(spreadsheetSheet().rows - 1, spreadsheetSheet().columns - 1)); return;
+  }
+  if (modifier && event.code === 'Space' && !editing) {
+    event.preventDefault();
+    const sheet = spreadsheetSheet();
+    const start = event.shiftKey ? spreadsheetCellRef(point.row, 0) : `${columnName(point.col)}1`;
+    const end = event.shiftKey ? spreadsheetCellRef(point.row, sheet.columns - 1) : spreadsheetCellRef(sheet.rows - 1, point.col);
+    selectSpreadsheetRange(start, end, event.shiftKey ? 'row' : 'column'); return;
+  }
+  if (editing) {
+    if (event.key === 'Escape') { event.preventDefault(); editingSheetCell = null; editingSheetCellMode = null; renderSpreadsheet(); selectSpreadsheetCell(ref, { focus: true }); return; }
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault(); const value = input.value;
+      const next = event.key === 'Enter'
+        ? { row: point.row + (event.shiftKey ? -1 : 1), col: point.col }
+        : (event.shiftKey ? { row: point.row - (point.col === 0 ? 1 : 0), col: (point.col - 1 + spreadsheetSheet().columns) % spreadsheetSheet().columns }
+          : { row: point.row + (point.col === spreadsheetSheet().columns - 1 ? 1 : 0), col: (point.col + 1) % spreadsheetSheet().columns });
+      commitSpreadsheetCell(ref, value);
+      moveSpreadsheetSelection(next.row, next.col);
+      return;
+    }
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key) && editingSheetCellMode === 'replace') {
+      event.preventDefault(); const delta = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
+      commitSpreadsheetCell(ref, input.value); moveSpreadsheetSelection(point.row + delta[0], point.col + delta[1], event.shiftKey); return;
+    }
+    return;
+  }
+  if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); startSpreadsheetEditing(ref); return; }
+  if (event.key === 'Tab') { event.preventDefault(); const cols = spreadsheetSheet().columns; moveSpreadsheetSelection(point.row + (event.shiftKey && point.col === 0 ? -1 : !event.shiftKey && point.col === cols - 1 ? 1 : 0), (point.col + (event.shiftKey ? -1 : 1) + cols) % cols); return; }
+  const delta = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
+  if (delta) { event.preventDefault(); moveSpreadsheetSelection(point.row + delta[0], point.col + delta[1], event.shiftKey); return; }
+  if (event.key === 'Backspace') { event.preventDefault(); commitSpreadsheetCell(ref, '', { preserveSelection: true, focus: true }); return; }
+  if (event.key === 'Delete') { event.preventDefault(); clearSpreadsheetSelection(); return; }
+  if (event.key.length === 1 && !modifier && !event.altKey) { event.preventDefault(); startSpreadsheetEditing(ref, event.key); }
+}
+
+function clearSpreadsheetSelection() {
+  if (!canEditDraft()) return;
+  const sheet = spreadsheetSheet();
+  const ranges = [sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, ...sheetAdditionalRanges];
+  let changed = false;
+  for (const range of ranges) {
+    const first = spreadsheetRefPosition(range.anchor), last = spreadsheetRefPosition(range.focus);
+    if (!first || !last) continue;
+    for (let row = Math.min(first.row, last.row); row <= Math.max(first.row, last.row); row++) {
+      for (let col = Math.min(first.col, last.col); col <= Math.max(first.col, last.col); col++) {
+        if (isSpreadsheetCellSelected({ row, col })) changed = delete sheet.cells[spreadsheetCellRef(row, col)] || changed;
+      }
+    }
+  }
+  if (!changed) return;
+  persistSpreadsheetSheet(sheet);
+  renderSpreadsheet();
+  selectSpreadsheetCell(selectedSheetCell, { focus: true, preserveRange: true });
+  updateSpreadsheetRangeHighlight();
+}
+
+function updateSpreadsheetRangeHighlight() {
+  el('spreadsheetGrid').querySelectorAll('[data-sheet-cell]').forEach(input => {
+    const point = spreadsheetRefPosition(input.dataset.sheetCell);
+    input.closest('td')?.classList.toggle('range-selected', isSpreadsheetCellSelected(point));
+  });
+}
+
+function selectedSpreadsheetBounds() {
+  const ranges = [sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, ...sheetAdditionalRanges, ...(sheetPendingRange ? [sheetPendingRange] : [])];
+  const points = ranges.flatMap(range => [spreadsheetRefPosition(range.anchor), spreadsheetRefPosition(range.focus)]).filter(Boolean);
+  return { top: Math.min(...points.map(point => point.row)), bottom: Math.max(...points.map(point => point.row)), left: Math.min(...points.map(point => point.col)), right: Math.max(...points.map(point => point.col)) };
+}
+
+function selectedSpreadsheetPrimaryBounds() {
+  const range = sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell };
+  const first = spreadsheetRefPosition(range.anchor), last = spreadsheetRefPosition(range.focus);
+  return first && last ? { top: Math.min(first.row, last.row), bottom: Math.max(first.row, last.row), left: Math.min(first.col, last.col), right: Math.max(first.col, last.col), anchor: range.anchor, focus: range.focus } : null;
+}
+
+function updateSpreadsheetFillHandle() {
+  const grid = el('spreadsheetGrid');
+  grid.querySelectorAll('[data-spreadsheet-fill-handle]').forEach(handle => handle.remove());
+  if (!canEditDraft() || sheetAdditionalRanges.length || sheetSelectionAxis || sheetPointerMode) return;
+  const bounds = selectedSpreadsheetPrimaryBounds();
+  if (!bounds) return;
+  const ref = spreadsheetCellRef(bounds.bottom, bounds.right), cell = grid.querySelector(`[data-sheet-cell="${ref}"]`)?.closest('td');
+  if (!cell) return;
+  const handle = document.createElement('button');
+  handle.type = 'button'; handle.className = 'spreadsheet-fill-handle'; handle.dataset.spreadsheetFillHandle = ref;
+  handle.setAttribute('aria-label', `Drag to fill from selection ending at ${ref}`); handle.title = 'Drag to fill cells';
+  cell.append(handle);
+}
+
+function applySpreadsheetDragFill(seed, targetRef) {
+  const target = spreadsheetRefPosition(targetRef), sheet = spreadsheetSheet();
+  if (!target || !seed || (target.row <= seed.bottom && target.col <= seed.right)) return;
+  const rowFill = target.row > seed.bottom && target.row - seed.bottom >= target.col - seed.right;
+  if (rowFill) {
+    for (let row = seed.bottom + 1; row <= target.row; row++) for (let col = seed.left; col <= seed.right; col++) {
+      const sourceValues = Array.from({ length: seed.bottom - seed.top + 1 }, (_, index) => sheet.cells[spreadsheetCellRef(seed.top + index, col)] || '');
+      const sourceIndex = (row - seed.top) % sourceValues.length, sourceRow = seed.top + sourceIndex;
+      const sourceRef = spreadsheetCellRef(sourceRow, col), destRef = spreadsheetCellRef(row, col), value = sourceValues[sourceIndex];
+      const patternValue = inferSpreadsheetFillValue(sourceValues, row - seed.top);
+      sheet.cells[destRef] = patternValue ?? translateSpreadsheetFormula(value, row - sourceRow, 0);
+      if (sheet.formats?.[sourceRef]) sheet.formats[destRef] = sheet.formats[sourceRef];
+      if (sheet.fills?.[sourceRef]) sheet.fills[destRef] = sheet.fills[sourceRef];
+    }
+  } else {
+    for (let col = seed.right + 1; col <= target.col; col++) for (let row = seed.top; row <= seed.bottom; row++) {
+      const sourceValues = Array.from({ length: seed.right - seed.left + 1 }, (_, index) => sheet.cells[spreadsheetCellRef(row, seed.left + index)] || '');
+      const sourceIndex = (col - seed.left) % sourceValues.length, sourceCol = seed.left + sourceIndex;
+      const sourceRef = spreadsheetCellRef(row, sourceCol), destRef = spreadsheetCellRef(row, col), value = sourceValues[sourceIndex];
+      const patternValue = inferSpreadsheetFillValue(sourceValues, col - seed.left);
+      sheet.cells[destRef] = patternValue ?? translateSpreadsheetFormula(value, 0, col - sourceCol);
+      if (sheet.formats?.[sourceRef]) sheet.formats[destRef] = sheet.formats[sourceRef];
+      if (sheet.fills?.[sourceRef]) sheet.fills[destRef] = sheet.fills[sourceRef];
+    }
+  }
+  if (target.row >= sheet.rows) sheet.rows = Math.min(1000, target.row + 1);
+  if (target.col >= sheet.columns) sheet.columns = Math.min(52, target.col + 1);
+  persistSpreadsheetSheet(sheet);
+}
+
+function inferSpreadsheetFillValue(sourceValues, offset) {
+  if (sourceValues.length < 2 || sourceValues.some(value => String(value).trim() === '' || String(value).startsWith('='))) return null;
+  const numbers = sourceValues.map(value => Number(value));
+  const hasTextualLeadingZero = sourceValues.some(value => /^0\d+$/.test(String(value)));
+  if (!hasTextualLeadingZero && numbers.every(Number.isFinite)) {
+    const step = numbers[1] - numbers[0];
+    if (numbers.slice(2).every((value, index) => Math.abs((value - numbers[index + 1]) - step) < 1e-9)) {
+      const next = numbers[0] + step * offset;
+      return Number.isInteger(next) ? String(next) : String(Number(next.toPrecision(12)));
+    }
+  }
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+  if (sourceValues.every(value => datePattern.test(String(value)))) {
+    const dates = sourceValues.map(value => Date.parse(`${value}T00:00:00Z`)), step = (dates[1] - dates[0]) / 86400000;
+    if (Number.isInteger(step) && dates.slice(2).every((value, index) => (value - dates[index + 1]) / 86400000 === step)) return new Date(dates[0] + step * offset * 86400000).toISOString().slice(0, 10);
+  }
+  const numbered = sourceValues.map(value => /^(.*?)(\d+)(\D*)$/.exec(String(value)));
+  if (numbered.every(Boolean) && numbered.every(match => match[1] === numbered[0][1] && match[3] === numbered[0][3])) {
+    const values = numbered.map(match => Number(match[2])), step = values[1] - values[0];
+    if (values.slice(2).every((value, index) => value - values[index + 1] === step)) {
+      const digits = numbered[0][2].length, next = values[0] + step * offset;
+      return `${numbered[0][1]}${String(next).padStart(digits, '0')}${numbered[0][3]}`;
+    }
+  }
+  return null;
+}
+
+function moveSpreadsheetSelectedRange(seed, targetRef) {
+  const target = spreadsheetRefPosition(targetRef), sheet = spreadsheetSheet();
+  if (!target || !seed) return;
+  const origin = spreadsheetRefPosition(seed.anchor), pointerStart = spreadsheetRefPosition(seed.pointerStartRef) || origin;
+  const deltaRow = target.row - pointerStart.row, deltaCol = target.col - pointerStart.col;
+  if (!deltaRow && !deltaCol) return;
+  const cells = sheet.cells || {}, formats = sheet.formats || {}, fills = sheet.fills || {};
+  const entries = [];
+  for (let row = seed.top; row <= seed.bottom; row++) for (let col = seed.left; col <= seed.right; col++) {
+    const from = spreadsheetCellRef(row, col), toRow = row + deltaRow, toCol = col + deltaCol;
+    if (toRow < 0 || toRow >= 1000 || toCol < 0 || toCol >= 52) return;
+    entries.push({ from, to: spreadsheetCellRef(toRow, toCol), value: cells[from], format: formats[from], fill: fills[from] });
+  }
+  for (const { from } of entries) { delete cells[from]; delete formats[from]; delete fills[from]; }
+  for (const entry of entries) {
+    if (entry.value !== undefined) cells[entry.to] = translateSpreadsheetFormula(entry.value, deltaRow, deltaCol);
+    if (entry.format !== undefined) formats[entry.to] = entry.format;
+    if (entry.fill !== undefined) fills[entry.to] = entry.fill;
+  }
+  sheet.cells = cells; sheet.formats = formats; sheet.fills = fills;
+  sheetSelectionRange = { anchor: spreadsheetCellRef(origin.row + deltaRow, origin.col + deltaCol), focus: spreadsheetCellRef(seed.bottom + deltaRow, seed.right + deltaCol) };
+  selectedSheetCell = sheetSelectionRange.anchor;
+  persistSpreadsheetSheet(sheet);
+}
+
+function fillSpreadsheetSelection(direction) {
+  if (!canEditDraft()) return;
+  const sheet = spreadsheetSheet();
+  const ranges = [sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, ...sheetAdditionalRanges];
+  for (const range of ranges) {
+    const first = spreadsheetRefPosition(range.anchor), last = spreadsheetRefPosition(range.focus);
+    if (!first || !last) continue;
+    const bounds = { top: Math.min(first.row, last.row), bottom: Math.max(first.row, last.row), left: Math.min(first.col, last.col), right: Math.max(first.col, last.col) };
+    if (direction === 'down' && bounds.bottom > bounds.top) {
+      for (let col = bounds.left; col <= bounds.right; col++) {
+        const sourceRef = spreadsheetCellRef(bounds.top, col), source = sheet.cells[sourceRef] || '';
+        for (let row = bounds.top + 1; row <= bounds.bottom; row++) sheet.cells[spreadsheetCellRef(row, col)] = translateSpreadsheetFormula(source, row - bounds.top, 0);
+      }
+    } else if (direction === 'right' && bounds.right > bounds.left) {
+      for (let row = bounds.top; row <= bounds.bottom; row++) {
+        const sourceRef = spreadsheetCellRef(row, bounds.left), source = sheet.cells[sourceRef] || '';
+        for (let col = bounds.left + 1; col <= bounds.right; col++) sheet.cells[spreadsheetCellRef(row, col)] = translateSpreadsheetFormula(source, 0, col - bounds.left);
+      }
+    }
+  }
+  persistSpreadsheetSheet(sheet);
+}
+
+function translateSpreadsheetFormula(value, rowDelta, colDelta) {
+  if (!String(value).startsWith('=')) return value;
+  let result = '', chunk = '', inString = false;
+  const translateChunk = text => text.replace(/(?<![A-Z0-9_.])([A-Z]{1,3})(\$?)([1-9]\d{0,4})(?![A-Z0-9_])/gi, (match, letters, rowAnchor, rowText, offset, whole) => {
+    const before = whole[offset - 1];
+    const colAnchor = before === '$';
+    const col = columnIndex(letters) + (colAnchor ? 0 : colDelta), row = Number(rowText) - 1 + (rowAnchor ? 0 : rowDelta);
+    return col < 0 || row < 0 ? '#REF!' : `${colAnchor ? '$' : ''}${columnName(col)}${rowAnchor}${row + 1}`;
+  });
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (char === '"') {
+      result += translateChunk(chunk); chunk = ''; result += char;
+      if (inString && value[index + 1] === '"') { result += '"'; index += 1; } else inString = !inString;
+    } else if (inString) result += char;
+    else chunk += char;
+  }
+  return result + translateChunk(chunk);
+}
+
+function spreadsheetSelectionText() {
+  const sheet = spreadsheetSheet(), bounds = selectedSpreadsheetBounds(), rows = [];
+  for (let row = bounds.top; row <= bounds.bottom; row++) {
+    const values = [];
+    for (let col = bounds.left; col <= bounds.right; col++) values.push(sheet.cells[spreadsheetCellRef(row, col)] || '');
+    rows.push(values.join('\t'));
+  }
+  return rows.join('\n');
+}
+
+function handleSpreadsheetCopy(event) {
+  if (editingSheetCell) return;
+  event.clipboardData?.setData('text/plain', spreadsheetSelectionText());
+  if (event.clipboardData) event.preventDefault();
+}
+
+function handleSpreadsheetCut(event) {
+  if (editingSheetCell || !canEditDraft()) return;
+  handleSpreadsheetCopy(event);
+  const sheet = spreadsheetSheet(), bounds = selectedSpreadsheetBounds();
+  for (let row = bounds.top; row <= bounds.bottom; row++) for (let col = bounds.left; col <= bounds.right; col++) if (isSpreadsheetCellSelected({ row, col })) { const ref = spreadsheetCellRef(row, col); delete sheet.cells[ref]; delete sheet.formats?.[ref]; delete sheet.fills?.[ref]; }
+  persistSpreadsheetSheet(sheet);
+}
+
+function parseSpreadsheetTsv(text, delimiter = '\t') {
+  const rows = [[]]; let value = '', quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"' && quoted && text[index + 1] === '"') { value += '"'; index += 1; }
+    else if (char === '"') quoted = !quoted;
+    else if (char === delimiter && !quoted) { rows.at(-1).push(value); value = ''; }
+    else if ((char === '\n' || char === '\r') && !quoted) { if (char === '\r' && text[index + 1] === '\n') index += 1; rows.at(-1).push(value); rows.push([]); value = ''; }
+    else value += char;
+  }
+  rows.at(-1).push(value);
+  if (rows.at(-1).length === 1 && rows.at(-1)[0] === '' && rows.length > 1) rows.pop();
+  return rows;
+}
+
+function handleSpreadsheetPaste(event) {
+  if (editingSheetCell || !canEditDraft() || !event.clipboardData) return;
+  const text = event.clipboardData.getData('text/plain');
+  if (!text) return;
+  event.preventDefault();
+  const rows = parseSpreadsheetTsv(text), point = spreadsheetRefPosition(selectedSheetCell), sheet = spreadsheetSheet();
+  if (rows.length > 5000 || rows.some(row => row.length > 52) || (rows.length * Math.max(...rows.map(row => row.length))) > 5000) return alert('That pasted range is too large for one operation.');
+  sheet.rows = Math.max(sheet.rows, point.row + rows.length);
+  sheet.columns = Math.max(sheet.columns, point.col + Math.max(...rows.map(row => row.length)));
+  if (sheet.rows > 1000 || sheet.columns > 52) return alert('The pasted range exceeds the sheet size limit.');
+  rows.forEach((cells, row) => cells.forEach((value, col) => {
+    const ref = spreadsheetCellRef(point.row + row, point.col + col);
+    if (value === '') delete sheet.cells[ref]; else sheet.cells[ref] = value.slice(0, 10000);
+  }));
+  persistSpreadsheetSheet(sheet);
+  selectSpreadsheetCell(spreadsheetCellRef(point.row + rows.length - 1, point.col + Math.max(...rows.map(row => row.length)) - 1), { focus: true });
 }
 
 function addSpreadsheetRow() {
@@ -1979,6 +2882,544 @@ function addSpreadsheetRow() {
   const sheet = spreadsheetSheet();
   if (sheet.rows >= 1000) return;
   sheet.rows += 1;
+  persistSpreadsheetSheet(sheet);
+}
+
+function addSpreadsheetColumn() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  const sheet = spreadsheetSheet();
+  if (sheet.columns >= 52) return;
+  sheet.columns += 1;
+  persistSpreadsheetSheet(sheet);
+}
+
+function insertSpreadsheetAxis(axis, start, count = 1) {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  const sheet = spreadsheetSheet(), isRow = axis === 'row', limit = isRow ? 1000 : 52;
+  count = Math.max(1, Math.trunc(Number(count) || 1));
+  start = Math.max(0, Math.trunc(Number(start) || 0));
+  const currentSize = isRow ? sheet.rows : sheet.columns;
+  if (currentSize + count > limit) return alert(`This sheet can contain at most ${limit} ${isRow ? 'rows' : 'columns'}.`);
+  const cells = {}, formats = {};
+  for (const [ref, value] of Object.entries(sheet.cells)) {
+    const point = spreadsheetRefPosition(ref);
+    if (!point) continue;
+    const next = (isRow ? point.row : point.col) >= start ? (isRow ? spreadsheetCellRef(point.row + count, point.col) : spreadsheetCellRef(point.row, point.col + count)) : ref;
+    cells[next] = adjustFormulaForInsertion(value, axis, start, count, currentChapter()?.title || '');
+  }
+  for (const [ref, format] of Object.entries(sheet.formats || {})) {
+    const point = spreadsheetRefPosition(ref);
+    if (!point) continue;
+    const next = (isRow ? point.row : point.col) >= start ? (isRow ? spreadsheetCellRef(point.row + count, point.col) : spreadsheetCellRef(point.row, point.col + count)) : ref;
+    formats[next] = format;
+  }
+  sheet.cells = cells;
+  sheet.formats = formats;
+  const fills = {};
+  for (const [ref, color] of Object.entries(sheet.fills || {})) {
+    const point = spreadsheetRefPosition(ref);
+    if (!point) continue;
+    const next = (isRow ? point.row : point.col) >= start ? (isRow ? spreadsheetCellRef(point.row + count, point.col) : spreadsheetCellRef(point.row, point.col + count)) : ref;
+    fills[next] = color;
+  }
+  sheet.fills = fills;
+  if (isRow) {
+    sheet.rows += count;
+    sheet.rowHeights = Object.fromEntries(Object.entries(sheet.rowHeights || {}).map(([row, height]) => [String(Number(row) >= start + 1 ? Number(row) + count : Number(row)), height]));
+  } else {
+    sheet.columns += count;
+    sheet.columnWidths = Object.fromEntries(Object.entries(sheet.columnWidths || {}).map(([column, width]) => [columnIndex(column) >= start ? columnName(columnIndex(column) + count) : column, width]));
+  }
+  sheet.conditionalFormats = (sheet.conditionalFormats || []).map(rule => ({ ...rule, range: adjustFormulaForInsertion(`=${rule.range}`, axis, start, count, currentChapter()?.title || '').slice(1) }));
+  sheet.charts = (sheet.charts || []).map(chart => {
+    const adjust = range => range ? adjustFormulaForInsertion(`=${range}`, axis, start, count, currentChapter()?.title || '').slice(1) : range;
+    return { ...chart, range: adjust(chart.range), xRange: adjust(chart.xRange), yRange: adjust(chart.yRange) };
+  });
+  persistSpreadsheetSheet(sheet);
+  const anchor = isRow ? spreadsheetCellRef(start, 0) : spreadsheetCellRef(0, start);
+  const focus = isRow ? spreadsheetCellRef(start + count - 1, sheet.columns - 1) : spreadsheetCellRef(sheet.rows - 1, start + count - 1);
+  selectSpreadsheetRange(anchor, focus);
+}
+
+function adjustFormulaForInsertion(value, axis, start, count, targetSheetName) {
+  if (typeof value !== 'string' || !value.startsWith('=')) return value;
+  const updateReferences = text => text.replace(/(^|[^A-Z0-9_.])(?:(?:'((?:[^']|'')+)'|([A-Z_][A-Z0-9_]*))!)?(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)(?![A-Z0-9_(])/gi,
+    (match, prefix, quotedSheet, plainSheet, colAnchor, letters, rowAnchor, rowText) => {
+      const qualifiedName = quotedSheet ? quotedSheet.replace(/''/g, "'") : plainSheet;
+      if (qualifiedName && qualifiedName.toLocaleLowerCase() !== targetSheetName.toLocaleLowerCase()) return match;
+      const row = Number(rowText) - 1, col = columnIndex(letters);
+      const nextRow = axis === 'row' && row >= start ? row + count : row;
+      const nextCol = axis === 'column' && col >= start ? col + count : col;
+      return `${prefix}${colAnchor}${columnName(nextCol)}${rowAnchor}${nextRow + 1}`;
+    });
+  let result = '', chunk = '', inString = false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (char === '"') {
+      result += updateReferences(chunk); chunk = ''; result += char;
+      if (inString && value[index + 1] === '"') { result += '"'; index += 1; } else inString = !inString;
+    } else if (inString) result += char;
+    else chunk += char;
+  }
+  return result + updateReferences(chunk);
+}
+
+function openSpreadsheetContextMenu(x, y) {
+  const menu = el('spreadsheetContextMenu'), bounds = selectedSpreadsheetBounds();
+  const { rowCount, columnCount } = selectedSpreadsheetCounts();
+  const selectedRows = bounds.bottom - bounds.top + 1, selectedColumns = bounds.right - bounds.left + 1;
+  const items = [
+    [`Insert ${rowCount} row${rowCount === 1 ? '' : 's'} above`, 'insert-rows-above'],
+    [`Insert ${rowCount} row${rowCount === 1 ? '' : 's'} below`, 'insert-rows-below'],
+    [`Insert ${columnCount} column${columnCount === 1 ? '' : 's'} left`, 'insert-columns-left'],
+    [`Insert ${columnCount} column${columnCount === 1 ? '' : 's'} right`, 'insert-columns-right'],
+    [`Clear ${selectedRows} × ${selectedColumns} selected cells`, 'clear-cells'],
+    ['Apply selected cell fill', 'apply-fill'],
+    ['Clear selected cell fills', 'clear-fill'],
+    ['Format as accounting', 'format-accounting'],
+    ['Format as percent', 'format-percent'],
+    ['Resize selected rows/columns…', 'resize']
+  ];
+  menu.replaceChildren(...items.map(([label, action]) => { const button = document.createElement('button'); button.type = 'button'; button.role = 'menuitem'; button.dataset.sheetAction = action; button.textContent = label; button.disabled = !canEditDraft(); return button; }));
+  menu.hidden = false;
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - 230))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - items.length * 38 - 16))}px`;
+  menu.querySelector('button:not(:disabled)')?.focus();
+}
+
+function closeSpreadsheetContextMenu() { const menu = el('spreadsheetContextMenu'); if (menu && !menu.hidden) menu.hidden = true; }
+
+function handleSpreadsheetContextAction(event) {
+  const action = event.target.closest('[data-sheet-action]')?.dataset.sheetAction;
+  if (!action || !canEditDraft()) return;
+  const bounds = selectedSpreadsheetBounds(), { rowCount: rows, columnCount: columns } = selectedSpreadsheetCounts();
+  closeSpreadsheetContextMenu();
+  if (action === 'insert-rows-above') insertSpreadsheetAxis('row', bounds.top, rows);
+  else if (action === 'insert-rows-below') insertSpreadsheetAxis('row', bounds.bottom + 1, rows);
+  else if (action === 'insert-columns-left') insertSpreadsheetAxis('column', bounds.left, columns);
+  else if (action === 'insert-columns-right') insertSpreadsheetAxis('column', bounds.right + 1, columns);
+  else if (action === 'apply-fill') applySpreadsheetCellFill(el('spreadsheetCellFill').value);
+  else if (action === 'clear-fill') {
+    const sheet = spreadsheetSheet();
+    for (let row = bounds.top; row <= bounds.bottom; row++) for (let col = bounds.left; col <= bounds.right; col++) if (isSpreadsheetCellSelected({ row, col })) delete sheet.fills?.[spreadsheetCellRef(row, col)];
+    persistSpreadsheetSheet(sheet);
+  }
+  else if (action.startsWith('format-')) applySpreadsheetNumberFormat(action.slice(7));
+  else if (action === 'resize') openSpreadsheetResizeDialog();
+  else if (action === 'clear-cells') {
+    const sheet = spreadsheetSheet();
+    for (let row = bounds.top; row <= bounds.bottom; row++) for (let col = bounds.left; col <= bounds.right; col++) if (isSpreadsheetCellSelected({ row, col })) { const ref = spreadsheetCellRef(row, col); delete sheet.cells[ref]; delete sheet.formats?.[ref]; delete sheet.fills?.[ref]; }
+    persistSpreadsheetSheet(sheet);
+  }
+}
+
+function openSpreadsheetFilterDialog() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const sheet = spreadsheetSheet(), select = el('spreadsheetFilterColumn');
+  select.replaceChildren(...Array.from({ length: sheet.columns }, (_, index) => { const option = document.createElement('option'); option.value = columnName(index); option.textContent = columnName(index); return option; }));
+  select.value = sheet.filter?.column || columnName(spreadsheetRefPosition(selectedSheetCell).col);
+  el('spreadsheetFilterQuery').value = sheet.filter?.query || '';
+  el('spreadsheetClearFilter').disabled = !sheet.filter;
+  el('spreadsheetFilterDialog').showModal();
+}
+
+function applySpreadsheetFilter(event) {
+  event.preventDefault();
+  if (!canEditDraft()) return;
+  const column = el('spreadsheetFilterColumn').value, query = el('spreadsheetFilterQuery').value.trim();
+  const sheet = spreadsheetSheet();
+  if (query) sheet.filter = { column, query: query.slice(0, 200) }; else delete sheet.filter;
+  persistSpreadsheetSheet(sheet);
+  el('spreadsheetFilterDialog').close();
+}
+
+function applySpreadsheetNumberFormat(format) {
+  if (!canEditDraft() || !['general', 'number', 'percent', 'currency', 'accounting', 'date', 'time', 'scientific'].includes(format)) return;
+  const sheet = spreadsheetSheet(), bounds = selectedSpreadsheetBounds();
+  sheet.formats ||= {};
+  for (let row = bounds.top; row <= bounds.bottom; row++) for (let col = bounds.left; col <= bounds.right; col++) if (isSpreadsheetCellSelected({ row, col })) {
+    const ref = spreadsheetCellRef(row, col);
+    if (format === 'general') delete sheet.formats[ref]; else sheet.formats[ref] = format;
+  }
+  persistSpreadsheetSheet(sheet);
+}
+
+function applySpreadsheetCellFill(color) {
+  if (!canEditDraft() || !/^#[0-9a-f]{6}$/i.test(color)) return;
+  const sheet = spreadsheetSheet(), bounds = selectedSpreadsheetBounds();
+  sheet.fills ||= {};
+  for (let row = bounds.top; row <= bounds.bottom; row++) for (let col = bounds.left; col <= bounds.right; col++) if (isSpreadsheetCellSelected({ row, col })) {
+    const ref = spreadsheetCellRef(row, col);
+    sheet.fills[ref] = color.toLowerCase();
+  }
+  persistSpreadsheetSheet(sheet);
+}
+
+function renderSpreadsheetColorPalette() {
+  const palette = el('spreadsheetColorPalette');
+  renderSiteColorSwatches(palette, 'data-cell-fill');
+  palette.querySelectorAll('.site-color-swatch').forEach(button => { button.classList.add('spreadsheet-color-swatch'); button.setAttribute('aria-label', `Fill color ${button.dataset.cellFill}`); });
+  const custom = document.createElement('div'); custom.className = 'spreadsheet-custom-color';
+  const label = document.createElement('label'); label.htmlFor = 'spreadsheetCellFill'; label.textContent = 'Custom hex';
+  const input = document.createElement('input'); input.id = 'spreadsheetCellFill'; input.type = 'text'; input.value = '#ffffff'; input.maxLength = 7; input.placeholder = '#RRGGBB'; input.pattern = '^#[0-9A-Fa-f]{6}$'; input.setAttribute('aria-label', 'Enter a custom color as a six-digit hex value');
+  const apply = document.createElement('button'); apply.type = 'button'; apply.className = 'btn-secondary'; apply.dataset.applyCustomFill = 'true'; apply.textContent = 'Apply';
+  custom.append(label, input, apply);
+  palette.append(custom);
+}
+
+function applyCustomSpreadsheetFill() {
+  const input = el('spreadsheetCellFill'), color = input.value.trim();
+  if (!/^#[0-9a-f]{6}$/i.test(color)) { input.setCustomValidity('Enter a hex color such as #4A90E2.'); input.reportValidity(); input.setCustomValidity(''); return; }
+  input.value = color.toLowerCase(); applySpreadsheetCellFill(input.value); closeSpreadsheetColorPalette();
+}
+
+function toggleSpreadsheetColorPalette() {
+  const palette = el('spreadsheetColorPalette'), open = palette.hidden;
+  palette.hidden = !open; el('spreadsheetColorOpen').setAttribute('aria-expanded', String(open));
+  if (open) palette.querySelector('[data-cell-fill]')?.focus();
+}
+
+function closeSpreadsheetColorPalette() {
+  const palette = el('spreadsheetColorPalette');
+  if (!palette || palette.hidden) return;
+  palette.hidden = true; el('spreadsheetColorOpen').setAttribute('aria-expanded', 'false');
+}
+
+function spreadsheetContrastText(color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color || '')) return '#000000';
+  const values = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16) / 255).map(channel => channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4);
+  const luminance = .2126 * values[0] + .7152 * values[1] + .0722 * values[2];
+  return luminance > .179 ? '#000000' : '#ffffff';
+}
+
+function spreadsheetDocumentSettings() {
+  const allowedCurrencies = ['USD', 'CAD', 'MXN', 'EUR', 'GBP', 'JPY', 'CNY', 'INR', 'AUD', 'NZD', 'CHF'];
+  const allowedLocales = ['system', 'en-US', 'en-GB', 'en-CA', 'fr-FR', 'de-DE', 'ja-JP', 'hi-IN'];
+  const current = activeDoc.spreadsheetSettings && typeof activeDoc.spreadsheetSettings === 'object' ? activeDoc.spreadsheetSettings : {};
+  activeDoc.spreadsheetSettings = {
+    currency: allowedCurrencies.includes(current.currency) ? current.currency : 'USD',
+    locale: allowedLocales.includes(current.locale) ? current.locale : 'system',
+    dateFormat: ['locale', 'iso', 'long'].includes(current.dateFormat) ? current.dateFormat : 'locale'
+  };
+  return activeDoc.spreadsheetSettings;
+}
+
+function openSpreadsheetSettingsDialog() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const settings = spreadsheetDocumentSettings();
+  el('spreadsheetSettingsCurrency').value = settings.currency || 'USD';
+  el('spreadsheetSettingsLocale').value = settings.locale || 'system';
+  el('spreadsheetSettingsDate').value = settings.dateFormat || 'locale';
+  const allowed = canEditDraft() && !isCollaboratorSession;
+  for (const control of el('spreadsheetSettingsForm').elements) control.disabled = !allowed;
+  el('spreadsheetSettingsDialog').showModal();
+}
+
+function saveSpreadsheetSettings(event) {
+  event.preventDefault();
+  if (!canEditDraft() || isCollaboratorSession) return;
+  activeDoc.spreadsheetSettings = { currency: el('spreadsheetSettingsCurrency').value, locale: el('spreadsheetSettingsLocale').value, dateFormat: el('spreadsheetSettingsDate').value };
+  scheduleSave();
+  if (isSessionHost) scheduleOwnerStateBroadcast();
+  spreadsheetFormatters.clear();
+  renderSpreadsheet();
+  el('spreadsheetSettingsDialog').close();
+}
+
+function spreadsheetCustomFunctions() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return {};
+  const raw = activeDoc.spreadsheetNamedFunctions && typeof activeDoc.spreadsheetNamedFunctions === 'object' ? activeDoc.spreadsheetNamedFunctions : {};
+  const clean = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = String(key).toUpperCase();
+    const args = Array.isArray(value?.arguments) ? value.arguments.map(argument => String(argument).toUpperCase()) : [];
+    if (!/^[A-Z_][A-Z0-9_]{0,39}$/.test(name) || args.some(argument => !/^[A-Z_][A-Z0-9_]{0,39}$/.test(argument)) || new Set(args).size !== args.length || typeof value?.formula !== 'string' || !value.formula.startsWith('=')) continue;
+    clean[name] = { arguments: args, formula: value.formula.slice(0, 2000) };
+  }
+  activeDoc.spreadsheetNamedFunctions = clean;
+  return clean;
+}
+
+function openSpreadsheetNamedFunctionsDialog() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const allowed = canEditDraft() && !isCollaboratorSession;
+  for (const control of el('spreadsheetNamedFunctionsForm').elements) control.disabled = !allowed;
+  renderSpreadsheetNamedFunctions();
+  el('spreadsheetNamedFunctionsDialog').showModal();
+}
+
+function renderSpreadsheetNamedFunctions() {
+  const list = el('spreadsheetNamedFunctionsList');
+  list.replaceChildren();
+  const functions = spreadsheetCustomFunctions();
+  const canManage = canEditDraft() && !isCollaboratorSession;
+  for (const [name, definition] of Object.entries(functions)) {
+    const row = document.createElement('div'); row.className = 'spreadsheet-named-function-row';
+    const summary = document.createElement('code'); summary.textContent = `=${name}(${definition.arguments.join(', ')}) = ${definition.formula}`;
+    row.append(summary);
+    if (canManage) { const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.dataset.deleteNamedFunction = name; remove.textContent = 'Delete'; row.append(remove); }
+    list.append(row);
+  }
+  if (!list.childElementCount) list.textContent = 'No named formulas defined yet.';
+}
+
+function saveSpreadsheetNamedFunction(event) {
+  event.preventDefault();
+  if (!canEditDraft() || isCollaboratorSession) return;
+  const name = el('spreadsheetNamedFunctionName').value.trim().toUpperCase();
+  const rawArgs = el('spreadsheetNamedFunctionArguments').value.trim();
+  const args = rawArgs ? rawArgs.split(',').map(argument => argument.trim().toUpperCase()) : [];
+  const formulaText = el('spreadsheetNamedFunctionFormula').value.trim();
+  const formula = formulaText.startsWith('=') ? formulaText : `=${formulaText}`;
+  const reserved = spreadsheetSuggestions({}, 'A1').includes(`=${name}(`) || ['TRUE', 'FALSE'].includes(name);
+  if (!/^[A-Z_][A-Z0-9_]{0,39}$/.test(name) || reserved || args.length > 20 || args.some(argument => !/^[A-Z_][A-Z0-9_]{0,39}$/.test(argument) || ['TRUE', 'FALSE'].includes(argument)) || new Set(args).size !== args.length || formula.length > 2000) return alert('Use a non-reserved function name, unique valid argument names, and a formula under 2,000 characters.');
+  const named = spreadsheetCustomFunctions();
+  named[name] = { arguments: args, formula };
+  activeDoc.spreadsheetNamedFunctions = named;
+  scheduleSave();
+  if (isSessionHost) scheduleOwnerStateBroadcast();
+  renderSpreadsheetNamedFunctions(); renderSpreadsheet();
+  el('spreadsheetNamedFunctionName').value = ''; el('spreadsheetNamedFunctionArguments').value = ''; el('spreadsheetNamedFunctionFormula').value = '';
+}
+
+function formatSpreadsheetValue(value, format, settings = spreadsheetDocumentSettings()) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !format || format === 'general') return value;
+  const locale = settings.locale === 'system' ? undefined : settings.locale;
+  if (format === 'percent') return cachedSpreadsheetNumberFormatter(format, { style: 'percent', maximumFractionDigits: 2 }, locale).format(value);
+  if (format === 'currency') return cachedSpreadsheetNumberFormatter(`${format}:${settings.currency}`, { style: 'currency', currency: settings.currency || 'USD', maximumFractionDigits: 2 }, locale).format(value);
+  if (format === 'accounting') {
+    if (value === 0) return '—';
+    const formatted = cachedSpreadsheetNumberFormatter(`${format}:${settings.currency}`, { style: 'currency', currency: settings.currency || 'USD', maximumFractionDigits: 2 }, locale).format(Math.abs(value));
+    return value < 0 ? `(${formatted})` : formatted;
+  }
+  if (format === 'date') {
+    const date = new Date(Date.UTC(1899, 11, 30) + Math.round(value * 86400000));
+    if (!Number.isFinite(date.getTime())) return String(value);
+    if (settings.dateFormat === 'iso') return date.toISOString().slice(0, 10);
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: settings.dateFormat === 'long' ? 'long' : 'numeric', day: 'numeric', timeZone: 'UTC' }).format(date);
+  }
+  if (format === 'time') return new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(new Date(Math.round((((value % 1) + 1) % 1) * 86400000)));
+  if (format === 'scientific') return cachedSpreadsheetNumberFormatter(format, { notation: 'scientific', maximumSignificantDigits: 6 }, locale).format(value);
+  return cachedSpreadsheetNumberFormatter(format, { maximumFractionDigits: 4 }, locale).format(value);
+}
+
+function spreadsheetAccountingParts(value, settings = spreadsheetDocumentSettings()) {
+  const locale = settings.locale === 'system' ? undefined : settings.locale;
+  const formatter = new Intl.NumberFormat(locale, { style: 'currency', currency: settings.currency || 'USD', maximumFractionDigits: 2 });
+  const symbol = formatter.formatToParts(0).find(part => part.type === 'currency')?.value || settings.currency || 'USD';
+  if (value === 0) return { symbol, amount: '—' };
+  const amount = formatter.formatToParts(Math.abs(value)).filter(part => part.type !== 'currency').map(part => part.value).join('');
+  return { symbol, amount: value < 0 ? `(${amount})` : amount };
+}
+
+function cachedSpreadsheetNumberFormatter(key, options, locale) {
+  const cacheKey = `${locale || 'system'}:${key}`;
+  if (!spreadsheetFormatters.has(cacheKey)) spreadsheetFormatters.set(cacheKey, new Intl.NumberFormat(locale, options));
+  return spreadsheetFormatters.get(cacheKey);
+}
+
+function spreadsheetRangeBounds(range) {
+  const match = /^([A-Z]{1,3})([1-9]\d{0,4}):([A-Z]{1,3})([1-9]\d{0,4})$/i.exec(range || '');
+  if (!match) return null;
+  const first = { row: Number(match[2]) - 1, col: columnIndex(match[1]) }, last = { row: Number(match[4]) - 1, col: columnIndex(match[3]) };
+  return { top: Math.min(first.row, last.row), bottom: Math.max(first.row, last.row), left: Math.min(first.col, last.col), right: Math.max(first.col, last.col) };
+}
+
+function conditionalRuleMatches(value, rule) {
+  const text = value === null || value === undefined ? '' : String(value), candidate = text.trim().toLocaleLowerCase(), match = String(rule.value || '').trim();
+  if (rule.condition === 'textContains') return candidate.includes(match.toLocaleLowerCase());
+  if (rule.condition === 'textEquals') return candidate === match.toLocaleLowerCase();
+  if (rule.condition === 'isEmpty') return candidate === '';
+  if (rule.condition === 'isNotEmpty') return candidate !== '';
+  const actualNumber = typeof value === 'number' ? value : Number(text), expectedNumber = Number(match);
+  if (!Number.isFinite(actualNumber) || !Number.isFinite(expectedNumber)) return false;
+  if (rule.condition === 'greaterThan') return actualNumber > expectedNumber;
+  if (rule.condition === 'lessThan') return actualNumber < expectedNumber;
+  return rule.condition === 'equalTo' && actualNumber === expectedNumber;
+}
+
+function conditionalSpreadsheetStyle(ref, value, rules) {
+  const point = spreadsheetRefPosition(ref);
+  let style = null;
+  for (const rule of rules || []) {
+    const bounds = rule.bounds || spreadsheetRangeBounds(rule.range);
+    if (bounds && point.row >= bounds.top && point.row <= bounds.bottom && point.col >= bounds.left && point.col <= bounds.right && conditionalRuleMatches(value, rule)) style = rule;
+  }
+  return style;
+}
+
+function openSpreadsheetConditionalDialog() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const bounds = selectedSpreadsheetBounds();
+  el('spreadsheetConditionalRange').value = `${spreadsheetCellRef(bounds.top, bounds.left)}:${spreadsheetCellRef(bounds.bottom, bounds.right)}`;
+  el('spreadsheetConditionalValue').value = '';
+  el('spreadsheetConditionalAutoContrast').checked = true;
+  el('spreadsheetConditionalText').disabled = true;
+  for (const control of el('spreadsheetConditionalForm').elements) control.disabled = !canEditDraft() || (control.id === 'spreadsheetConditionalText' && el('spreadsheetConditionalAutoContrast').checked);
+  renderSpreadsheetConditionalRules();
+  el('spreadsheetConditionalDialog').showModal();
+}
+
+function renderSpreadsheetConditionalRules() {
+  const rules = spreadsheetSheet().conditionalFormats || [];
+  el('spreadsheetConditionalRules').replaceChildren(...rules.map(rule => {
+    const row = document.createElement('div'); row.className = 'spreadsheet-conditional-rule';
+    const preview = document.createElement('span'); preview.className = 'spreadsheet-conditional-preview'; preview.style.backgroundColor = rule.background; preview.style.color = rule.autoContrast ? spreadsheetContrastText(rule.background) : rule.color; preview.textContent = `${rule.range} · ${rule.condition} ${rule.value}`;
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.dataset.removeConditionalRule = rule.id; remove.textContent = 'Remove'; remove.disabled = !canEditDraft();
+    row.append(preview, remove); return row;
+  }));
+}
+
+function addSpreadsheetConditionalRule(event) {
+  event.preventDefault();
+  if (!canEditDraft()) return;
+  const range = el('spreadsheetConditionalRange').value.trim().toUpperCase(), condition = el('spreadsheetConditionalCondition').value;
+  if (!spreadsheetRangeBounds(range)) return alert('Enter a valid range such as A1:C10.');
+  const value = el('spreadsheetConditionalValue').value.trim();
+  if (!['isEmpty', 'isNotEmpty'].includes(condition) && !value) return alert('Enter the text or number this rule should match.');
+  const sheet = spreadsheetSheet(); sheet.conditionalFormats ||= [];
+  if (sheet.conditionalFormats.length >= 100) return alert('This sheet has reached the 100-rule conditional formatting limit.');
+  const background = el('spreadsheetConditionalFill').value;
+  sheet.conditionalFormats.push({ id: crypto.randomUUID(), range, condition, value: value.slice(0, 100), background, color: el('spreadsheetConditionalAutoContrast').checked ? spreadsheetContrastText(background) : el('spreadsheetConditionalText').value, autoContrast: el('spreadsheetConditionalAutoContrast').checked });
+  persistSpreadsheetSheet(sheet); renderSpreadsheetConditionalRules();
+}
+
+function removeSpreadsheetConditionalRule(event) {
+  const id = event.target.closest('[data-remove-conditional-rule]')?.dataset.removeConditionalRule;
+  if (!id || !canEditDraft()) return;
+  const sheet = spreadsheetSheet(); sheet.conditionalFormats = (sheet.conditionalFormats || []).filter(rule => rule.id !== id);
+  persistSpreadsheetSheet(sheet); renderSpreadsheetConditionalRules();
+}
+
+function openSpreadsheetResizeDialog() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const { rowCount, columnCount } = selectedSpreadsheetCounts();
+  el('spreadsheetResizeHeading').textContent = `Resize ${rowCount} selected row${rowCount === 1 ? '' : 's'} and ${columnCount} selected column${columnCount === 1 ? '' : 's'}`;
+  el('spreadsheetRowHeight').value = ''; el('spreadsheetColumnWidth').value = '';
+  el('spreadsheetResizeDialog').showModal();
+}
+
+function selectedSpreadsheetIndexSets() {
+  const rows = new Set(), columns = new Set();
+  const ranges = [sheetSelectionRange || { anchor: selectedSheetCell, focus: selectedSheetCell }, ...sheetAdditionalRanges];
+  for (const range of ranges) {
+    const start = spreadsheetRefPosition(range.anchor), end = spreadsheetRefPosition(range.focus);
+    if (!start || !end) continue;
+    for (let row = Math.min(start.row, end.row); row <= Math.max(start.row, end.row); row++) rows.add(row);
+    for (let col = Math.min(start.col, end.col); col <= Math.max(start.col, end.col); col++) columns.add(col);
+  }
+  return { rows, columns };
+}
+
+function applySpreadsheetSizes(event) {
+  event.preventDefault();
+  if (!canEditDraft()) return;
+  const rowInput = el('spreadsheetRowHeight').value, columnInput = el('spreadsheetColumnWidth').value;
+  if (!rowInput && !columnInput) return alert('Enter a row height, a column width, or both.');
+  const sheet = spreadsheetSheet(), selected = selectedSpreadsheetIndexSets();
+  sheet.rowHeights ||= {}; sheet.columnWidths ||= {};
+  if (rowInput) for (const row of selected.rows) sheet.rowHeights[String(row + 1)] = Math.max(18, Math.min(240, Number(rowInput)));
+  if (columnInput) for (const col of selected.columns) sheet.columnWidths[columnName(col)] = Math.max(48, Math.min(420, Number(columnInput)));
+  persistSpreadsheetSheet(sheet); el('spreadsheetResizeDialog').close();
+}
+
+function resetSpreadsheetSizes() {
+  if (!canEditDraft()) return;
+  const sheet = spreadsheetSheet(), selected = selectedSpreadsheetIndexSets();
+  for (const row of selected.rows) delete sheet.rowHeights?.[String(row + 1)];
+  for (const col of selected.columns) delete sheet.columnWidths?.[columnName(col)];
+  persistSpreadsheetSheet(sheet); el('spreadsheetResizeDialog').close();
+}
+
+function startSpreadsheetHeaderResize(event, handle) {
+  if (!canEditDraft() || event.button !== 0) return;
+  const axis = handle.dataset.resizeHandle, header = handle.closest('th');
+  if (!header) return;
+  const key = axis === 'column' ? header.dataset.sheetCol : header.dataset.sheetRow;
+  const size = axis === 'column' ? header.getBoundingClientRect().width : header.getBoundingClientRect().height;
+  event.preventDefault(); event.stopPropagation();
+  handle.setPointerCapture(event.pointerId);
+  spreadsheetHeaderResize = { axis, key, size, start: axis === 'column' ? event.clientX : event.clientY, pointerId: event.pointerId, handle, moved: false };
+}
+
+function updateSpreadsheetHeaderResize(event) {
+  const resize = spreadsheetHeaderResize;
+  if (!resize || resize.pointerId !== event.pointerId) return;
+  const delta = (resize.axis === 'column' ? event.clientX : event.clientY) - resize.start;
+  const size = Math.round(Math.max(resize.axis === 'column' ? 48 : 18, Math.min(resize.axis === 'column' ? 420 : 240, resize.size + delta)));
+  resize.moved ||= size !== Math.round(resize.size);
+  const selector = resize.axis === 'column' ? `[data-sheet-col="${resize.key}"]` : `[data-sheet-row="${resize.key}"]`;
+  for (const node of el('spreadsheetGrid').querySelectorAll(selector)) {
+    node.style.width = resize.axis === 'column' ? `${size}px` : node.style.width;
+    node.style.minWidth = resize.axis === 'column' ? `${size}px` : node.style.minWidth;
+    node.style.maxWidth = resize.axis === 'column' ? `${size}px` : node.style.maxWidth;
+    node.style.height = resize.axis === 'row' ? `${size}px` : node.style.height;
+    node.style.minHeight = resize.axis === 'row' ? `${size}px` : node.style.minHeight;
+  }
+}
+
+function finishSpreadsheetHeaderResize(event) {
+  const resize = spreadsheetHeaderResize;
+  if (!resize || resize.pointerId !== event.pointerId) return;
+  spreadsheetHeaderResize = null;
+  try { resize.handle.releasePointerCapture(event.pointerId); } catch { /* Pointer capture may already be released. */ }
+  if (event.type === 'pointercancel' || !resize.moved) return;
+  const coordinate = resize.axis === 'column' ? event.clientX : event.clientY;
+  const size = Math.round(Math.max(resize.axis === 'column' ? 48 : 18, Math.min(resize.axis === 'column' ? 420 : 240, resize.size + coordinate - resize.start)));
+  const sheet = spreadsheetSheet();
+  if (resize.axis === 'column') { sheet.columnWidths ||= {}; sheet.columnWidths[resize.key] = size; }
+  else { sheet.rowHeights ||= {}; sheet.rowHeights[resize.key] = size; }
+  persistSpreadsheetSheet(sheet);
+  ignoreNextSheetClick = true; setTimeout(() => { ignoreNextSheetClick = false; }, 0);
+}
+
+function csvEscape(value) {
+  const text = String(value ?? '');
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function exportSpreadsheetCsv() {
+  if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
+  const sheet = spreadsheetSheet();
+  let lastRow = 0, lastCol = 0;
+  for (const [ref, value] of Object.entries(sheet.cells)) {
+    if (!value) continue;
+    const point = spreadsheetRefPosition(ref);
+    if (point) { lastRow = Math.max(lastRow, point.row); lastCol = Math.max(lastCol, point.col); }
+  }
+  const rows = [];
+  for (let row = 0; row <= lastRow; row++) {
+    const values = [];
+    for (let col = 0; col <= lastCol; col++) values.push(csvEscape(sheet.cells[spreadsheetCellRef(row, col)] || ''));
+    rows.push(values.join(','));
+  }
+  downloadBlob(new Blob([rows.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `${safeFilename(currentChapter()?.title || activeDoc.title || 'spreadsheet')}.csv`);
+}
+
+async function importSpreadsheetCsv(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file || !activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
+  if (file.size > 10 * 1024 * 1024) return alert('CSV files must be 10 MB or smaller.');
+  let contents;
+  try { contents = await file.text(); } catch { return alert('The CSV file could not be read.'); }
+  const rows = parseSpreadsheetTsv(contents, ',');
+  const width = Math.max(0, ...rows.map(row => row.length));
+  if (!rows.length || rows.length > 1000 || width > 52 || rows.length * width > 20000) return alert('That CSV exceeds the current sheet limit of 1,000 rows and 52 columns.');
+  if (!confirm('Replace the current sheet cells with this CSV? This keeps the current sheet tab and removes its charts.')) return;
+  const sheet = spreadsheetSheet();
+  sheet.rows = Math.max(1, rows.length);
+  sheet.columns = Math.max(1, width);
+  sheet.cells = {};
+  sheet.formats = {};
+  sheet.fills = {};
+  sheet.conditionalFormats = [];
+  sheet.rowHeights = {};
+  sheet.columnWidths = {};
+  sheet.charts = [];
+  delete sheet.filter;
+  rows.forEach((values, row) => values.forEach((value, col) => { if (value !== '') sheet.cells[spreadsheetCellRef(row, col)] = value.slice(0, 10000); }));
+  selectedSheetCell = 'A1'; sheetSelectionAnchor = 'A1'; sheetSelectionRange = null;
   persistSpreadsheetSheet(sheet);
 }
 
@@ -2003,35 +3444,231 @@ function addSpreadsheetChart(event) {
   event.preventDefault();
   if (!activeDoc || activeDoc.type !== 'spreadsheet' || !canEditDraft()) return;
   const range = el('spreadsheetChartRange').value.trim().toUpperCase();
-  if (!readChartData(spreadsheetSheet(), range)) return alert('Use a range with a header row, category labels in the first column, and at least one numeric series, for example A1:B6.');
+  const type = el('spreadsheetChartType').value;
+  const xRange = el('spreadsheetChartXRange').value.trim().toUpperCase(), yRange = el('spreadsheetChartYRange').value.trim().toUpperCase();
+  const specialized = ['calendar', 'sankey', 'sunburst', 'marimekko', 'bullet', 'violin'].includes(type);
+  if (type === 'scatter' ? !readScatterData(spreadsheetSheet(), xRange, yRange) : specialized ? !readChartMatrix(spreadsheetSheet(), range) : !readChartData(spreadsheetSheet(), range)) return alert(type === 'scatter' ? 'Enter matching comma-separated numeric X and Y ranges, such as X A2:A20,C2:C20 and Y B2:B20,D2:D20.' : 'Choose a rectangular data range with headers and values for this chart type.');
+  const yMin = el('spreadsheetChartYMin').value === '' ? null : Number(el('spreadsheetChartYMin').value);
+  const yMax = el('spreadsheetChartYMax').value === '' ? null : Number(el('spreadsheetChartYMax').value);
+  if (yMin !== null && yMax !== null && yMin >= yMax) return alert('The vertical axis minimum must be less than its maximum.');
   const sheet = spreadsheetSheet();
   sheet.charts ||= [];
-  if (sheet.charts.length >= 100) return alert('This sheet has reached the 100-chart limit.');
-  sheet.charts.push({ id: crypto.randomUUID(), type: el('spreadsheetChartType').value, range, title: el('spreadsheetChartTitle').value.trim().slice(0, 100) || 'Chart' });
+  const previous = sheet.charts.find(item => item.id === editingSpreadsheetChartId);
+  const chart = {
+    id: editingSpreadsheetChartId || crypto.randomUUID(), type, range, xRange, yRange,
+    title: el('spreadsheetChartTitle').value.trim().slice(0, 100) || 'Chart',
+    showTitle: el('spreadsheetChartShowTitle').checked,
+    xAxisTitle: el('spreadsheetChartXAxisTitle').value.trim().slice(0, 80),
+    yAxisTitle: el('spreadsheetChartYAxisTitle').value.trim().slice(0, 80),
+    showAxisLabels: el('spreadsheetChartAxisLabels').checked,
+    showGridlines: el('spreadsheetChartGridlines').checked,
+    showPoints: el('spreadsheetChartPoints').checked,
+    lineWidth: Math.max(1, Math.min(8, Number(el('spreadsheetChartLineWidth').value) || 3)),
+    yMin, yMax,
+    palette: el('spreadsheetChartPalette').value,
+    width: Math.max(320, Math.min(1600, Number(el('spreadsheetChartWidth').value) || 560)),
+    height: Math.max(240, Math.min(1200, Number(el('spreadsheetChartHeight').value) || 360)),
+    showLegend: el('spreadsheetChartLegend').checked, x: previous?.x, y: previous?.y,
+    showOutliers: el('spreadsheetChartOutliers').checked, showMean: el('spreadsheetChartMean').checked,
+    showTrendline: el('spreadsheetChartTrendline').checked
+  };
+  if (editingSpreadsheetChartId) sheet.charts = sheet.charts.map(item => item.id === editingSpreadsheetChartId ? chart : item);
+  else {
+    if (sheet.charts.length >= 100) return alert('This sheet has reached the 100-chart limit.');
+    chart.x = 18 + (sheet.charts.length % 2) * 430;
+    chart.y = 18 + Math.floor(sheet.charts.length / 2) * 245;
+    sheet.charts.push(chart);
+  }
+  persistSpreadsheetSheet(sheet);
+  el('spreadsheetChartDialog').close();
+}
+
+function openSpreadsheetChartDialog(chart = null) {
+  editingSpreadsheetChartId = chart?.id || null;
+  el('spreadsheetChartType').value = chart?.type || 'bar';
+  el('spreadsheetChartRange').value = chart?.range || 'A1:B6';
+  el('spreadsheetChartXRange').value = chart?.xRange || '';
+  el('spreadsheetChartYRange').value = chart?.yRange || '';
+  el('spreadsheetChartTitle').value = chart?.title || '';
+  el('spreadsheetChartShowTitle').checked = chart?.showTitle !== false;
+  el('spreadsheetChartXAxisTitle').value = chart?.xAxisTitle || '';
+  el('spreadsheetChartYAxisTitle').value = chart?.yAxisTitle || '';
+  el('spreadsheetChartAxisLabels').checked = chart?.showAxisLabels !== false;
+  el('spreadsheetChartGridlines').checked = chart?.showGridlines !== false;
+  el('spreadsheetChartPoints').checked = chart?.showPoints !== false;
+  el('spreadsheetChartLineWidth').value = chart?.lineWidth || 3;
+  el('spreadsheetChartYMin').value = chart?.yMin ?? '';
+  el('spreadsheetChartYMax').value = chart?.yMax ?? '';
+  el('spreadsheetChartPalette').value = chart?.palette || 'ocean';
+  el('spreadsheetChartWidth').value = chart?.width || 560;
+  el('spreadsheetChartHeight').value = chart?.height || 360;
+  el('spreadsheetChartLegend').checked = chart?.showLegend !== false;
+  el('spreadsheetChartOutliers').checked = chart?.showOutliers !== false;
+  el('spreadsheetChartMean').checked = chart?.showMean === true;
+  el('spreadsheetChartTrendline').checked = chart?.showTrendline === true;
+  updateSpreadsheetChartTypeFields();
+  el('spreadsheetChartHeading').textContent = chart ? 'Edit chart' : 'Add chart or visualization';
+  el('spreadsheetAddChart').textContent = chart ? 'Save chart' : 'Add chart';
+  el('spreadsheetChartDialog').showModal();
+}
+
+function updateSpreadsheetChartTypeFields() {
+  const type = el('spreadsheetChartType').value;
+  document.querySelectorAll('.chart-scatter-only').forEach(field => { field.hidden = type !== 'scatter'; });
+  document.querySelectorAll('.chart-box-only').forEach(field => { field.hidden = type !== 'box'; });
+  el('spreadsheetChartRange').closest('label').hidden = type === 'scatter';
+  const hints = {
+    calendar: 'Use two columns: date, value. Example: date in column A and activity count in B.',
+    sankey: 'Use three columns with a header row: source, destination, value. Each row is one flow.',
+    sunburst: 'Use hierarchy columns followed by a numeric value, for example project, folder, task, hours.',
+    marimekko: 'Use a header row, category labels in the first column, and numeric series in the remaining columns.',
+    bullet: 'Use columns: metric, actual, target, range-low, range-high. Add one row per metric.',
+    violin: 'Use a header row and numeric samples in each series column; first column can hold row labels.',
+    scatter: 'Enter equal-length comma-separated X and Y ranges. Each matching pair becomes a separate series, for example X: A2:A20,C2:C20 and Y: B2:B20,D2:D20.'
+  };
+  el('spreadsheetChartDataHint').textContent = hints[type] || 'Use a range such as A1:C6, or comma-separated ranges such as A1:A6,B1:B6,D1:D6 to plot selected series while skipping column C. The first range supplies categories; later ranges may be value-only columns or category-plus-value blocks.';
+}
+
+function openSpreadsheetChartContextMenu(chartId, x, y) {
+  activeChartContextId = chartId;
+  const menu = el('spreadsheetChartContextMenu');
+  menu.replaceChildren();
+  const actions = [['edit', 'Edit chart'], ['remove', 'Remove chart'], ['png', 'Export PNG'], ['svg', 'Export SVG']];
+  actions.forEach(([action, label]) => {
+    const button = document.createElement('button'); button.type = 'button'; button.setAttribute('role', 'menuitem');
+    button.dataset.chartAction = action; button.textContent = label; button.disabled = !canEditDraft() && ['edit', 'remove'].includes(action); menu.append(button);
+  });
+  menu.style.left = `${Math.max(8, Math.min(x, innerWidth - 190))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, innerHeight - 180))}px`;
+  menu.hidden = false;
+}
+
+function closeSpreadsheetChartContextMenu() { el('spreadsheetChartContextMenu').hidden = true; activeChartContextId = null; }
+
+function handleSpreadsheetChartMenuAction(action) {
+  const chartId = activeChartContextId;
+  closeSpreadsheetChartContextMenu();
+  if (!chartId) return;
+  const chart = spreadsheetSheet().charts?.find(item => item.id === chartId);
+  if (!chart) return;
+  if (action === 'edit' && canEditDraft()) openSpreadsheetChartDialog(chart);
+  else if (action === 'remove' && canEditDraft()) {
+    const sheet = spreadsheetSheet(); sheet.charts = (sheet.charts || []).filter(item => item.id !== chartId); persistSpreadsheetSheet(sheet);
+  } else if (action === 'png' || action === 'svg') exportSpreadsheetChart(chartId, action);
+}
+
+function startSpreadsheetChartDrag(event) {
+  const card = event.target.closest('[data-chart-id]');
+  if (!card || event.target.closest('button, input, select, textarea') || !canEditDraft() || event.button !== 0) return;
+  const chart = (spreadsheetSheet().charts || []).find(item => item.id === card.dataset.chartId);
+  if (!chart) return;
+  const rect = card.getBoundingClientRect();
+  if (event.clientX >= rect.right - 22 && event.clientY >= rect.bottom - 22) {
+    resizingSpreadsheetChart = { id: chart.id, card };
+    return;
+  }
+  event.preventDefault();
+  card.setPointerCapture(event.pointerId);
+  draggingSpreadsheetChart = { id: chart.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, x: Number(chart.x) || 0, y: Number(chart.y) || 0, capture: card, card, moved: false };
+}
+
+function moveSpreadsheetChartDrag(event) {
+  const drag = draggingSpreadsheetChart;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  drag.moved ||= Math.abs(event.clientX - drag.startX) > 3 || Math.abs(event.clientY - drag.startY) > 3;
+  if (!drag.moved) return;
+  drag.card.style.left = `${42 + Math.max(0, drag.x + event.clientX - drag.startX)}px`;
+  drag.card.style.top = `${36 + Math.max(0, drag.y + event.clientY - drag.startY)}px`;
+}
+
+function finishSpreadsheetChartDrag(event) {
+  if (resizingSpreadsheetChart) {
+    const resized = resizingSpreadsheetChart; resizingSpreadsheetChart = null;
+    if (event.type !== 'pointercancel' && canEditDraft()) {
+      const width = Math.max(320, Math.min(1600, Math.round(resized.card.getBoundingClientRect().width)));
+      const height = Math.max(240, Math.min(1200, Math.round(resized.card.getBoundingClientRect().height)));
+      const sheet = spreadsheetSheet();
+      sheet.charts = (sheet.charts || []).map(chart => chart.id === resized.id ? { ...chart, width, height } : chart);
+      persistSpreadsheetSheet(sheet);
+    }
+    return;
+  }
+  const drag = draggingSpreadsheetChart;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  draggingSpreadsheetChart = null;
+  try { drag.capture.releasePointerCapture(event.pointerId); } catch { /* Pointer capture may already be released. */ }
+  if (event.type === 'pointercancel') { renderSpreadsheet(); return; }
+  if (!drag.moved) return;
+  const left = Number.parseFloat(drag.card.style.left) || 42, top = Number.parseFloat(drag.card.style.top) || 36;
+  const sheet = spreadsheetSheet();
+  sheet.charts = (sheet.charts || []).map(chart => chart.id === drag.id ? { ...chart, x: Math.max(0, left - 42), y: Math.max(0, top - 36) } : chart);
   persistSpreadsheetSheet(sheet);
 }
 
 function readChartData(sheet, range) {
+  if (!isSpreadsheetRangeList(range)) return null;
+  const blocks = range.split(',').map(part => readChartMatrix(sheet, part.trim()));
+  if (blocks.some(block => !block) || !blocks.length) return null;
+  const categories = blocks[0].values.slice(1).map((row, index) => String(row[0] ?? index + 1));
+  if (categories.length < 1) return null;
+  const series = [];
+  const numeric = value => typeof value === 'number' && Number.isFinite(value) ? value : (String(value ?? '').trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null);
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+    const block = blocks[blockIndex];
+    if (block.height !== categories.length + 1) return null;
+    const categoryOnly = block.width === 1;
+    if (blockIndex > 0 && !categoryOnly && block.values.slice(1).some((row, index) => String(row[0] ?? index + 1) !== categories[index])) return null;
+    const firstSeriesCol = categoryOnly ? 0 : 1;
+    for (let col = firstSeriesCol; col < block.width; col++) {
+      const name = String(block.values[0][col] || '').trim() || `Series ${series.length + 1}`;
+      series.push({ name, values: block.values.slice(1).map(row => numeric(row[col])) });
+    }
+  }
+  if (!series.length || series.some(item => !item.values.some(value => value !== null))) return null;
+  return { categories, series };
+}
+
+function isSpreadsheetRangeList(value) {
+  const ranges = String(value || '').split(',');
+  return ranges.length > 0 && ranges.length <= 12 && ranges.every(range => /^[A-Z]{1,3}[1-9]\d{0,4}:[A-Z]{1,3}[1-9]\d{0,4}$/i.test(range.trim()));
+}
+
+function readScatterData(sheet, xRange, yRange) {
+  const readVector = range => {
+    const match = /^([A-Z]{1,3})([1-9]\d{0,4}):([A-Z]{1,3})([1-9]\d{0,4})$/i.exec(range || '');
+    if (!match) return null;
+    const a = { col: columnIndex(match[1]), row: Number(match[2]) - 1 }, b = { col: columnIndex(match[3]), row: Number(match[4]) - 1 };
+    if (a.row !== b.row && a.col !== b.col) return null;
+    const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap(), spreadsheetCustomFunctions());
+    const count = Math.max(Math.abs(b.row - a.row), Math.abs(b.col - a.col)) + 1;
+    if (count > 1000) return null;
+    return Array.from({ length: count }, (_, index) => {
+      const row = a.row + Math.sign(b.row - a.row) * index, col = a.col + Math.sign(b.col - a.col) * index;
+      const raw = values[spreadsheetCellRef(row, col)];
+      return typeof raw === 'number' && Number.isFinite(raw) ? raw : (String(raw ?? '').trim() && Number.isFinite(Number(raw)) ? Number(raw) : null);
+    });
+  };
+  const xRanges = String(xRange || '').split(',').map(range => range.trim());
+  const yRanges = String(yRange || '').split(',').map(range => range.trim());
+  if (!xRanges.length || xRanges.length !== yRanges.length || xRanges.length > 12) return null;
+  const series = [];
+  for (let index = 0; index < xRanges.length; index++) {
+    const x = readVector(xRanges[index]), y = readVector(yRanges[index]);
+    if (!x || !y || x.length !== y.length || x.length < 2 || x.some(value => value === null) || y.some(value => value === null)) return null;
+    series.push({ name: `Series ${index + 1}`, x, y });
+  }
+  return { series };
+}
+
+function readChartMatrix(sheet, range) {
   const match = /^([A-Z]{1,3})([1-9]\d{0,4}):([A-Z]{1,3})([1-9]\d{0,4})$/i.exec(range || '');
   if (!match) return null;
-  const c1 = columnIndex(match[1]), r1 = Number(match[2]), c2 = columnIndex(match[3]), r2 = Number(match[4]);
+  const c1 = columnIndex(match[1]), r1 = Number(match[2]) - 1, c2 = columnIndex(match[3]), r2 = Number(match[4]) - 1;
   const left = Math.min(c1, c2), right = Math.max(c1, c2), top = Math.min(r1, r2), bottom = Math.max(r1, r2);
-  if (right <= left || bottom <= top || (right - left + 1) * (bottom - top + 1) > 2000) return null;
-  const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap());
-  const categories = [], series = [];
-  for (let col = left + 1; col <= right; col++) {
-    const name = String(values[`${columnName(col)}${top}`] ?? '').trim() || `Series ${col - left}`;
-    series.push({ name, values: [] });
-  }
-  for (let row = top + 1; row <= bottom; row++) {
-    categories.push(String(values[`${columnName(left)}${row}`] ?? row));
-    series.forEach((item, index) => {
-      const value = values[`${columnName(left + index + 1)}${row}`];
-      item.values.push(typeof value === 'number' ? value : (String(value ?? '').trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : null));
-    });
-  }
-  if (series.some(item => !item.values.some(value => value !== null))) return null;
-  return { categories, series };
+  if (right < left || bottom <= top || (right - left + 1) * (bottom - top + 1) > 3000) return null;
+    const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap(), spreadsheetCustomFunctions());
+  const matrix = Array.from({ length: bottom - top + 1 }, (_, row) => Array.from({ length: right - left + 1 }, (_, col) => values[spreadsheetCellRef(top + row, left + col)] ?? ''));
+  return { headers: matrix[0].map(value => String(value || '').trim()), rows: matrix.slice(1), values: matrix, width: right - left + 1, height: bottom - top + 1 };
 }
 
 function workbookSheetCellMap() {
@@ -2045,18 +3682,155 @@ function workbookSheetCellMap() {
 }
 
 function renderSpreadsheetChart(chart, sheet) {
-  const card = document.createElement('section'); card.className = 'spreadsheet-chart-card';
+  const card = document.createElement('section'); card.className = 'spreadsheet-chart-card'; card.dataset.chartId = chart.id;
+  card.style.left = `${42 + (Number(chart.x) || 0)}px`; card.style.top = `${36 + (Number(chart.y) || 0)}px`;
+  card.style.width = `${chart.width || 560}px`; card.style.height = `${chart.height || 360}px`;
   const heading = document.createElement('div'); heading.className = 'spreadsheet-chart-heading';
   const title = document.createElement('h3'); title.textContent = chart.title || 'Chart';
-  const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn-secondary'; remove.textContent = 'Remove'; remove.dataset.removeChart = chart.id; remove.disabled = !canEditDraft(); remove.setAttribute('aria-label', `Remove ${chart.title || 'chart'}`);
-  heading.append(title, remove); card.append(heading);
-  const data = readChartData(sheet, chart.range);
+  title.hidden = chart.showTitle === false;
+  heading.append(title); card.append(heading);
+  const customMatrixTypes = ['calendar', 'sankey', 'sunburst', 'marimekko', 'bullet', 'violin'];
+  const matrix = customMatrixTypes.includes(chart.type) ? readChartMatrix(sheet, chart.range) : null;
+  const data = chart.type === 'scatter' ? readScatterData(sheet, chart.xRange, chart.yRange) : customMatrixTypes.includes(chart.type) ? matrix : readChartData(sheet, chart.range);
   if (!data) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = `Chart range ${chart.range} needs category labels and numeric values.`; card.append(error); return card; }
   const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('viewBox', '0 0 760 320'); svg.setAttribute('class', 'spreadsheet-chart-svg'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', `${chart.type} chart: ${chart.title || 'Chart'}`);
-  const colors = ['#32b68a', '#4f82d8', '#e19a46', '#bd6ed2', '#d55b64', '#55a8b8', '#9aa83f'];
+  const palettes = { ocean: ['#1565c0', '#00a6a6', '#4f82d8', '#5bc0be', '#1b998b', '#8ac6d0', '#255f85'], warm: ['#b23a48', '#e07a5f', '#f2cc8f', '#d1495b', '#edae49', '#9c6644', '#f28482'], forest: ['#2d6a4f', '#40916c', '#74c69d', '#588157', '#a3b18a', '#386641', '#95d5b2'], mono: ['#263238', '#455a64', '#607d8b', '#78909c', '#90a4ae', '#b0bec5', '#37474f'] };
+  const colors = palettes[chart.palette] || palettes.ocean;
   const add = (name, attrs, textValue) => { const node = document.createElementNS(ns, name); Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, String(value))); if (textValue !== undefined) node.textContent = textValue; svg.append(node); return node; };
-  if (chart.type === 'pie') {
+  if (chart.type === 'sankey') {
+    const links = matrix.rows.map(row => ({ source: String(row[0] || ''), target: String(row[1] || ''), value: Number(row[2]) })).filter(link => link.source && link.target && Number.isFinite(link.value) && link.value > 0);
+    if (!links.length) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = 'Add positive source-to-destination values in the first three data columns.'; card.append(error); return card; }
+    const sources = [...new Set(links.map(link => link.source))], targets = [...new Set(links.map(link => link.target))], max = Math.max(...links.map(link => link.value)), unit = 195 / Math.max(1, links.reduce((sum, link) => sum + link.value, 0));
+    const sourceY = new Map(sources.map((name, index) => [name, 55 + index * 230 / sources.length])), targetY = new Map(targets.map((name, index) => [name, 55 + index * 230 / targets.length]));
+    const usedSource = new Map(), usedTarget = new Map();
+    links.forEach((link, index) => {
+      const thickness = Math.max(2, link.value * unit), sy = sourceY.get(link.source) + (usedSource.get(link.source) || 0), ty = targetY.get(link.target) + (usedTarget.get(link.target) || 0);
+      usedSource.set(link.source, (usedSource.get(link.source) || 0) + thickness); usedTarget.set(link.target, (usedTarget.get(link.target) || 0) + thickness);
+      const mid = 380; add('path', { d: `M 190 ${sy} C ${mid} ${sy}, ${mid} ${ty}, 570 ${ty} L 570 ${ty + thickness} C ${mid} ${ty + thickness}, ${mid} ${sy + thickness}, 190 ${sy + thickness} Z`, fill: colors[index % colors.length], 'fill-opacity': .42 });
+    });
+    sources.forEach(name => { const y = sourceY.get(name); add('rect', { x: 175, y, width: 15, height: Math.max(10, usedSource.get(name) || 10), fill: colors[0] }); add('text', { x: 165, y: y + 12, 'text-anchor': 'end' }, name.slice(0, 22)); });
+    targets.forEach(name => { const y = targetY.get(name); add('rect', { x: 570, y, width: 15, height: Math.max(10, usedTarget.get(name) || 10), fill: colors[1] }); add('text', { x: 592, y: y + 12 }, name.slice(0, 22)); });
+  } else if (chart.type === 'sunburst') {
+    const rows = matrix.rows.map(row => ({ parent: String(row[0] || ''), child: String(row[1] || ''), value: Number(row[2]) })).filter(row => row.parent && row.child && Number.isFinite(row.value) && row.value > 0);
+    const total = rows.reduce((sum, row) => sum + row.value, 0);
+    const sector = (cx, cy, r1, r2, start, end) => { const point = (r, a) => [cx + r * Math.cos(a), cy + r * Math.sin(a)]; const [x1,y1]=point(r2,start),[x2,y2]=point(r2,end),[x3,y3]=point(r1,end),[x4,y4]=point(r1,start),large=end-start>Math.PI?1:0; return `M ${x1} ${y1} A ${r2} ${r2} 0 ${large} 1 ${x2} ${y2} L ${x3} ${y3} A ${r1} ${r1} 0 ${large} 0 ${x4} ${y4} Z`; };
+    let angle = -Math.PI / 2; const parents = [...new Set(rows.map(row => row.parent))], cx = 380, cy = 160;
+    parents.forEach((parent, parentIndex) => {
+      const children = rows.filter(row => row.parent === parent), parentValue = children.reduce((sum, row) => sum + row.value, 0), end = angle + parentValue / total * Math.PI * 2;
+      add('path', { d: sector(cx, cy, 45, 105, angle, end), fill: colors[parentIndex % colors.length], stroke: '#fff', 'stroke-width': 1 });
+      let childAngle = angle;
+      children.forEach((row, childIndex) => { const next = childAngle + row.value / total * Math.PI * 2; add('path', { d: sector(cx, cy, 108, 150, childAngle, next), fill: colors[(parentIndex + childIndex + 1) % colors.length], stroke: '#fff', 'stroke-width': 1 }); childAngle = next; });
+      angle = end;
+    });
+  } else if (chart.type === 'calendar') {
+    const points = matrix.rows.map(row => { let date = row[0]; if (typeof date === 'number') date = new Date(Date.UTC(1899, 11, 30 + Math.floor(date))); else date = new Date(date); return { date, value: Number(row[1]) }; }).filter(point => Number.isFinite(point.date.getTime()) && Number.isFinite(point.value));
+    if (!points.length) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = 'Calendar heatmaps need valid dates and numeric values in the first two data columns.'; card.append(error); return card; }
+    const year = points[0].date.getUTCFullYear(), values = new Map(points.filter(point => point.date.getUTCFullYear() === year).map(point => [point.date.toISOString().slice(0, 10), point.value])), max = Math.max(1, ...values.values()), first = new Date(Date.UTC(year, 0, 1)), offset = first.getUTCDay();
+    ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].forEach((name, day) => add('text', { x: 40, y: 67 + day * 30, 'text-anchor': 'end' }, name));
+    for (const [key, value] of values) { const date = new Date(`${key}T00:00:00Z`), day = Math.floor((date - first) / 86400000), week = Math.floor((day + offset) / 7), weekday = date.getUTCDay(), strength = Math.max(.12, value / max); add('rect', { x: 52 + week * 13, y: 48 + weekday * 30, width: 11, height: 25, fill: colors[1], 'fill-opacity': strength, title: `${key}: ${value}` }); }
+    add('text', { x: 52, y: 30 }, String(year));
+  } else if (chart.type === 'marimekko') {
+    const rows = matrix.rows.map(row => ({ name: String(row[0] || ''), values: row.slice(1).map(Number) })).filter(row => row.name && row.values.length && row.values.every(Number.isFinite));
+    const totals = rows.map(row => row.values.reduce((sum, value) => sum + Math.max(0, value), 0)), grand = totals.reduce((sum, value) => sum + value, 0) || 1; let x = 55;
+    rows.forEach((row, rowIndex) => { const width = 680 * totals[rowIndex] / grand; let y = 270; row.values.forEach((value, seriesIndex) => { const height = 215 * Math.max(0, value) / (totals[rowIndex] || 1); y -= height; add('rect', { x, y, width: Math.max(1, width - 2), height, fill: colors[seriesIndex % colors.length] }); }); if (chart.showAxisLabels !== false) add('text', { x: x + width / 2, y: 292, 'text-anchor': 'middle', class: 'chart-axis-tick' }, row.name.slice(0, 16)); x += width; });
+  } else if (chart.type === 'bullet') {
+    matrix.rows.forEach((row, index) => { const name = String(row[0] || `Metric ${index + 1}`), actual = Number(row[1]), target = Number(row[2]), low = Number(row[3] ?? 0), high = Number(row[4]); if (![actual,target,low,high].every(Number.isFinite) || high <= low) return; const y = 62 + index * Math.min(54, 220 / matrix.rows.length), width = 600, scale = value => Math.max(0, Math.min(width, (value - low) / (high - low) * width)); add('text', { x: 60, y: y + 17 }, name.slice(0, 20)); add('rect', { x: 180, y, width, height: 28, fill: '#dce2e8' }); add('rect', { x: 180, y, width: scale(target), height: 28, fill: colors[2], 'fill-opacity': .42 }); add('rect', { x: 180, y: y + 7, width: scale(actual), height: 14, fill: colors[0] }); add('line', { x1: 180 + scale(target), y1: y - 3, x2: 180 + scale(target), y2: y + 31, stroke: '#17212b', 'stroke-width': 3 }); });
+  } else if (chart.type === 'violin') {
+    const series = matrix.headers.map((name, col) => ({ name: name || `Series ${col + 1}`, values: matrix.rows.map(row => Number(row[col])).filter(Number.isFinite) })).filter(item => item.values.length > 1);
+    const all = series.flatMap(item => item.values), min = Math.min(...all), max = Math.max(...all), span = max - min || 1, step = 660 / series.length;
+    series.forEach((item, index) => { const sorted = item.values.sort((a,b)=>a-b), bandwidth = Math.max(span / 12, 1e-9), density = Array.from({length:24},(_,bin)=>{const value=min+bin*span/23;return sorted.reduce((sum,sample)=>sum+Math.exp(-.5*((value-sample)/bandwidth)**2),0)/sorted.length;}), peak=Math.max(...density)||1, cx=70+step*(index+.5), left=density.map((value,bin)=>`${cx-value/peak*Math.min(38,step*.35)},${270-bin*215/23}`), right=density.map((value,bin)=>`${cx+value/peak*Math.min(38,step*.35)},${270-bin*215/23}`).reverse(); add('polygon',{points:[...left,...right].join(' '),fill:colors[index%colors.length],'fill-opacity':.45,stroke:colors[index%colors.length],'stroke-width':2}); if(chart.showAxisLabels!==false)add('text',{x:cx,y:292,'text-anchor':'middle'},item.name.slice(0,16)); });
+  } else if (chart.type === 'scatter') {
+    const allX = data.series.flatMap(series => series.x), allY = data.series.flatMap(series => series.y);
+    const xMin = Math.min(...allX), xMax = Math.max(...allX), yAutoMin = Math.min(...allY), yAutoMax = Math.max(...allY);
+    const xSpan = xMax - xMin || 1, yMin = chart.yMin ?? yAutoMin, yMax = chart.yMax ?? yAutoMax, ySpan = yMax - yMin || 1;
+    const left = 80, top = 48, width = 640, height = 218;
+    add('line', { x1: left, y1: top, x2: left, y2: top + height, class: 'chart-axis-line' });
+    add('line', { x1: left, y1: top + height, x2: left + width, y2: top + height, class: 'chart-axis-line' });
+    for (let tick = 0; tick <= 4; tick++) {
+      const x = left + tick * width / 4, y = top + tick * height / 4;
+      if (chart.showGridlines !== false) { add('line', { x1: x, y1: top, x2: x, y2: top + height, class: 'chart-grid-line' }); add('line', { x1: left, y1: y, x2: left + width, y2: y, class: 'chart-grid-line' }); }
+      if (chart.showAxisLabels !== false) { add('text', { x, y: top + height + 18, 'text-anchor': 'middle', class: 'chart-axis-tick' }, Number((xMin + tick * xSpan / 4).toPrecision(4)).toString()); add('text', { x: left - 8, y: y + 4, 'text-anchor': 'end', class: 'chart-axis-tick' }, Number((yMax - tick * ySpan / 4).toPrecision(4)).toString()); }
+    }
+    data.series.forEach((series, seriesIndex) => {
+      const color = colors[seriesIndex % colors.length];
+      const points = series.x.map((value, index) => [left + (value - xMin) / xSpan * width, top + height - (series.y[index] - yMin) / ySpan * height]);
+      if (chart.showPoints !== false) points.forEach(([x, y]) => add('circle', { cx: x, cy: y, r: 4, fill: color }));
+      if (chart.showTrendline && points.length > 1) {
+        const meanX = series.x.reduce((sum, value) => sum + value, 0) / series.x.length, meanY = series.y.reduce((sum, value) => sum + value, 0) / series.y.length;
+        const denominator = series.x.reduce((sum, value) => sum + (value - meanX) ** 2, 0);
+        const slope = denominator ? series.x.reduce((sum, value, index) => sum + (value - meanX) * (series.y[index] - meanY), 0) / denominator : 0;
+        const intercept = meanY - slope * meanX;
+        add('line', { x1: left, y1: top + height - ((slope * xMin + intercept) - yMin) / ySpan * height, x2: left + width, y2: top + height - ((slope * xMax + intercept) - yMin) / ySpan * height, stroke: color, 'stroke-width': chart.lineWidth || 3 });
+      }
+      if (chart.showLegend !== false && data.series.length > 1) { const y = top - 20 + seriesIndex * 16; add('circle', { cx: 500, cy: y, r: 4, fill: color }); add('text', { x: 510, y: y + 4 }, series.name); }
+    });
+    if (chart.xAxisTitle) add('text', { x: 400, y: 313, 'text-anchor': 'middle', class: 'chart-axis-title' }, chart.xAxisTitle);
+    if (chart.yAxisTitle) add('text', { x: 15, y: 160, 'text-anchor': 'middle', class: 'chart-axis-title', transform: 'rotate(-90 15 160)' }, chart.yAxisTitle);
+  } else if (chart.type === 'histogram') {
+    const values = data.series[0]?.values.filter(Number.isFinite) || [];
+    if (values.length) {
+      const low = Math.min(...values), high = Math.max(...values), binCount = Math.min(20, Math.max(5, Math.ceil(Math.sqrt(values.length)))), span = high - low || 1;
+      const bins = Array(binCount).fill(0); values.forEach(value => bins[Math.min(binCount - 1, Math.floor((value - low) / span * binCount))]++);
+      const maxCount = Math.max(...bins, 1), width = 660 / binCount;
+      bins.forEach((count, index) => add('rect', { x: 70 + index * width, y: 270 - count / maxCount * 215, width: width - 2, height: count / maxCount * 215, fill: colors[0] }));
+      if (chart.showAxisLabels !== false) bins.forEach((_, index) => add('text', { x: 70 + (index + .5) * width, y: 292, 'text-anchor': 'middle', class: 'chart-axis-tick' }, Number((low + span * index / binCount).toPrecision(3)).toString()));
+      if (chart.xAxisTitle) add('text', { x: 400, y: 315, 'text-anchor': 'middle', class: 'chart-axis-title' }, chart.xAxisTitle);
+      if (chart.yAxisTitle) add('text', { x: 15, y: 160, 'text-anchor': 'middle', class: 'chart-axis-title', transform: 'rotate(-90 15 160)' }, chart.yAxisTitle);
+    }
+  } else if (chart.type === 'waterfall') {
+    const values = data.series[0]?.values || [], total = values.reduce((sum, value) => sum + (value || 0), 0), extent = Math.max(1, ...values.map(Math.abs), Math.abs(total));
+    const zero = 258, scale = 205 / extent, step = 660 / Math.max(1, values.length), barWidth = Math.min(46, step * .65); let running = 0;
+    values.forEach((value, index) => {
+      const start = running, end = running + (value || 0); running = end;
+      const y1 = zero - start * scale, y2 = zero - end * scale, fill = (value || 0) >= 0 ? colors[1] : '#c44d56';
+      add('rect', { x: 70 + index * step + (step - barWidth) / 2, y: Math.min(y1, y2), width: barWidth, height: Math.max(1, Math.abs(y2 - y1)), fill });
+      if (index < values.length - 1) add('line', { x1: 70 + index * step + step / 2 + barWidth / 2, y1: y2, x2: 70 + (index + 1) * step + step / 2 - barWidth / 2, y2, class: 'chart-grid-line' });
+      if (chart.showAxisLabels !== false) add('text', { x: 70 + (index + .5) * step, y: 292, 'text-anchor': 'middle', class: 'chart-axis-tick' }, data.categories[index].slice(0, 14));
+    });
+    add('rect', { x: 70 + values.length * step + (step - barWidth) / 2, y: zero - total * scale, width: barWidth, height: Math.abs(total * scale), fill: colors[0] });
+  } else if (chart.type === 'radar') {
+    const all = data.series.flatMap(series => series.values.filter(Number.isFinite)), max = Math.max(1, ...all), centerX = 390, centerY = 160, radius = 115, count = Math.max(3, data.categories.length);
+    for (let ring = 1; ring <= 4; ring++) {
+      const ringPoints = Array.from({ length: count }, (_, index) => { const angle = -Math.PI / 2 + index * Math.PI * 2 / count; return `${centerX + Math.cos(angle) * radius * ring / 4},${centerY + Math.sin(angle) * radius * ring / 4}`; });
+      add('polygon', { points: ringPoints.join(' '), fill: 'none', stroke: 'var(--border-color)', class: 'chart-grid-line' });
+    }
+    data.categories.forEach((label, index) => { const angle = -Math.PI / 2 + index * Math.PI * 2 / count; add('line', { x1: centerX, y1: centerY, x2: centerX + Math.cos(angle) * radius, y2: centerY + Math.sin(angle) * radius, class: 'chart-grid-line' }); if (chart.showAxisLabels !== false) add('text', { x: centerX + Math.cos(angle) * (radius + 18), y: centerY + Math.sin(angle) * (radius + 18), 'text-anchor': 'middle' }, label.slice(0, 12)); });
+    data.series.forEach((series, seriesIndex) => { const points = series.values.map((value, index) => { const angle = -Math.PI / 2 + index * Math.PI * 2 / count, r = Math.max(0, Number(value) || 0) / max * radius; return `${centerX + Math.cos(angle) * r},${centerY + Math.sin(angle) * r}`; }); add('polygon', { points: points.join(' '), fill: colors[seriesIndex % colors.length], 'fill-opacity': .15, stroke: colors[seriesIndex % colors.length], 'stroke-width': chart.lineWidth || 3 }); });
+  } else if (chart.type === 'candlestick') {
+    if (data.series.length < 4) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = 'Candlestick data needs category, low, open, close, and high columns.'; card.append(error); return card; }
+    const all = data.series.slice(0, 4).flatMap(series => series.values.filter(Number.isFinite)), min = Math.min(...all), max = Math.max(...all), span = max - min || 1, step = 660 / data.categories.length, scale = value => 265 - (value - min) / span * 215;
+    data.categories.forEach((label, index) => {
+      const [low, open, close, high] = data.series.slice(0, 4).map(series => series.values[index]); if (![low, open, close, high].every(Number.isFinite)) return;
+      const x = 70 + step * (index + .5), rise = close >= open, fill = rise ? colors[1] : '#c44d56';
+      add('line', { x1: x, y1: scale(high), x2: x, y2: scale(low), stroke: fill, 'stroke-width': 2 });
+      add('rect', { x: x - Math.min(20, step * .28), y: Math.min(scale(open), scale(close)), width: Math.min(40, step * .56), height: Math.max(2, Math.abs(scale(open) - scale(close))), fill });
+      if (chart.showAxisLabels !== false) add('text', { x, y: 292, 'text-anchor': 'middle', class: 'chart-axis-tick' }, label.slice(0, 12));
+    });
+  } else if (chart.type === 'box') {
+    const all = data.series.flatMap(series => series.values.filter(Number.isFinite));
+    const min = chart.yMin ?? Math.min(...all), max = chart.yMax ?? Math.max(...all), span = max - min || 1;
+    const top = 50, height = 220, scale = value => top + height - (value - min) / span * height;
+    if (chart.showGridlines !== false) for (let tick = 0; tick <= 4; tick++) { const y = top + tick * height / 4; add('line', { x1: 65, y1: y, x2: 735, y2: y, class: 'chart-grid-line' }); if (chart.showAxisLabels !== false) add('text', { x: 58, y: y + 4, 'text-anchor': 'end', class: 'chart-axis-tick' }, Number((max - tick * span / 4).toPrecision(4)).toString()); }
+    const quantile = (values, q) => { const index = (values.length - 1) * q, low = Math.floor(index), fraction = index - low; return values[low] + (values[Math.min(low + 1, values.length - 1)] - values[low]) * fraction; };
+    const step = 660 / data.series.length;
+    data.series.forEach((series, index) => {
+      const values = series.values.filter(value => value !== null).sort((a, b) => a - b); if (!values.length) return;
+      const q1 = quantile(values, .25), median = quantile(values, .5), q3 = quantile(values, .75), iqr = q3 - q1;
+      const low = values.find(value => value >= q1 - 1.5 * iqr) ?? values[0], high = [...values].reverse().find(value => value <= q3 + 1.5 * iqr) ?? values.at(-1);
+      const center = 70 + step * (index + .5), boxWidth = Math.min(64, step * .48), fill = colors[index % colors.length];
+      add('line', { x1: center, y1: scale(low), x2: center, y2: scale(high), stroke: fill, 'stroke-width': 2 });
+      add('line', { x1: center - boxWidth / 3, y1: scale(low), x2: center + boxWidth / 3, y2: scale(low), stroke: fill, 'stroke-width': 2 });
+      add('line', { x1: center - boxWidth / 3, y1: scale(high), x2: center + boxWidth / 3, y2: scale(high), stroke: fill, 'stroke-width': 2 });
+      add('rect', { x: center - boxWidth / 2, y: scale(q3), width: boxWidth, height: Math.max(1, scale(q1) - scale(q3)), fill, 'fill-opacity': .28, stroke: fill, 'stroke-width': 2 });
+      add('line', { x1: center - boxWidth / 2, y1: scale(median), x2: center + boxWidth / 2, y2: scale(median), stroke: fill, 'stroke-width': 3 });
+      if (chart.showOutliers !== false) values.filter(value => value < low || value > high).forEach(value => add('circle', { cx: center, cy: scale(value), r: 3, fill }));
+      if (chart.showMean) { const mean = values.reduce((sum, value) => sum + value, 0) / values.length, y = scale(mean); add('path', { d: `M ${center} ${y - 5} L ${center + 5} ${y} L ${center} ${y + 5} L ${center - 5} ${y} Z`, fill: '#202124' }); }
+      if (chart.showAxisLabels !== false) add('text', { x: center, y: 292, 'text-anchor': 'middle' }, series.name.slice(0, 18));
+    });
+    if (chart.xAxisTitle) add('text', { x: 400, y: 315, 'text-anchor': 'middle', class: 'chart-axis-title' }, chart.xAxisTitle);
+    if (chart.yAxisTitle) add('text', { x: 15, y: 160, 'text-anchor': 'middle', class: 'chart-axis-title', transform: 'rotate(-90 15 160)' }, chart.yAxisTitle);
+  } else if (chart.type === 'pie' || chart.type === 'doughnut') {
     const items = data.categories.map((label, index) => ({ label, value: data.series[0].values[index] })).filter(item => item.value !== null && item.value > 0);
     const total = items.reduce((sum, item) => sum + item.value, 0);
     if (!total) { const error = document.createElement('p'); error.className = 'spreadsheet-chart-error'; error.textContent = 'A pie chart needs at least one positive numeric value.'; card.append(error); return card; }
@@ -2064,44 +3838,98 @@ function renderSpreadsheetChart(chart, sheet) {
     items.forEach((item, index) => {
       const next = angle + item.value / total * Math.PI * 2, x1 = 255 + 105 * Math.cos(angle), y1 = 150 + 105 * Math.sin(angle), x2 = 255 + 105 * Math.cos(next), y2 = 150 + 105 * Math.sin(next);
       add('path', { d: `M 255 150 L ${x1} ${y1} A 105 105 0 ${next - angle > Math.PI ? 1 : 0} 1 ${x2} ${y2} Z`, fill: colors[index % colors.length], stroke: 'var(--bg-primary)', 'stroke-width': 2 }); angle = next;
-      add('rect', { x: 410, y: 35 + index * 25, width: 12, height: 12, fill: colors[index % colors.length] });
-      add('text', { x: 430, y: 46 + index * 25 }, `${item.label}: ${item.value}`);
+      if (chart.showLegend !== false) { add('rect', { x: 410, y: 35 + index * 25, width: 12, height: 12, fill: colors[index % colors.length] }); add('text', { x: 430, y: 46 + index * 25 }, `${item.label}: ${item.value}`); }
     });
+    if (chart.type === 'doughnut') add('circle', { cx: 255, cy: 150, r: 58, fill: 'var(--bg-primary)' });
   } else {
     const all = data.series.flatMap(item => item.values).filter(value => value !== null);
-    const max = Math.max(0, ...all), min = Math.min(0, ...all), span = max - min || 1;
+    const autoMax = Math.max(0, ...all), autoMin = Math.min(0, ...all);
+    const max = chart.yMax !== null && chart.yMax !== undefined && Number.isFinite(Number(chart.yMax)) ? Number(chart.yMax) : autoMax;
+    const min = chart.yMin !== null && chart.yMin !== undefined && Number.isFinite(Number(chart.yMin)) ? Number(chart.yMin) : autoMin;
+    const span = max - min || 1;
     const x0 = 52, y0 = 270, graphW = 680, graphH = 225, zeroY = y0 - (0 - min) / span * graphH;
-    add('line', { x1: x0, y1: zeroY, x2: 735, y2: zeroY, class: 'chart-grid-line' });
+    const plotY = value => chart.type === 'bump' ? y0 - (max - value) / span * graphH : y0 - (value - min) / span * graphH;
+    add('line', { x1: x0, y1: 45, x2: x0, y2: y0, class: 'chart-axis-line' });
+    add('line', { x1: x0, y1: zeroY, x2: 735, y2: zeroY, class: 'chart-axis-line' });
+    if (chart.showGridlines !== false) for (let tick = 0; tick <= 4; tick++) {
+      const y = 45 + tick * graphH / 4, value = chart.type === 'bump' ? min + tick * span / 4 : max - tick * span / 4;
+      add('line', { x1: x0, y1: y, x2: 735, y2: y, class: 'chart-grid-line' });
+      if (chart.showAxisLabels !== false) add('text', { x: 45, y: y + 4, 'text-anchor': 'end', class: 'chart-axis-tick' }, Number(value.toPrecision(4)).toString());
+    }
     const step = graphW / Math.max(1, data.categories.length);
-    if (chart.type === 'bar') {
-      const barW = Math.max(2, Math.min(36, step * .72 / data.series.length));
-      data.series.forEach((item, seriesIndex) => item.values.forEach((value, index) => {
-        if (value === null) return;
-        const height = Math.abs(value / span * graphH), x = x0 + index * step + step * .14 + seriesIndex * barW;
-        add('rect', { x, y: value >= 0 ? zeroY - height : zeroY, width: Math.max(1, barW - 2), height, fill: colors[seriesIndex % colors.length], rx: 2 });
-      }));
+    if (chart.type === 'bar' || chart.type === 'combo') {
+      const columnSeriesCount = chart.type === 'combo' ? Math.ceil(data.series.length / 2) : data.series.length;
+      const barW = Math.max(2, Math.min(36, step * .72 / columnSeriesCount));
+      data.series.forEach((item, seriesIndex) => {
+        if (chart.type === 'combo' && seriesIndex >= columnSeriesCount) {
+          const points = item.values.map((value, index) => value === null ? null : `${x0 + step * (index + .5)},${plotY(value)}`).filter(Boolean);
+          if (points.length > 1) add('polyline', { points: points.join(' '), fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': chart.lineWidth || 3 });
+          if (chart.showPoints !== false) item.values.forEach((value, index) => { if (value !== null) add('circle', { cx: x0 + step * (index + .5), cy: plotY(value), r: 3.5, fill: colors[seriesIndex % colors.length] }); });
+          return;
+        }
+        item.values.forEach((value, index) => {
+          if (value === null) return;
+          const height = Math.abs(value / span * graphH), x = x0 + index * step + step * .14 + seriesIndex * barW;
+          add('rect', { x, y: value >= 0 ? zeroY - height : zeroY, width: Math.max(1, barW - 2), height, fill: colors[seriesIndex % colors.length], rx: 2 });
+        });
+      });
     } else {
       data.series.forEach((item, seriesIndex) => {
-        const points = item.values.map((value, index) => value === null ? null : `${x0 + step * (index + .5)},${y0 - (value - min) / span * graphH}`).filter(Boolean);
-        if (points.length > 1) add('polyline', { points: points.join(' '), fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': 3, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
-        item.values.forEach((value, index) => { if (value !== null) add('circle', { cx: x0 + step * (index + .5), cy: y0 - (value - min) / span * graphH, r: 3.5, fill: colors[seriesIndex % colors.length] }); });
+        const points = item.values.map((value, index) => value === null ? null : `${x0 + step * (index + .5)},${plotY(value)}`).filter(Boolean);
+        if (chart.type === 'area' && points.length > 1) {
+          const firstX = points[0].split(',')[0], lastX = points.at(-1).split(',')[0];
+          add('polygon', { points: `${firstX},${y0} ${points.join(' ')} ${lastX},${y0}`, fill: colors[seriesIndex % colors.length], 'fill-opacity': .2, stroke: 'none' });
+        }
+        if (points.length > 1) add('polyline', { points: points.join(' '), fill: 'none', stroke: colors[seriesIndex % colors.length], 'stroke-width': chart.lineWidth || 3, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+        if (chart.showPoints !== false) item.values.forEach((value, index) => { if (value !== null) add('circle', { cx: x0 + step * (index + .5), cy: plotY(value), r: 3.5, fill: colors[seriesIndex % colors.length] }); });
       });
     }
-    data.categories.forEach((label, index) => { if (data.categories.length <= 20 || index % Math.ceil(data.categories.length / 20) === 0) add('text', { x: x0 + step * (index + .5), y: 292, 'text-anchor': 'middle' }, label.slice(0, 18)); });
-    data.series.forEach((item, index) => { add('rect', { x: 58 + index * 150, y: 12, width: 12, height: 12, fill: colors[index % colors.length] }); add('text', { x: 76 + index * 150, y: 23 }, item.name.slice(0, 20)); });
+    if (chart.showAxisLabels !== false) data.categories.forEach((label, index) => { if (data.categories.length <= 20 || index % Math.ceil(data.categories.length / 20) === 0) add('text', { x: x0 + step * (index + .5), y: 292, 'text-anchor': 'middle' }, label.slice(0, 18)); });
+    if (chart.xAxisTitle) add('text', { x: 392, y: 315, 'text-anchor': 'middle', class: 'chart-axis-title' }, chart.xAxisTitle);
+    if (chart.yAxisTitle) { const label = add('text', { x: 15, y: 160, 'text-anchor': 'middle', class: 'chart-axis-title', transform: 'rotate(-90 15 160)' }, chart.yAxisTitle); label.setAttribute('font-weight', '600'); }
+    if (chart.showLegend !== false) data.series.forEach((item, index) => { add('rect', { x: 58 + index * 150, y: 12, width: 12, height: 12, fill: colors[index % colors.length] }); add('text', { x: 76 + index * 150, y: 23 }, item.name.slice(0, 20)); });
   }
   card.append(svg); return card;
+}
+
+async function exportSpreadsheetChart(chartId, format) {
+  const chart = (spreadsheetSheet().charts || []).find(item => item.id === chartId);
+  const source = el('spreadsheetCharts').querySelector(`[data-chart-id="${CSS.escape(chartId)}"] .spreadsheet-chart-svg`);
+  if (!chart || !source) return;
+  const svg = source.cloneNode(true), ns = 'http://www.w3.org/2000/svg';
+  svg.setAttribute('xmlns', ns); svg.setAttribute('width', '2280'); svg.setAttribute('height', '960');
+  const style = document.createElementNS(ns, 'style'); style.textContent = 'text{fill:#202124;font:11px Arial,sans-serif}.chart-grid-line{stroke:#d7dce1;stroke-width:1}.chart-axis-line{stroke:#48515a;stroke-width:1.5}.chart-axis-title{font-weight:600}';
+  const background = document.createElementNS(ns, 'rect'); background.setAttribute('width', '760'); background.setAttribute('height', '320'); background.setAttribute('fill', '#ffffff');
+  const title = document.createElementNS(ns, 'text'); title.setAttribute('x', '28'); title.setAttribute('y', '38'); title.setAttribute('font-size', '24'); title.setAttribute('font-weight', '700'); title.textContent = chart.title || 'Chart';
+  svg.insertBefore(background, svg.firstChild); svg.insertBefore(style, svg.firstChild); if (chart.showTitle !== false) svg.append(title);
+  const serialized = new XMLSerializer().serializeToString(svg), blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+  if (format === 'svg') { downloadChartBlob(blob, `${chart.title || 'chart'}.svg`); return; }
+  const url = URL.createObjectURL(blob), image = new Image();
+  image.onload = () => {
+    const canvas = document.createElement('canvas'); canvas.width = 2280; canvas.height = 960;
+    const context = canvas.getContext('2d'); context.fillStyle = '#fff'; context.fillRect(0, 0, canvas.width, canvas.height); context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(png => { if (png) downloadChartBlob(png, `${chart.title || 'chart'}.png`); URL.revokeObjectURL(url); }, 'image/png');
+  };
+  image.onerror = () => URL.revokeObjectURL(url);
+  image.src = url;
+}
+
+function downloadChartBlob(blob, filename) {
+  const link = document.createElement('a'), url = URL.createObjectURL(blob);
+  link.href = url; link.download = filename.replace(/[\\/:*?"<>|]/g, '_'); link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function renderSpreadsheet() {
   if (!activeDoc || activeDoc.type !== 'spreadsheet') return;
   const sheet = spreadsheetSheet();
-  const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap());
+  const values = evaluateSpreadsheet(sheet.cells, workbookSheetCellMap(), spreadsheetCustomFunctions());
+  const conditionalRules = (sheet.conditionalFormats || []).map(rule => ({ ...rule, bounds: spreadsheetRangeBounds(rule.range) }));
   const grid = el('spreadsheetGrid');
   const head = document.createElement('thead');
   const header = document.createElement('tr');
   const corner = document.createElement('th'); corner.textContent = ''; header.append(corner);
-  for (let col = 0; col < sheet.columns; col++) { const cell = document.createElement('th'); cell.scope = 'col'; cell.textContent = columnName(col); header.append(cell); }
+  for (let col = 0; col < sheet.columns; col++) { const cell = document.createElement('th'); cell.scope = 'col'; cell.dataset.sheetCol = columnName(col); cell.textContent = columnName(col); const grip = document.createElement('span'); grip.className = 'spreadsheet-resize-grip spreadsheet-resize-grip-column'; grip.dataset.resizeHandle = 'column'; grip.setAttribute('aria-hidden', 'true'); cell.append(grip); const width = sheet.columnWidths?.[columnName(col)]; if (width) { cell.style.width = `${width}px`; cell.style.minWidth = `${width}px`; cell.style.maxWidth = `${width}px`; } header.append(cell); }
   head.append(header);
   const body = document.createElement('tbody');
   const readOnly = !canEditDraft();
@@ -2110,16 +3938,51 @@ function renderSpreadsheet() {
   el('spreadsheetChartRange').disabled = readOnly;
   el('spreadsheetChartTitle').disabled = readOnly;
   el('spreadsheetAddChart').disabled = readOnly;
+  el('spreadsheetOpenChart').disabled = readOnly;
+  el('spreadsheetConditionalFormat').disabled = readOnly;
+  el('spreadsheetResize').disabled = readOnly;
+  el('spreadsheetSettings').disabled = readOnly || isCollaboratorSession;
+  el('spreadsheetColorOpen').disabled = readOnly;
+  el('spreadsheetAddRow').disabled = readOnly || sheet.rows >= 1000;
+  el('spreadsheetAddColumn').disabled = readOnly || sheet.columns >= 52;
+  el('spreadsheetImportCsv').disabled = readOnly;
+  el('spreadsheetFilter').disabled = readOnly;
+  el('spreadsheetFilter').classList.toggle('is-active', Boolean(sheet.filter));
+  el('spreadsheetFilter').setAttribute('aria-pressed', String(Boolean(sheet.filter)));
   for (let row = 1; row <= sheet.rows; row++) {
+    if (sheet.filter && row > 1) {
+      const value = values[`${sheet.filter.column}${row}`] ?? sheet.cells[`${sheet.filter.column}${row}`] ?? '';
+      if (!String(value).toLocaleLowerCase().includes(sheet.filter.query.toLocaleLowerCase())) continue;
+    }
     const tr = document.createElement('tr');
-    const rowHead = document.createElement('th'); rowHead.scope = 'row'; rowHead.textContent = String(row); tr.append(rowHead);
+    const rowHeight = sheet.rowHeights?.[String(row)];
+    if (rowHeight) tr.style.height = `${rowHeight}px`;
+    const rowHead = document.createElement('th'); rowHead.scope = 'row'; rowHead.dataset.sheetRow = String(row); rowHead.textContent = String(row); const grip = document.createElement('span'); grip.className = 'spreadsheet-resize-grip spreadsheet-resize-grip-row'; grip.dataset.resizeHandle = 'row'; grip.setAttribute('aria-hidden', 'true'); rowHead.append(grip); if (rowHeight) { rowHead.style.height = `${rowHeight}px`; rowHead.style.minHeight = `${rowHeight}px`; } tr.append(rowHead);
     for (let col = 0; col < sheet.columns; col++) {
       const ref = `${columnName(col)}${row}`;
       const td = document.createElement('td');
-      const input = document.createElement('input'); input.type = 'text'; input.className = 'spreadsheet-cell-input'; input.value = sheet.cells[ref] || ''; input.dataset.sheetCell = ref; input.setAttribute('aria-label', `Cell ${ref}`); input.readOnly = readOnly; input.title = values[ref] === undefined || values[ref] === input.value ? '' : `Value: ${values[ref]}`;
+      td.dataset.sheetCol = columnName(col); td.dataset.sheetRow = String(row);
+      const columnWidth = sheet.columnWidths?.[columnName(col)];
+      if (columnWidth) { td.style.width = `${columnWidth}px`; td.style.minWidth = `${columnWidth}px`; td.style.maxWidth = `${columnWidth}px`; }
+      if (rowHeight) { td.style.height = `${rowHeight}px`; td.style.minHeight = `${rowHeight}px`; }
+      const input = document.createElement('input'); input.type = 'text'; input.className = 'spreadsheet-cell-input'; input.value = editingSheetCell === ref ? (sheet.cells[ref] || '') : String(formatSpreadsheetValue(values[ref] ?? sheet.cells[ref] ?? '', sheet.formats?.[ref]) ?? ''); input.dataset.sheetCell = ref; input.setAttribute('aria-label', `Cell ${ref}`); input.readOnly = readOnly || editingSheetCell !== ref; input.title = values[ref] === undefined || values[ref] === input.value ? '' : `Value: ${values[ref]}`;
+      if (rowHeight) { input.style.minHeight = '0'; input.style.boxSizing = 'border-box'; }
+      const conditionalStyle = conditionalSpreadsheetStyle(ref, values[ref] ?? sheet.cells[ref] ?? '', conditionalRules);
+      const cellFill = conditionalStyle?.background || sheet.fills?.[ref];
+      if (cellFill) td.style.setProperty('--spreadsheet-cell-fill', cellFill);
+      const cellTextColor = conditionalStyle ? (conditionalStyle.autoContrast ? spreadsheetContrastText(conditionalStyle.background) : conditionalStyle.color) : (cellFill ? spreadsheetContrastText(cellFill) : null);
+      if (cellTextColor) input.style.color = cellTextColor;
+      if (conditionalStyle) input.dataset.conditionalFormat = conditionalStyle.id;
+      if (['number', 'percent', 'currency', 'accounting', 'date', 'time', 'scientific'].includes(sheet.formats?.[ref])) input.style.textAlign = 'right';
       if (ref === selectedSheetCell) input.classList.add('selected');
-      if (typeof values[ref] === 'string' && values[ref].startsWith('#')) { const error = document.createElement('span'); error.className = 'spreadsheet-cell-error'; error.textContent = values[ref]; td.append(input, error); }
-      else if (input.value.startsWith('=')) { const result = document.createElement('span'); result.className = 'spreadsheet-cell-result'; result.textContent = values[ref] === undefined ? '' : String(values[ref]); td.append(input, result); }
+      const displayedValue = values[ref] ?? sheet.cells[ref];
+      if (sheet.formats?.[ref] === 'accounting' && typeof displayedValue === 'number' && Number.isFinite(displayedValue) && editingSheetCell !== ref) {
+        const accounting = spreadsheetAccountingParts(displayedValue), visual = document.createElement('span');
+        visual.className = 'spreadsheet-accounting-value'; visual.style.color = cellTextColor || 'var(--text-primary)';
+        const symbol = document.createElement('span'), amount = document.createElement('span'); symbol.textContent = accounting.symbol; amount.textContent = accounting.amount; visual.append(symbol, amount); td.append(input, visual); input.style.color = 'transparent';
+      }
+      else if (typeof values[ref] === 'string' && values[ref].startsWith('#')) { const error = document.createElement('span'); error.className = 'spreadsheet-cell-error'; error.textContent = values[ref]; if (cellTextColor) error.style.color = cellTextColor; td.append(input, error); }
+      else if (input.value.startsWith('=')) { const result = document.createElement('span'); result.className = 'spreadsheet-cell-result'; result.textContent = values[ref] === undefined ? '' : String(formatSpreadsheetValue(values[ref], sheet.formats?.[ref])); if (cellTextColor) result.style.color = cellTextColor; td.append(input, result); }
       else td.append(input);
       tr.append(td);
     }
@@ -2127,8 +3990,7 @@ function renderSpreadsheet() {
   }
   grid.replaceChildren(head, body);
   const chartContainer = el('spreadsheetCharts');
-  chartContainer.replaceChildren(...(sheet.charts || []).map(chart => renderSpreadsheetChart(chart, sheet)));
-  el('spreadsheetAddRow').disabled = readOnly || sheet.rows >= 1000;
+  chartContainer.replaceChildren(...(sheet.charts || []).map((chart, index) => renderSpreadsheetChart({ ...chart, x: chart.x ?? 18 + (index % 2) * 430, y: chart.y ?? 18 + Math.floor(index / 2) * 245 }, sheet)));
   selectSpreadsheetCell(selectedSheetCell);
 }
 
@@ -3865,7 +5727,7 @@ async function exportMarkdown() {
   if (!canUseDocumentExport()) return alert('The document owner must approve an offline copy before you can export this shared document.');
   storeCurrentChapterText();
   if (activeDoc.type === 'spreadsheet') {
-    const workbook = { format: 'myplan-spreadsheet-v1', title: activeDoc.title, sheets: activeDoc.chapters.map(chapter => ({ name: chapter.title, ...parseSpreadsheetText(chapter.markdown) })) };
+    const workbook = { format: 'myplan-spreadsheet-v1', documentId: activeDoc.id, title: activeDoc.title, spreadsheetNamedFunctions: structuredClone(activeDoc.spreadsheetNamedFunctions || {}), sheets: activeDoc.chapters.map(chapter => ({ id: chapter.id, name: chapter.title, ...parseSpreadsheetText(chapter.markdown) })) };
     const blob = new Blob([JSON.stringify(workbook, null, 2)], { type: 'application/json;charset=utf-8' });
     downloadBlob(blob, `${safeFilename(el('documentTitle').value || 'spreadsheet')}.myplan-sheet.json`);
     return;
@@ -3883,9 +5745,25 @@ async function importSpreadsheetFile(event) {
     if (workbook?.format !== 'myplan-spreadsheet-v1' || !Array.isArray(workbook.sheets) || !workbook.sheets.length || workbook.sheets.length > 200) {
       throw new Error('This is not a supported MyPlan spreadsheet export.');
     }
-    const sheets = workbook.sheets.map((sheet, index) => ({ id: crypto.randomUUID(), title: String(sheet?.name || `Sheet ${index + 1}`).slice(0, 160), markdown: JSON.stringify(parseSpreadsheetText(JSON.stringify(sheet))) }));
+    const sheets = workbook.sheets.map((sheet, index) => ({ id: workbook.documentId && typeof sheet?.id === 'string' ? sheet.id : crypto.randomUUID(), title: String(sheet?.name || `Sheet ${index + 1}`).slice(0, 160), markdown: JSON.stringify(parseSpreadsheetText(JSON.stringify(sheet))) }));
+    const importedTitle = String(workbook.title || file.name.replace(/\.myplan-sheet\.json$/i, '') || 'Imported spreadsheet').slice(0, 160);
+    const existing = workbook.documentId ? await getStoredDocument(workbook.documentId) : null;
+    if (existing && !confirm(`A spreadsheet with this document ID already exists: “${importedTitle}”. Merge the imported cells into that copy? Existing values are kept when both copies changed the same cell. Choose Cancel to import it as a separate copy.`)) workbook.documentId = '';
+    if (existing && workbook.documentId) {
+      const target = await decryptPayload(existing);
+      if (target.type === 'spreadsheet') { await mergeImportedSpreadsheet(target, workbook); return; }
+      workbook.documentId = '';
+      showLibraryNotice('That document ID belongs to a different document type. Importing this workbook as a separate copy.');
+    }
     await createDocument('spreadsheet');
-    activeDoc.title = String(workbook.title || file.name.replace(/\.myplan-sheet\.json$/i, '') || 'Imported spreadsheet').slice(0, 160);
+    const generatedId = activeDoc.id;
+    if (workbook.documentId && typeof workbook.documentId === 'string') {
+      activeDoc.id = workbook.documentId;
+      cachedDocs.delete(generatedId);
+      await storeRequest('documents', 'readwrite', store => store.delete(generatedId));
+    }
+    activeDoc.title = importedTitle;
+    activeDoc.spreadsheetNamedFunctions = workbook.spreadsheetNamedFunctions && typeof workbook.spreadsheetNamedFunctions === 'object' ? workbook.spreadsheetNamedFunctions : {};
     activeDoc.chapters = sheets;
     activeDoc.activeChapterId = sheets[0].id;
     activeDoc.spreadsheetSheets = Object.fromEntries(sheets.map(sheet => [sheet.id, parseSpreadsheetText(sheet.markdown)]));
@@ -3896,6 +5774,74 @@ async function importSpreadsheetFile(event) {
     renderLibrary();
     showLibraryNotice(`Imported ${sheets.length} spreadsheet tab${sheets.length === 1 ? '' : 's'}.`);
   } catch (error) { showLibraryNotice(`Could not import spreadsheet: ${error.message}`); }
+}
+
+async function mergeImportedSpreadsheet(target, workbook) {
+  if (activeDoc) await saveDocument();
+  await stopCollaboration();
+  isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
+  target.type = 'spreadsheet'; target.chapters ||= [];
+  target.spreadsheetSheets ||= {};
+  let conflicts = 0, additions = 0;
+  for (const imported of workbook.sheets) {
+    const importedData = parseSpreadsheetText(JSON.stringify(imported));
+    let chapter = target.chapters.find(item => (imported.id && item.id === imported.id) || item.title === String(imported.name || ''));
+    if (!chapter) {
+      chapter = { id: crypto.randomUUID(), title: String(imported.name || `Sheet ${target.chapters.length + 1}`).slice(0, 160), markdown: JSON.stringify(importedData) };
+      target.chapters.push(chapter); target.spreadsheetSheets[chapter.id] = importedData; additions++; continue;
+    }
+    const current = parseSpreadsheetText(chapter.markdown);
+    for (const property of ['cells', 'formats', 'fills', 'columnWidths', 'rowHeights']) {
+      current[property] ||= {};
+      for (const [key, value] of Object.entries(importedData[property] || {})) {
+        if (!Object.hasOwn(current[property], key)) current[property][key] = value;
+        else if (JSON.stringify(current[property][key]) !== JSON.stringify(value)) conflicts++;
+      }
+    }
+    current.rows = Math.max(Number(current.rows) || 1, Number(importedData.rows) || 1);
+    current.columns = Math.max(Number(current.columns) || 1, Number(importedData.columns) || 1);
+    current.charts ||= [];
+    for (const chart of importedData.charts || []) if (!current.charts.some(item => item.id === chart.id)) current.charts.push(chart);
+    chapter.markdown = JSON.stringify(current); target.spreadsheetSheets[chapter.id] = current;
+  }
+  target.spreadsheetNamedFunctions ||= {};
+  for (const [name, definition] of Object.entries(workbook.spreadsheetNamedFunctions || {})) {
+    if (!Object.hasOwn(target.spreadsheetNamedFunctions, name)) target.spreadsheetNamedFunctions[name] = definition;
+    else if (JSON.stringify(target.spreadsheetNamedFunctions[name]) !== JSON.stringify(definition)) conflicts++;
+  }
+  target.activeChapterId = target.chapters[0]?.id || '';
+  target.updatedAt = Date.now();
+  activeDoc = target;
+  cachedDocs.set(target.id, target);
+  await attachEditor();
+  await createCheckpoint({ force: true, note: 'Merged imported spreadsheet' });
+  closeMobileLibrary(); renderLibrary();
+  showLibraryNotice(`Merged spreadsheet import. Added ${additions} tab${additions === 1 ? '' : 's'}; kept existing values for ${conflicts} conflicting item${conflicts === 1 ? '' : 's'}.`);
+}
+
+async function mergeImportedEncryptedDocument(target, incoming) {
+  if (target.type === 'spreadsheet' && incoming.type === 'spreadsheet') {
+    const workbook = { title: incoming.title, spreadsheetNamedFunctions: incoming.spreadsheetNamedFunctions || {}, sheets: (incoming.chapters || []).map(chapter => ({ id: chapter.id, name: chapter.title, ...parseSpreadsheetText(chapter.markdown) })) };
+    await mergeImportedSpreadsheet(target, workbook);
+    return 'spreadsheet';
+  }
+  if (target.type !== 'text' || incoming.type !== 'text') throw new Error('Only matching document types can be merged.');
+  if (activeDoc) await saveDocument();
+  await stopCollaboration();
+  isSessionHost = false; isCollaboratorSession = false; offlineCopyApproved = false; offlineCopySaved = false; activeRoom = null; collaboratorSessionEnded = false;
+  normalizeDocumentStructure(target); normalizeDocumentStructure(incoming);
+  const incomingVersions = new Map((incoming.versions || []).map(version => [version.id, version]));
+  const common = [...(target.versions || [])].reverse().find(version => incomingVersions.has(version.id));
+  const baseChapters = common?.chapters || [];
+  const current = serializeChaptersForMerge(target.chapters);
+  const offline = serializeChaptersForMerge(incoming.chapters);
+  const base = baseChapters.length ? serializeChaptersForMerge(baseChapters) : '';
+  activeDoc = target; cachedDocs.set(target.id, target);
+  await attachEditor();
+  pendingOfflineMerge = { title: incoming.title || 'Imported copy', current, base, offline, chapterMerge: true, note: `Merge imported copy: ${incoming.title || 'Untitled document'}`, segments: splitMergeConflictMarkers(mergeThreeWayText(base, current, offline)) };
+  renderOfflineMergeReview();
+  el('mergeReviewDialog').showModal();
+  return 'text';
 }
 
 function openEncryptedDocumentExport() {
@@ -3945,7 +5891,7 @@ async function exportEncryptedDocument(event) {
   const passphrase = el('encryptedDocumentPassphrase').value;
   const error = el('encryptedDocumentError');
   error.hidden = true;
-  if (passphrase.length < 12) { error.textContent = 'Use a passphrase with at least 12 characters.'; error.hidden = false; return; }
+  if (!passphrase) { error.textContent = 'Enter a passphrase for this encrypted document.'; error.hidden = false; return; }
   if (passphrase !== el('encryptedDocumentPassphraseConfirm').value) { error.textContent = 'The passphrases do not match.'; error.hidden = false; return; }
   try {
     if (sharedEvidence) await syncAgreementEvidenceFromShare();
@@ -4002,7 +5948,17 @@ async function importEncryptedDocument(event) {
     try { imported = await decryptCustomPayload(envelope, passphrase, `document:${envelope.documentId}`); }
     catch { throw new Error('The passphrase is incorrect, or the document file is damaged.'); }
     if (!imported || imported.id !== envelope.documentId || typeof imported.title !== 'string' || typeof imported.markdown !== 'string') throw new Error('The passphrase is incorrect, or the document file is damaged.');
-    if (await getStoredDocument(imported.id)) imported.id = crypto.randomUUID();
+    const existingRecord = await getStoredDocument(imported.id);
+    if (existingRecord) {
+      const existing = await decryptPayload(existingRecord);
+      if (confirm(`A document named “${existing.title || imported.title}” with the same document ID already exists. Merge the imported copy into it? If you choose No, the import will be kept as a separate copy.`)) {
+        const mergeMode = await mergeImportedEncryptedDocument(existing, imported);
+        el('importEncryptedDocumentDialog').close(); selectedEncryptedDocumentFile = null;
+        if (mergeMode === 'text') showLibraryNotice('Imported copy opened for merge review. Resolve any conflicts, then apply the merge.');
+        return;
+      }
+      imported.id = crypto.randomUUID();
+    }
     imported.updatedAt = Date.now();
     normalizeBranches(imported);
     await stopCollaboration();

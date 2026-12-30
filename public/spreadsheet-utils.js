@@ -17,7 +17,7 @@ export function columnIndex(name) {
   return result - 1;
 }
 
-export function spreadsheetSuggestions(cells, ref, sheetNames = []) {
+export function spreadsheetSuggestions(cells, ref, sheetNames = [], customFunctionNames = []) {
   const match = cellPattern.exec(String(ref).toUpperCase());
   if (!match) return [];
   const col = match[1];
@@ -28,6 +28,7 @@ export function spreadsheetSuggestions(cells, ref, sheetNames = []) {
   return [...new Set([
     ...values,
     ...['SUM', 'PRODUCT', 'SUMPRODUCT', 'AVERAGE', 'MEDIAN', 'MIN', 'MAX', 'COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTUNIQUE', 'COUNTIF', 'COUNTIFS', 'SUMIF', 'SUMIFS', 'AVERAGEIF', 'AVERAGEIFS', 'MAXIFS', 'MINIFS', 'LARGE', 'SMALL', 'RANK', 'STDEV', 'STDEVP', 'VAR', 'VARP', 'PERCENTILE', 'QUARTILE', 'IF', 'IFS', 'IFERROR', 'AND', 'OR', 'XOR', 'NOT', 'SWITCH', 'ISBLANK', 'ISNUMBER', 'ISTEXT', 'ISERROR', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'INT', 'TRUNC', 'ABS', 'MOD', 'POWER', 'SQRT', 'SIGN', 'CEILING', 'FLOOR', 'PI', 'CONCAT', 'CONCATENATE', 'TEXTJOIN', 'SUBSTITUTE', 'REPLACE', 'FIND', 'SEARCH', 'LEN', 'LEFT', 'RIGHT', 'MID', 'UPPER', 'LOWER', 'PROPER', 'TRIM', 'REGEXMATCH', 'REGEXEXTRACT', 'REGEXREPLACE', 'DATE', 'TIME', 'TODAY', 'NOW', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'WEEKDAY', 'EOMONTH', 'EDATE', 'DAYS', 'WORKDAY', 'NETWORKDAYS', 'VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'INDEX', 'MATCH', 'CHOOSE', 'FILTER', 'SORT', 'SORTN', 'UNIQUE', 'TRANSPOSE', 'SEQUENCE', 'FLATTEN', 'TOCOL', 'TOROW', 'PMT', 'PV', 'FV', 'NPV'].map(name => `=${name}(`),
+    ...customFunctionNames.map(name => `=${String(name).toUpperCase()}(`),
     ...refs.map(key => `=${key}`),
     ...sheetNames.map(name => `='${String(name).replace(/'/g, "''")}'!A1`),
     ...(refs.length ? [`=SUM(${refs[0]}:${refs.at(-1)})`] : [])
@@ -253,7 +254,8 @@ function resolveFunction(name, args) {
   }
 }
 
-function parseFormula(source, getCell) {
+function parseFormula(source, getCell, customFunctions = {}, parameters = {}, depth = 0) {
+  if (depth > 20) throw new Error('RECURSION');
   const tokens = tokenize(source.startsWith('=') ? source.slice(1) : source);
   let index = 0;
   const peek = () => tokens[index];
@@ -302,11 +304,18 @@ function parseFormula(source, getCell) {
     if (peek().type === 'identifier') {
       const name = tokens[index++].value;
       if (name === 'TRUE' || name === 'FALSE') return name === 'TRUE';
+      if (Object.hasOwn(parameters, name)) return parameters[name];
       require('(');
       const args = [];
       if (!take(')')) {
         do { args.push(comparison()); } while (take(','));
         require(')');
+      }
+      const custom = customFunctions[name];
+      if (custom) {
+        if (args.length !== custom.arguments.length) return '#VALUE!';
+        const bindings = Object.fromEntries(custom.arguments.map((argument, argumentIndex) => [argument.toUpperCase(), args[argumentIndex]]));
+        return parseFormula(custom.formula, getCell, customFunctions, bindings, depth + 1);
       }
       return resolveFunction(name, args);
     }
@@ -351,7 +360,7 @@ function parseFormula(source, getCell) {
   return result;
 }
 
-export function evaluateSpreadsheet(cells = {}, workbookSheets = {}) {
+export function evaluateSpreadsheet(cells = {}, workbookSheets = {}, customFunctions = {}) {
   const sheets = { ...workbookSheets, '': cells };
   const values = new Map();
   const active = new Set();
@@ -366,7 +375,7 @@ export function evaluateSpreadsheet(cells = {}, workbookSheets = {}) {
     const raw = sourceCells[key] ?? '';
     let value = raw;
     if (typeof raw === 'string' && raw.startsWith('=')) {
-      try { value = parseFormula(raw, (targetRef, targetSheet = '') => read(targetRef, targetSheet || sheetName)); } catch (error) { value = error.message === 'REF' || error.message === 'RANGE' ? '#REF!' : '#ERROR'; }
+      try { value = parseFormula(raw, (targetRef, targetSheet = '') => read(targetRef, targetSheet || sheetName), customFunctions); } catch (error) { value = error.message === 'REF' || error.message === 'RANGE' ? '#REF!' : '#ERROR'; }
     } else if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) value = Number(raw);
     active.delete(cacheKey);
     values.set(cacheKey, value);
